@@ -651,6 +651,7 @@ name = "formula"
 version = "0.1.0"
 dependencies = [
  "polars",
+ "polars-arrow",
  "serde",
  "serde_json",
  "winnow",

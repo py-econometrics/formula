@@ -1,8 +1,11 @@
 use polars::prelude::{
-    ChunkCompareEq, Column, DataFrame, DataType, IntoColumn, IntoLazy, IntoSeries, JoinType,
+    BooleanChunked, Column, DataFrame, DataType, IntoColumn, IntoLazy, IntoSeries, JoinType,
     MaintainOrderJoin, NULL, PlSmallStr, PolarsResult, Scalar, Series, UniqueKeepStrategy,
     all_horizontal, col, dtype_cols, lit, polars_ensure, when,
 };
+use polars_arrow::array::BooleanArray;
+use polars_arrow::bitmap::MutableBitmap;
+use polars_arrow::datatypes::ArrowDataType;
 
 /// The column of a mapping frame that holds each tuple's code
 pub(super) const CODE_COLUMN: &str = "__code";
@@ -142,19 +145,28 @@ impl Codes {
         &self,
         names: impl IntoIterator<Item = PlSmallStr>,
     ) -> PolarsResult<DataFrame> {
-        let indicators = names
+        let names = names.into_iter().collect::<Vec<_>>();
+        let codes = self.codes.as_materialized_series().u32()?;
+        // Initialise vector of bitmaps representing the indicator column for each observed code
+        let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); names.len()];
+        for (row, code) in codes.iter().enumerate() {
+            // Set bitmap's row to true for code but skip a null or omitted code
+            if let Some(bitmap) = code.and_then(|code| bitmaps.get_mut(code as usize)) {
+                bitmap.set(row, true);
+            }
+        }
+        // The row-wise validity mask can be shared across all indicator columns
+        let validity = codes.rechunk_validity();
+        let indicators = bitmaps
             .into_iter()
-            .enumerate()
-            .map(|(code, name)| {
-                let indicator = self
-                    .codes
-                    .as_materialized_series()
-                    .equal(code as u32)?
-                    .with_name(name);
-                Ok(indicator.into_column())
+            .zip(names)
+            .map(|(bitmap, name)| {
+                let array =
+                    BooleanArray::new(ArrowDataType::Boolean, bitmap.into(), validity.clone());
+                BooleanChunked::with_chunk(name, array).into_column()
             })
-            .collect::<PolarsResult<Vec<_>>>()?;
-        DataFrame::new(self.codes.len(), indicators)
+            .collect();
+        DataFrame::new(codes.len(), indicators)
     }
 
     pub(crate) fn codes(&self) -> &Column {
@@ -293,6 +305,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(indicators.width(), 2);
+        assert!(indicators.equals_missing(&expected));
+    }
+
+    #[test]
+    fn indicators_follow_rows_across_chunks() {
+        let mut codes = Series::new("codes".into(), [Some(0_u32), None]);
+        codes
+            .append(&Series::new("codes".into(), [Some(1_u32), Some(2)]))
+            .unwrap();
+        assert_eq!(codes.n_chunks(), 2);
+        let codes = Codes {
+            codes: codes.into_column(),
+            count: 3,
+        };
+        let indicators = codes.indicators(["a", "b"].map(PlSmallStr::from)).unwrap();
+        let expected = polars::df!(
+            "a" => [Some(true), None, Some(false), Some(false)],
+            "b" => [Some(false), None, Some(true), Some(false)],
+        )
+        .unwrap();
         assert!(indicators.equals_missing(&expected));
     }
 }
