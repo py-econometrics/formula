@@ -149,9 +149,11 @@ impl Codes {
         let codes = self.codes.as_materialized_series().u32()?;
         // Initialise vector of bitmaps representing the indicator column for each observed code
         let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); names.len()];
-        for (row, code) in codes.iter().enumerate() {
-            // Set bitmap's row to true for code but skip a null or omitted code
-            if let Some(bitmap) = code.and_then(|code| bitmaps.get_mut(code as usize)) {
+        let values = codes
+            .downcast_iter()
+            .flat_map(|array| array.values().iter());
+        for (row, &code) in values.enumerate() {
+            if let Some(bitmap) = bitmaps.get_mut(code as usize) {
                 bitmap.set(row, true);
             }
         }
