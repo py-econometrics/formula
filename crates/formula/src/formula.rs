@@ -7,13 +7,11 @@ use crate::selection::ColumnSelection;
 use crate::transform::{
     ArgumentCount, CategoricalDefinition, CategoricalState, Combinations, GroupedTransform,
     IntegerEncodingDefinition, IntegerEncodingState, ParameterValue, Transform, TransformError,
-    TransformOutput, validate_numeric_field,
+    TransformOutput, indicator_columns, validate_numeric_field,
 };
 use crate::{SelectionError, TransformState};
-use polars::prelude::{
-    AnyValue, ChunkCompareEq, Column, DataFrame, DataType, IntoColumn, PolarsResult, Scalar,
-};
-use std::collections::BTreeMap;
+use polars::prelude::{AnyValue, Column, DataFrame, DataType, PlSmallStr, PolarsResult, Scalar};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use winnow::Parser;
 use winnow::combinator::fail;
@@ -648,6 +646,18 @@ impl Term {
             numeric_choices = choices;
         }
 
+        // Construct indicator columns for observed combinations
+        let positions = observed
+            .iter()
+            .enumerate()
+            .map(|(position, (_, joint_code))| (*joint_code, position))
+            .collect::<HashMap<_, _>>();
+        let cells = indicator_columns(
+            combination.as_materialized_series().u64()?,
+            observed.iter().map(|_| PlSmallStr::EMPTY),
+            |joint_code| positions.get(&joint_code).copied(),
+        );
+
         let mut interactions = Vec::new();
         for (codes, joint_code) in observed {
             for choice in &numeric_choices {
@@ -661,11 +671,10 @@ impl Term {
         // Order the interactions as `Self::assemble_columns` does
         interactions.sort_unstable();
 
-        let combination = combination.as_materialized_series();
         let mut columns = Vec::new();
         let mut metadata = Vec::new();
         for (interaction, code) in &interactions {
-            let mut column = combination.equal(*code)?.into_column();
+            let mut column = cells[positions[code]].clone();
             let mut names = Vec::new();
             let mut contributions = Vec::new();
             for ((factor, index), is_categorical) in

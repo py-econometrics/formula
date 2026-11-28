@@ -1,7 +1,7 @@
 use polars::prelude::{
-    BooleanChunked, Column, DataFrame, DataType, IntoColumn, IntoLazy, IntoSeries, JoinType,
-    MaintainOrderJoin, NULL, PlSmallStr, PolarsResult, Scalar, Series, UniqueKeepStrategy,
-    all_horizontal, col, dtype_cols, lit, polars_ensure, when,
+    BooleanChunked, ChunkedArray, Column, DataFrame, DataType, IntoColumn, IntoLazy, IntoSeries,
+    JoinType, MaintainOrderJoin, NULL, PlSmallStr, PolarsNumericType, PolarsResult, Scalar, Series,
+    UniqueKeepStrategy, all_horizontal, col, dtype_cols, lit, polars_ensure, when,
 };
 use polars_arrow::array::BooleanArray;
 use polars_arrow::bitmap::MutableBitmap;
@@ -145,29 +145,8 @@ impl Codes {
         &self,
         names: impl IntoIterator<Item = PlSmallStr>,
     ) -> PolarsResult<DataFrame> {
-        let names = names.into_iter().collect::<Vec<_>>();
         let codes = self.codes.as_materialized_series().u32()?;
-        // Initialise vector of bitmaps representing the indicator column for each observed code
-        let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); names.len()];
-        let values = codes
-            .downcast_iter()
-            .flat_map(|array| array.values().iter());
-        for (row, &code) in values.enumerate() {
-            if let Some(bitmap) = bitmaps.get_mut(code as usize) {
-                bitmap.set(row, true);
-            }
-        }
-        // The row-wise validity mask can be shared across all indicator columns
-        let validity = codes.rechunk_validity();
-        let indicators = bitmaps
-            .into_iter()
-            .zip(names)
-            .map(|(bitmap, name)| {
-                let array =
-                    BooleanArray::new(ArrowDataType::Boolean, bitmap.into(), validity.clone());
-                BooleanChunked::with_chunk(name, array).into_column()
-            })
-            .collect();
+        let indicators = indicator_columns(codes, names, |code| Some(code as usize));
         DataFrame::new(codes.len(), indicators)
     }
 
@@ -178,6 +157,34 @@ impl Codes {
     pub(crate) fn count(&self) -> u32 {
         self.count
     }
+}
+
+pub(crate) fn indicator_columns<T: PolarsNumericType>(
+    codes: &ChunkedArray<T>,
+    names: impl IntoIterator<Item = PlSmallStr>,
+    position: impl Fn(T::Native) -> Option<usize>,
+) -> Vec<Column> {
+    let names = names.into_iter().collect::<Vec<_>>();
+    // Initialise vector of bitmaps representing the indicator column for each observed code
+    let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); names.len()];
+    let values = codes
+        .downcast_iter()
+        .flat_map(|array| array.values().iter());
+    for (row, &code) in values.enumerate() {
+        if let Some(bitmap) = position(code).and_then(|position| bitmaps.get_mut(position)) {
+            bitmap.set(row, true);
+        }
+    }
+    // The row-wise validity mask can be shared across all indicator columns
+    let validity = codes.rechunk_validity();
+    bitmaps
+        .into_iter()
+        .zip(names)
+        .map(|(bitmap, name)| {
+            let array = BooleanArray::new(ArrowDataType::Boolean, bitmap.into(), validity.clone());
+            BooleanChunked::with_chunk(name, array).into_column()
+        })
+        .collect()
 }
 
 /// The combinations of codes observd during fitting
