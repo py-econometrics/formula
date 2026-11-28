@@ -431,8 +431,7 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         };
 
         let Some(selection) = &self.selection else {
-            let kept = columns.len();
-            return Ok(CategoricalState::new(levels, columns, kept)?);
+            return Ok(CategoricalState::new(levels, columns, Vec::new())?);
         };
         let (parameter, selected) = selection.parameter();
         let mut selected_columns = vec![false; columns.len()];
@@ -460,7 +459,6 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         }
 
         let keep_selected = matches!(selection, LevelSelection::Keep(_));
-        // Move omitted columns after the kept ones, so a kept column's index is its output position
         let (mut kept, mut omitted) = (Vec::new(), Vec::new());
         for (column, selected) in columns.into_iter().zip(selected_columns) {
             if selected == keep_selected {
@@ -469,10 +467,8 @@ impl Definition<CategoricalState> for CategoricalDefinition {
                 omitted.push(column);
             }
         }
-        let kept_count = kept.len();
-        kept.extend(omitted);
 
-        Ok(CategoricalState::new(levels, kept, kept_count)?)
+        Ok(CategoricalState::new(levels, kept, omitted)?)
     }
 
     fn transform(
@@ -481,15 +477,18 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
         let (field, input) = inputs.single()?;
-        let codes = Codes::new(
-            input,
-            &state.levels,
-            state.columns.iter().map(EncodedColumn::levels),
-        )?;
-        let names = state
-            .keys
+        // The omitted columns come after the kept ones, so a kept column's code is its output position
+        let columns = state
+            .kept
             .iter()
-            .map(|key| self.output_name(field.name(), key));
+            .map(|(_, column)| column.levels())
+            .chain(state.omitted.iter().map(EncodedColumn::levels))
+            .collect::<Vec<_>>();
+        let codes = Codes::new(input, &state.levels, columns.into_iter())?;
+        let names = state
+            .kept
+            .iter()
+            .map(|(key, _)| self.output_name(field.name(), key));
         Ok((codes.indicators(names)?, codes))
     }
 }
@@ -522,31 +521,34 @@ impl EncodedColumn {
 #[derive(Debug)]
 pub(crate) struct CategoricalState {
     levels: Series,
-    /// The kept columns, then the omitted ones
-    columns: Vec<EncodedColumn>,
-    /// The keys of the kept columns
-    keys: Vec<Scalar>,
+    /// The kept columns with their key
+    kept: Vec<(Scalar, EncodedColumn)>,
+    /// The omitted columns
+    omitted: Vec<EncodedColumn>,
 }
 
 impl CategoricalState {
-    fn new(levels: Series, columns: Vec<EncodedColumn>, kept: usize) -> PolarsResult<Self> {
+    fn new(
+        levels: Series,
+        kept: Vec<EncodedColumn>,
+        omitted: Vec<EncodedColumn>,
+    ) -> PolarsResult<Self> {
         let fitted_levels = fitted_levels(&levels)?;
-        let keys = columns[..kept]
-            .iter()
-            .map(|column| column.key(&fitted_levels))
+        let kept = kept
+            .into_iter()
+            .map(|column| (column.key(&fitted_levels), column))
             .collect();
         Ok(Self {
             levels,
-            columns,
-            keys,
+            kept,
+            omitted,
         })
     }
 
     pub(super) fn components(&self) -> Vec<ComponentKey> {
-        self.keys
+        self.kept
             .iter()
-            .cloned()
-            .map(ComponentKey::Scalar)
+            .map(|(key, _)| ComponentKey::Scalar(key.clone()))
             .collect()
     }
 }
@@ -948,10 +950,10 @@ mod tests {
         let height = expected.first().map_or(0, |column| column.len());
         assert_eq!(actual.shape(), (height, expected.len()));
 
-        let fitted_levels = fitted_levels(&transform.levels).unwrap();
-        let names = transform.columns[..transform.keys.len()]
+        let names = transform
+            .kept
             .iter()
-            .map(|column| definition.output_name(input[0].name(), &column.key(&fitted_levels)))
+            .map(|(key, _)| definition.output_name(input[0].name(), key))
             .collect::<Vec<_>>();
 
         for (index, (column, expected_values)) in actual.columns().iter().zip(expected).enumerate()
