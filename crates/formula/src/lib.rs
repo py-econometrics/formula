@@ -2,6 +2,8 @@ mod fit;
 mod formula;
 mod model;
 mod parse;
+#[allow(dead_code, reason = "ColumnSelection::FullRank will use it")]
+mod rank;
 mod transform;
 
 pub use self::formula::{
