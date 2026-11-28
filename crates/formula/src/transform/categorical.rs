@@ -545,6 +545,15 @@ impl CategoricalState {
         })
     }
 
+    pub(crate) fn level_count(&self) -> usize {
+        self.levels.len()
+    }
+
+    /// The levels that the kept column at `position` holds
+    pub(crate) fn column_levels(&self, position: usize) -> &[usize] {
+        self.kept[position].1.levels()
+    }
+
     pub(super) fn components(&self) -> Vec<ComponentKey> {
         self.kept
             .iter()

@@ -2,8 +2,7 @@ mod fit;
 mod formula;
 mod model;
 mod parse;
-#[allow(dead_code, reason = "ColumnSelection::FullRank will use it")]
-mod rank;
+mod selection;
 mod transform;
 
 pub use self::formula::{
@@ -13,6 +12,7 @@ pub use self::formula::{
 pub use fit::FitError;
 pub use model::{FittedFormula, FittedFormulas, ModelError, SelectionError};
 pub use parse::{parse, parse_many};
+pub use selection::ColumnSelection;
 pub use transform::{
     ArgumentCount, IntegerEncodingState, ParameterValue, StateValue, TransformError, TransformState,
 };

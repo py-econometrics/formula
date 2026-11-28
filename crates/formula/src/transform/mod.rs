@@ -8,7 +8,7 @@ mod polynomial;
 mod standardize;
 pub mod state;
 
-pub(crate) use categorical::CategoricalDefinition;
+pub(crate) use categorical::{CategoricalDefinition, CategoricalState};
 #[cfg(test)]
 pub(crate) use categorical::{LevelSelection, Levels};
 pub(crate) use codes::{Codes, Combinations};
@@ -26,7 +26,6 @@ use std::collections::BTreeMap;
 
 use crate::fit::{Fit, FitError};
 use crate::formula::{ComponentKey, MaterializedColumns};
-use crate::transform::categorical::CategoricalState;
 pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
 use crate::transform::state::ExportState;

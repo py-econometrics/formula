@@ -336,6 +336,7 @@ impl std::error::Error for SelectionError {}
 #[cfg(test)]
 mod tests {
     use super::{Role, SelectionError};
+    use crate::ColumnSelection;
 
     mod varying_slopes {
         use super::*;
@@ -345,7 +346,7 @@ mod tests {
         fn fit(source: &str, data: &DataFrame) -> FittedFormula {
             crate::parse(source)
                 .unwrap()
-                .fit(data)
+                .fit(data, ColumnSelection::FullRank)
                 .unwrap()
                 .iter()
                 .next()
@@ -663,7 +664,9 @@ mod tests {
                 )
                 .unwrap();
                 let specification = crate::parse("y ~ 1 | firm[[loading]]").unwrap();
-                let Err(ModelError::TransformCall(message)) = specification.fit(&data) else {
+                let Err(ModelError::TransformCall(message)) =
+                    specification.fit(&data, ColumnSelection::FullRank)
+                else {
                     panic!("expected a nonnumeric loading error");
                 };
                 assert!(message.contains("G(F(firm), loading)"), "{message}");
@@ -692,7 +695,7 @@ mod tests {
                 let specification = crate::parse(&source).unwrap();
                 assert!(
                     matches!(
-                        specification.fit(&data),
+                        specification.fit(&data, ColumnSelection::FullRank),
                         Err(ModelError::Validation(
                             ValidationError::InvalidTransformComposition
                         )),
@@ -711,7 +714,7 @@ mod tests {
         fn fit(source: &str, data: &DataFrame) -> FittedFormula {
             crate::parse(source)
                 .unwrap()
-                .fit(data)
+                .fit(data, ColumnSelection::FullRank)
                 .unwrap()
                 .iter()
                 .next()
@@ -1033,7 +1036,7 @@ mod tests {
         fn fit(source: &str, data: &DataFrame) -> FittedFormula {
             crate::parse(source)
                 .unwrap()
-                .fit(data)
+                .fit(data, ColumnSelection::FullRank)
                 .unwrap()
                 .iter()
                 .next()
@@ -1287,7 +1290,10 @@ mod tests {
             "y" => [1.0, 2.0, 3.0],
         )
         .unwrap();
-        let models = crate::parse("y ~ x + z - 1").unwrap().fit(&data).unwrap();
+        let models = crate::parse("y ~ x + z - 1")
+            .unwrap()
+            .fit(&data, ColumnSelection::FullRank)
+            .unwrap();
         let model = models.iter().next().unwrap();
         let expected = data.select(["y", "x", "z"]).unwrap();
         assert!(model.frame().unwrap().equals_missing(&expected));
@@ -1319,7 +1325,10 @@ mod tests {
     #[test]
     fn model_frame_preserves_rows_with_no_columns_and_empty_predictions() {
         let data = polars::df!("y" => [1.0, 2.0, 3.0], "x" => [4.0, 5.0, 6.0]).unwrap();
-        let models = crate::parse("y ~ x - x - 1").unwrap().fit(&data).unwrap();
+        let models = crate::parse("y ~ x - x - 1")
+            .unwrap()
+            .fit(&data, ColumnSelection::FullRank)
+            .unwrap();
         let model = models.iter().next().unwrap();
         assert!(
             model
@@ -1340,7 +1349,7 @@ mod tests {
         // An empty formula still carries the input height through the public API.
         let models = crate::parse("y - y ~ x - x - 1")
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         let model = models.iter().next().unwrap();
         assert_eq!(model.frame().unwrap().shape(), (3, 0));
@@ -1360,7 +1369,7 @@ mod tests {
         let data = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0]).unwrap();
         let models = crate::parse_many(["y ~ x", "y ~ x - 1"])
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         let first = models.iter().next().unwrap();
         let second = models.iter().nth(1).unwrap();
@@ -1398,8 +1407,12 @@ mod tests {
         let input = polars::df!("y" => [6.0, 7.0], "x" => [8.0, 9.0], "g" => ["c", "a"]).unwrap();
 
         for source in ["y ~ C(g) - 1", "y ~ x + [x ~ C(g) - 1]"] {
-            let fits =
-                [&first, &second].map(|data| crate::parse(source).unwrap().fit(data).unwrap());
+            let fits = [&first, &second].map(|data| {
+                crate::parse(source)
+                    .unwrap()
+                    .fit(data, ColumnSelection::FullRank)
+                    .unwrap()
+            });
             let collected = fits
                 .iter()
                 .flat_map(super::FittedFormulas::iter)
@@ -1429,7 +1442,7 @@ mod tests {
         .unwrap();
         let models = crate::parse_many(["y ~ C(g) - 1", "y ~ x - 1"])
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         let selected = models.select(&[Role::Independent]).unwrap();
         let input = data.select(["g", "x"]).unwrap().slice(1, 1);
@@ -1471,7 +1484,7 @@ mod tests {
         .unwrap();
         let models = crate::parse_many(["y ~ x | g", "y ~ x - 1"])
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         let model = models.iter().nth(1).unwrap();
         let roles = [Role::Independent, Role::FixedEffect];
@@ -1493,7 +1506,10 @@ mod tests {
             assert!(matches!(error, SelectionError::EmptySelection));
             assert_eq!(error.to_string(), "select at least one role");
         }
-        let empty = crate::parse_many([]).unwrap().fit(&data).unwrap();
+        let empty = crate::parse_many([])
+            .unwrap()
+            .fit(&data, ColumnSelection::FullRank)
+            .unwrap();
         assert!(matches!(
             empty.select(&[]),
             Err(SelectionError::EmptySelection)
@@ -1511,7 +1527,7 @@ mod tests {
         .unwrap();
         let models = crate::parse("y ~ 1 + x | f1:f2")
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         let model = models.iter().next().unwrap();
 
@@ -1545,7 +1561,7 @@ mod tests {
             "y ~ x | f2 : `firm name`",
         ])
         .unwrap()
-        .fit(&data)
+        .fit(&data, ColumnSelection::FullRank)
         .unwrap();
         let input = data.select(["f2", "firm name", "x", "y"]).unwrap();
         let applied = models.transform(&input).unwrap();
@@ -1575,7 +1591,7 @@ mod tests {
         let data = polars::df!("y" => [1.0, 2.0], "g" => ["a", "a"]).unwrap();
         let models = crate::parse("y ~ C(g, omit='a') - 1")
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         let model = models.iter().next().unwrap();
 
@@ -1595,7 +1611,7 @@ mod tests {
     fn models_iterate_in_expansion_order() {
         let data = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0], "z" => [5.0, 6.0]).unwrap();
         let specification = crate::parse_many(["y ~ sw(x, z)", "y ~ x"]).unwrap();
-        let models = specification.fit(&data).unwrap();
+        let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
         drop(specification);
 
         let expected = crate::parse_many(["y ~ x", "y ~ z"]).unwrap();
@@ -1625,7 +1641,7 @@ mod tests {
             "y ~ [x ~ z - 1] - 1",
         ] {
             let specification = crate::parse(source).unwrap();
-            let models = specification.fit(&data).unwrap();
+            let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
 
             for (expected, formula) in models.iter().zip(&specification) {
                 assert!(std::ptr::eq(models.get(formula).unwrap(), expected));
@@ -1655,7 +1671,7 @@ mod tests {
         for &(sources, expected_columns) in cases {
             let models = crate::parse_many(sources.iter().copied())
                 .unwrap()
-                .fit(&data)
+                .fit(&data, ColumnSelection::FullRank)
                 .unwrap();
             assert_eq!(models.len(), 1, "{sources:?}");
             let first = models.iter().next().unwrap();
@@ -1685,7 +1701,7 @@ mod tests {
     fn models_lookup_by_string() {
         let data = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0], "z" => [5.0, 6.0]).unwrap();
         let specification = crate::parse("y ~ sw(x, z)").unwrap();
-        let models = specification.fit(&data).unwrap();
+        let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
         drop(specification);
 
         // A successful lookup borrows the collection, not the query string.
@@ -1730,7 +1746,7 @@ mod tests {
             let data = data();
             let models = crate::parse("y ~ log(x) + [d ~ z] | f")
                 .unwrap()
-                .fit(&data)
+                .fit(&data, ColumnSelection::FullRank)
                 .unwrap();
             let model = models.iter().next().unwrap();
 
@@ -1753,7 +1769,7 @@ mod tests {
             let data = data();
             let models = crate::parse("y ~ sw(log(x), z)")
                 .unwrap()
-                .fit(&data)
+                .fit(&data, ColumnSelection::FullRank)
                 .unwrap();
             let expected = [true, false, false, false, true, true].map(Some);
             assert_eq!(mask(models.is_valid().unwrap()), expected);
@@ -1763,7 +1779,7 @@ mod tests {
 
             let short = crate::parse("y ~ x")
                 .unwrap()
-                .fit(&data.head(Some(2)))
+                .fit(&data.head(Some(2)), ColumnSelection::FullRank)
                 .unwrap();
             let mixed = models
                 .iter()

@@ -1,4 +1,4 @@
-//! Greedy selection of linearly independent columns from their structure
+//! Greedy selection of linearly independent columns
 //!
 //! A column is a product of factors. A categorical factor is a function of one variable's levels,
 //! and a numeric factor is an unknown. [`Function`] writes such a product as a linear combination
@@ -49,11 +49,11 @@ impl BasisElement {
 
 /// A linear combination of basis elements, with nonzero coefficients modulo [`PRIME`]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Function(BTreeMap<BasisElement, u64>);
+pub(super) struct Function(BTreeMap<BasisElement, u64>);
 
 impl Function {
     /// The constant function 1
-    pub(crate) fn one() -> Self {
+    pub(super) fn one() -> Self {
         Self(BTreeMap::from([(BasisElement::default(), 1)]))
     }
 
@@ -63,7 +63,7 @@ impl Function {
     /// Level 0 is the first level. If `held` doesn't contain level 0, the function is the sum of
     /// the indicators of the levels in `held`. Otherwise, it is 1 minus the sum of the indicators
     /// of the levels other than level 0 that `held` doesn't contain.
-    pub(crate) fn levels(variable: usize, count: usize, held: &[usize]) -> Self {
+    pub(super) fn levels(variable: usize, count: usize, held: &[usize]) -> Self {
         let indicator = |level| BasisElement {
             levels: BTreeMap::from([(variable, level)]),
             unknowns: Vec::new(),
@@ -87,7 +87,7 @@ impl Function {
     }
 
     /// The function that is the unknown `unknown`
-    pub(crate) fn unknown(unknown: usize) -> Self {
+    pub(super) fn unknown(unknown: usize) -> Self {
         Self(BTreeMap::from([(
             BasisElement {
                 levels: BTreeMap::new(),
@@ -131,7 +131,7 @@ impl Mul for &Function {
 ///
 /// The kept functions span the same space as `functions`. Of all subsets of `functions` that are
 /// bases of this space, the kept functions are the one that is first in the order of `functions`.
-pub(crate) fn greedy_basis(functions: &[Function]) -> Vec<usize> {
+pub(super) fn greedy_basis(functions: &[Function]) -> Vec<usize> {
     // Each kept function, reduced by the kept functions before it, under the smallest basis element
     // with a nonzero coefficient in it. That coefficient is 1.
     let mut reduced: BTreeMap<BasisElement, Function> = BTreeMap::new();

@@ -192,6 +192,15 @@ def test_model_owns_its_data_and_returns_independent_frames(data):
     assert_frame_equal(original, data.select("x"))
 
 
+@pytest.mark.parametrize(
+    ("full_rank", "expected"),
+    [(True, ["1", "C(firm)[`b`]"]), (False, ["1", "C(firm)[`a`]", "C(firm)[`b`]"])],
+)
+def test_fit_drops_dependent_columns_unless_disabled(data, full_rank, expected):
+    model = formula.parse("y ~ C(firm)").fit(data, full_rank=full_rank)[0]
+    assert model.select(formula.Role.Independent).frame().columns == expected
+
+
 @pytest.mark.parametrize("as_child", [False, True])
 def test_model_transform_reuses_fitted_categories(data, as_child):
     source = "y ~ C(firm) - 1"

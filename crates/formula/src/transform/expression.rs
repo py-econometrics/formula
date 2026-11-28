@@ -184,6 +184,7 @@ impl ExpressionTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ColumnSelection;
     use crate::parse::parse_expression;
     use crate::transform::Transform;
     use polars::prelude::Column;
@@ -193,7 +194,7 @@ mod tests {
     fn fit(source: &str, data: &DataFrame) -> crate::FittedFormula {
         let models = crate::parse(&format!("x ~ {source} - 1"))
             .unwrap()
-            .fit(data)
+            .fit(data, ColumnSelection::FullRank)
             .unwrap();
         models.iter().next().unwrap().clone()
     }
@@ -290,7 +291,7 @@ mod tests {
         let specification = crate::parse("add(1, 2) ~ add(2, 3) - 1").unwrap();
         for height in [0, 3] {
             let data = DataFrame::empty_with_height(height);
-            let models = specification.fit(&data).unwrap();
+            let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
             let output = models.iter().next().unwrap();
             assert_numeric_output(
                 output.expression(crate::Role::Independent).unwrap().frame(),
@@ -391,7 +392,7 @@ mod tests {
             let specification = crate::parse(&format!("x ~ {source} - 1")).unwrap();
             assert!(
                 matches!(
-                    specification.fit(&data),
+                    specification.fit(&data, ColumnSelection::FullRank),
                     Err(crate::ModelError::Validation(
                         crate::ValidationError::InvalidArgumentCount { .. }
                     ))
