@@ -3,17 +3,17 @@ use crate::model::{FittedFormula, FittedFormulas, ModelError};
 use crate::parse::{
     FORMULA_SEPARATOR, PIPE_SEPARATOR, ParseResult, is_identifier_character, parse_scalar,
 };
+use crate::selection::ColumnSelection;
 use crate::transform::{
-    ArgumentCount, CategoricalDefinition, Combinations, GroupedTransform,
+    ArgumentCount, CategoricalDefinition, CategoricalState, Combinations, GroupedTransform,
     IntegerEncodingDefinition, IntegerEncodingState, ParameterValue, Transform, TransformError,
     TransformOutput, validate_numeric_field,
 };
 use crate::{SelectionError, TransformState};
 use polars::prelude::{
-    AnyValue, ChunkCompareEq, Column, DataFrame, DataType, IntoColumn, PlSmallStr, PolarsResult,
-    Scalar,
+    AnyValue, ChunkCompareEq, Column, DataFrame, DataType, IntoColumn, PolarsResult, Scalar,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use winnow::Parser;
 use winnow::combinator::fail;
@@ -228,6 +228,17 @@ impl Factor {
         }
     }
 
+    pub(crate) fn as_categorical(&self) -> Option<(&Factor, &CategoricalState)> {
+        let FactorKind::Call {
+            transform: Transform::C(categorical),
+            arguments,
+        } = &self.kind
+        else {
+            return None;
+        };
+        Some((arguments.first()?, categorical.state()?))
+    }
+
     fn validate(&self) -> Result<(), ValidationError> {
         match &self.kind {
             FactorKind::Variable(_) | FactorKind::Literal(_) => Ok(()),
@@ -432,7 +443,7 @@ impl Term {
         self.factors.is_empty()
     }
 
-    fn render(&self) -> String {
+    pub(crate) fn render(&self) -> String {
         if self.is_intercept() {
             return "1".to_owned();
         }
@@ -988,7 +999,11 @@ impl Formulas {
         Ok(self.iter().find(|formula| **formula == query))
     }
 
-    pub fn fit(&self, data: &DataFrame) -> Result<FittedFormulas, ModelError> {
+    pub fn fit(
+        &self,
+        data: &DataFrame,
+        selection: ColumnSelection,
+    ) -> Result<FittedFormulas, ModelError> {
         for formula in &self.formulas {
             formula.validate()?;
         }
@@ -1011,7 +1026,7 @@ impl Formulas {
 
         let entries = lowered
             .iter()
-            .map(|formula| formula.assemble(data.height(), &fitted, &ColumnSelection::All))
+            .map(|formula| formula.assemble(data.height(), &fitted, &selection))
             .collect::<Result<Vec<_>, ModelError>>()?;
 
         Ok(FittedFormulas::new(entries))
@@ -1070,7 +1085,8 @@ pub enum ComponentKey {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnMetadata {
-    contributions: Vec<(Arc<Factor>, ComponentKey)>,
+    /// A factor, its column key, and column's position in the frame derived from the factor
+    contributions: Vec<(Arc<Factor>, ComponentKey, usize)>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct MaterializedColumns<M> {
@@ -1107,8 +1123,9 @@ impl MaterializedColumns<ComponentKey> {
         let metadata = self
             .metadata
             .into_iter()
-            .map(|key| ColumnMetadata {
-                contributions: vec![(Arc::clone(&factor), key)],
+            .enumerate()
+            .map(|(position, key)| ColumnMetadata {
+                contributions: vec![(Arc::clone(&factor), key, position)],
             })
             .collect();
 
@@ -1119,24 +1136,6 @@ impl MaterializedColumns<ComponentKey> {
 struct FittedFactor {
     factor: Arc<Factor>,
     output: TransformOutput,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ColumnSelection {
-    /// Every candidate column
-    All,
-}
-
-impl ColumnSelection {
-    fn select(&self, candidates: &[&FittedTerm]) -> BTreeSet<PlSmallStr> {
-        match self {
-            Self::All => candidates
-                .iter()
-                .flat_map(|term| term.column_names())
-                .map(PlSmallStr::from)
-                .collect(),
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -1318,7 +1317,16 @@ impl<'a> FormulaColumn<'a> {
         self.metadata
             .contributions
             .iter()
-            .map(|(factor, key)| (factor.as_ref(), key))
+            .map(|(factor, key, _)| (factor.as_ref(), key))
+    }
+
+    pub(crate) fn contributions_with_positions(
+        &self,
+    ) -> impl Iterator<Item = (&'a Factor, &'a ComponentKey, usize)> + 'a {
+        self.metadata
+            .contributions
+            .iter()
+            .map(|(factor, key, position)| (factor.as_ref(), key, *position))
     }
 }
 
@@ -1746,7 +1754,10 @@ mod tests {
     }
 
     fn fit(source: &str, data: &DataFrame) -> FittedFormula {
-        let models = crate::parse(source).unwrap().fit(data).unwrap();
+        let models = crate::parse(source)
+            .unwrap()
+            .fit(data, ColumnSelection::FullRank)
+            .unwrap();
         assert_eq!(models.len(), 1);
         models.iter().next().unwrap().clone()
     }
@@ -1795,7 +1806,9 @@ mod tests {
             "c" => [13.0, 14.0], "v" => [15.0, 16.0],
         )
         .unwrap();
-        let models = Formulas::new(vec![root.clone()]).fit(&training).unwrap();
+        let models = Formulas::new(vec![root.clone()])
+            .fit(&training, ColumnSelection::FullRank)
+            .unwrap();
         let model = models.iter().next().unwrap();
         assert_eq!(model.formula(), &root);
 
@@ -1871,7 +1884,9 @@ mod tests {
                         .push(child);
                 }
             }
-            let models = Formulas::new(vec![formula]).fit(&data).unwrap();
+            let models = Formulas::new(vec![formula])
+                .fit(&data, ColumnSelection::FullRank)
+                .unwrap();
             let model = models.iter().next().unwrap();
 
             for (role, column, child_column) in cases {
@@ -2087,9 +2102,14 @@ mod tests {
                 ],
             ),
         ] {
-            let model = fit(source, &data);
+            // Every candidate column, including the candidates that full rank drops
+            let models = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::All)
+                .unwrap();
+            let model = models.iter().next().unwrap();
             let transformed = model.transform(&data).unwrap();
-            for fitted in [&model, &transformed] {
+            for fitted in [model, &transformed] {
                 assert_eq!(
                     fitted
                         .expression(Role::Independent)
@@ -2116,7 +2136,10 @@ mod tests {
             // Within a multi-stage child
             ("y ~ z + [log(x) ~ log(x) - 1]", "log(x)"),
         ] {
-            let Err(error) = crate::parse(source).unwrap().fit(&data) else {
+            let Err(error) = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+            else {
                 panic!("{source} must be rejected");
             };
             assert!(
@@ -2130,7 +2153,13 @@ mod tests {
         }
         // A child is a separate formula, so it may share terms with its parent
         for source in ["y ~ log(y)", "x ~ C(x)", "y ~ log(x) + [log(x) ~ z]"] {
-            assert!(crate::parse(source).unwrap().fit(&data).is_ok(), "{source}");
+            assert!(
+                crate::parse(source)
+                    .unwrap()
+                    .fit(&data, ColumnSelection::FullRank)
+                    .is_ok(),
+                "{source}"
+            );
         }
     }
 
@@ -2304,7 +2333,9 @@ mod tests {
                 } else {
                     formula
                 };
-                let models = Formulas::new(vec![formula]).fit(&training).unwrap();
+                let models = Formulas::new(vec![formula])
+                    .fit(&training, ColumnSelection::FullRank)
+                    .unwrap();
                 let model = models.iter().next().unwrap();
                 let training_node = if as_child {
                     &model.children(Role::Independent).unwrap()[0]
@@ -2490,7 +2521,9 @@ mod tests {
             ] {
                 assert!(
                     matches!(
-                        crate::parse(source).unwrap().fit(&data),
+                        crate::parse(source)
+                            .unwrap()
+                            .fit(&data, ColumnSelection::FullRank),
                         Err(ModelError::Validation(
                             ValidationError::InvalidTransformComposition
                         ))
@@ -2530,10 +2563,13 @@ mod tests {
             "y" => [3.0], "a" => [4.0], "b" => [6.0], "c" => [8.0],
         )
         .unwrap();
-        let nested = crate::parse("y ~ (a+b)/c").unwrap().fit(&training).unwrap();
+        let nested = crate::parse("y ~ (a+b)/c")
+            .unwrap()
+            .fit(&training, ColumnSelection::FullRank)
+            .unwrap();
         let expanded = crate::parse("y ~ a+b+a:b:c")
             .unwrap()
-            .fit(&training)
+            .fit(&training, ColumnSelection::FullRank)
             .unwrap();
         let transformed_nested = nested.transform(&input).unwrap();
         let transformed_expanded = expanded.transform(&input).unwrap();
@@ -2746,7 +2782,7 @@ mod tests {
         ] {
             let specification = crate::parse(source).unwrap();
             let Err(ModelError::Transform(TransformError::NonNumericInput { name, actual })) =
-                specification.fit(&data)
+                specification.fit(&data, ColumnSelection::FullRank)
             else {
                 panic!("expected NonNumericInput for `{source}`");
             };
@@ -2765,7 +2801,11 @@ mod tests {
             ("y ~ exp(log(x))", "log(x)"),
             ("y ~ add(1, log(x))", "log(x)"),
         ] {
-            let error = crate::parse(source).unwrap().fit(&data).err().unwrap();
+            let error = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .err()
+                .unwrap();
             assert_eq!(
                 error.to_string(),
                 format!(
@@ -2782,7 +2822,7 @@ mod tests {
         let data = polars::df!("y" => [1.0, 2.0], "group name" => ["a", "b"]).unwrap();
         let error = crate::parse("y ~ C(`group name`, omit='missing')")
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .err()
             .unwrap();
 
@@ -2820,7 +2860,9 @@ mod tests {
                 ),
             ]),
         };
-        let models = Formulas::new(vec![formula]).fit(&data).unwrap();
+        let models = Formulas::new(vec![formula])
+            .fit(&data, ColumnSelection::FullRank)
+            .unwrap();
         let reordered = data.select(["b", "y", "a"]).unwrap();
         let transformed = models.transform(&reordered).unwrap();
         assert!(
@@ -3018,7 +3060,10 @@ mod tests {
             ("y ~ x - 1", DataType::Int32),
             ("y ~ log(x) - 1", DataType::Float64),
         ] {
-            let models = crate::parse(source).unwrap().fit(&training).unwrap();
+            let models = crate::parse(source)
+                .unwrap()
+                .fit(&training, ColumnSelection::FullRank)
+                .unwrap();
             let model = models.iter().next().unwrap();
             assert_eq!(
                 model.expression(Role::Independent).unwrap().frame()[0].dtype(),
@@ -3062,7 +3107,7 @@ mod tests {
         let data = polars::df!("y" => [1.0]).unwrap();
         let models = crate::parse_many(std::iter::empty())
             .unwrap()
-            .fit(&data)
+            .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         assert!(models.is_empty());
     }
@@ -3092,7 +3137,11 @@ mod tests {
                 "C(x, x, omit='a'): invalid argument count: expected exactly 1, received 2",
             ),
         ] {
-            let error = crate::parse(source).unwrap().fit(&data).err().unwrap();
+            let error = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .err()
+                .unwrap();
             assert!(matches!(
                 error,
                 ModelError::Validation(ValidationError::InvalidArgumentCount { .. })
@@ -3119,7 +3168,7 @@ mod tests {
             }
             TRANSFORM_CALLS.set((0, 0));
             assert!(matches!(
-                specification.fit(&data),
+                specification.fit(&data, ColumnSelection::FullRank),
                 Err(ModelError::Validation(
                     ValidationError::InvalidArgumentCount { .. }
                 ))
@@ -3151,7 +3200,7 @@ mod tests {
         fn preserves_model_contents_and_order() {
             let (specification, data) = fixture();
             assert_eq!(specification.len(), 6);
-            let collection = specification.fit(&data).unwrap();
+            let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
             assert_eq!(collection.len(), 6);
             let expected_interaction = Column::new(
                 INTERACTION.into(),
@@ -3230,7 +3279,7 @@ mod tests {
             let specification = crate::parse("y ~ sqrt(exp(sqrt(g))) + sw0(x)").unwrap();
             assert_eq!(specification.len(), 2);
             TRANSFORM_CALLS.set((0, 0));
-            let models = specification.fit(&data).unwrap();
+            let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
             // Both sqrt calls and exp each fit and transform once across all models.
             assert_eq!(TRANSFORM_CALLS.get(), (3, 3));
 
@@ -3245,7 +3294,7 @@ mod tests {
             let data =
                 polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0], "z" => [5.0, 6.0]).unwrap();
             let specification = crate::parse("y ~ x:z + sw0(x)").unwrap();
-            let collection = specification.fit(&data).unwrap();
+            let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
             assert_eq!(collection.len(), 2);
             let mut models = collection.iter();
             let first = models.next().unwrap();
@@ -3315,7 +3364,7 @@ mod tests {
             .unwrap();
 
             for (source, width) in [
-                ("y ~ C(g) + sw0(x)", 4),
+                ("y ~ C(g) + sw0(x)", 3),
                 ("y ~ C(g, omit='a') + sw0(x)", 3),
                 ("y ~ (C(g, omit='a') + C(g, omit='a'))*z + sw0(x)", 6),
                 (
@@ -3330,7 +3379,7 @@ mod tests {
             ] {
                 let specification = crate::parse(source).unwrap();
                 TRANSFORM_CALLS.set((0, 0));
-                let collection = specification.fit(&data).unwrap();
+                let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
                 assert_eq!(TRANSFORM_CALLS.get(), (1, 1), "{source}");
 
                 TRANSFORM_CALLS.set((0, 0));
@@ -3376,7 +3425,7 @@ mod tests {
             )
             .unwrap();
             let specification = crate::parse("y ~ C(g) + sw0(x)").unwrap();
-            let collection = specification.fit(&data).unwrap();
+            let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
             let retained = (&collection)
                 .into_iter()
                 .next()
@@ -3389,7 +3438,6 @@ mod tests {
 
             let expected = polars::df!(
                 "1" => [1.0; 3],
-                "C(g)[`a`]" => [Some(true), Some(false), None],
                 "C(g)[`b`]" => [Some(false), Some(true), None],
             )
             .unwrap();
@@ -3408,7 +3456,6 @@ mod tests {
             let transformed = retained.transform(&fresh).unwrap();
             let expected = polars::df!(
                 "1" => [1.0; 4],
-                "C(g)[`a`]" => [Some(false), Some(true), None, None],
                 "C(g)[`b`]" => [Some(true), Some(false), None, None],
             )
             .unwrap();
@@ -3437,7 +3484,9 @@ mod tests {
         )
         .unwrap();
         TRANSFORM_CALLS.set((0, 0));
-        let models = specification.fit(&training).unwrap();
+        let models = specification
+            .fit(&training, ColumnSelection::FullRank)
+            .unwrap();
         assert_eq!(TRANSFORM_CALLS.get(), (3, 3));
 
         let assert_shared = |models: &crate::FittedFormulas, expected: &[Option<f64>]| {
@@ -3509,7 +3558,9 @@ mod tests {
             .unwrap()
             .children
             .push(child);
-        let models = Formulas::new(vec![formula]).fit(&training).unwrap();
+        let models = Formulas::new(vec![formula])
+            .fit(&training, ColumnSelection::FullRank)
+            .unwrap();
         let model = models.iter().next().unwrap();
         // Each transform runs once across both local roles and the child.
         assert_eq!(TRANSFORM_CALLS.get(), (2, 2));
@@ -3604,12 +3655,12 @@ mod tests {
         let first_training = polars::df!("y" => [1.0, 2.0], "g" => ["a", "b"]).unwrap();
         let second_training = polars::df!("y" => [1.0, 2.0], "g" => ["b", "c"]).unwrap();
         let first = specification
-            .fit(&first_training)
+            .fit(&first_training, ColumnSelection::FullRank)
             .unwrap()
             .select(&[Role::Independent])
             .unwrap();
         let second = specification
-            .fit(&second_training)
+            .fit(&second_training, ColumnSelection::FullRank)
             .unwrap()
             .select(&[Role::Independent])
             .unwrap();
@@ -3787,7 +3838,7 @@ mod tests {
         .unwrap();
         let models = crate::parse("y ~ C(g):x - 1")
             .unwrap()
-            .fit(&training)
+            .fit(&training, ColumnSelection::FullRank)
             .unwrap();
         let model = models.iter().next().unwrap();
         let [candidates] = model.expression(Role::Independent).unwrap().terms() else {
@@ -3953,7 +4004,7 @@ mod tests {
         for values in [vec![1.0, 2.0, 3.0], vec![]] {
             let height = values.len();
             let data = polars::df!("y" => values.clone(), "x" => values).unwrap();
-            let models = specification.fit(&data).unwrap();
+            let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
             let model = models.iter().next().unwrap();
             assert_eq!(
                 model.expression(Role::Dependent).unwrap().frame().shape(),

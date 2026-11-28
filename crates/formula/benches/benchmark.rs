@@ -2,7 +2,7 @@
 
 mod results;
 
-use formula::{FittedFormulas, Role, parse};
+use formula::{ColumnSelection, FittedFormulas, Role, parse};
 use polars::prelude::*;
 use results::{ModelShape, Operation, Output, Results, Sample};
 use std::env;
@@ -133,11 +133,14 @@ fn main() {
             || {
                 parse(black_box(source))
                     .unwrap()
-                    .fit(black_box(&data))
+                    .fit(black_box(&data), ColumnSelection::FullRank)
                     .unwrap()
             },
         ));
-        let fitted = parse(source).unwrap().fit(&data).unwrap();
+        let fitted = parse(source)
+            .unwrap()
+            .fit(&data, ColumnSelection::FullRank)
+            .unwrap();
         results.samples.extend(measure_samples(
             name,
             source,

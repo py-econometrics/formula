@@ -1,4 +1,4 @@
-use formula::{Role, parse};
+use formula::{ColumnSelection, Role, parse};
 use polars::df;
 use polars::prelude::{DataFrame, Float64Chunked, NamedFrom, PolarsResult, Series};
 
@@ -25,7 +25,9 @@ fn main() {
     // Fitting formulas creates a collection of `FittedFormula`s
     // Transformations and data are shared across fitted formulas
     let data = sample_data(1_000_000).expect("valid sample data");
-    let fits = formulas.fit(&data).expect("successful fitting");
+    let fits = formulas
+        .fit(&data, ColumnSelection::FullRank)
+        .expect("successful fitting");
 
     for fit in &fits {
         println!("Formula {}", fit.formula());

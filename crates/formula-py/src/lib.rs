@@ -1,3 +1,4 @@
+use formula::ColumnSelection;
 use polars::prelude::{Column, IntoSeries, Scalar};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyValueError};
 use pyo3::prelude::*;
@@ -86,8 +87,14 @@ impl Formulas {
         })
     }
 
-    fn fit(&self, py: Python<'_>, data: PyDataFrame) -> PyResult<FittedFormulas> {
-        py.detach(|| self.inner.fit(&data.0))
+    #[pyo3(signature = (data, full_rank = true))]
+    fn fit(&self, py: Python<'_>, data: PyDataFrame, full_rank: bool) -> PyResult<FittedFormulas> {
+        let selection = if full_rank {
+            ColumnSelection::FullRank
+        } else {
+            ColumnSelection::All
+        };
+        py.detach(|| self.inner.fit(&data.0, selection))
             .map(|inner| FittedFormulas { inner })
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
