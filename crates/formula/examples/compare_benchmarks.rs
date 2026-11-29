@@ -39,7 +39,7 @@ fn group(results: &Results) -> BTreeMap<(&str, Operation), Vec<&Sample>> {
     let mut groups = BTreeMap::new();
     for sample in &results.samples {
         groups
-            .entry((sample.benchmark.as_str(), sample.operation))
+            .entry((sample.formula.as_str(), sample.operation))
             .or_insert_with(Vec::new)
             .push(sample);
     }
@@ -179,7 +179,6 @@ mod tests {
 
     fn sample(elapsed_ms: f64) -> Sample {
         Sample {
-            benchmark: "numeric".to_owned(),
             formula: "y ~ a".to_owned(),
             operation: Operation::Parse,
             sample: 0,

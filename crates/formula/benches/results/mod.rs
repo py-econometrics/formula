@@ -18,7 +18,6 @@ pub enum Operation {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Sample {
-    pub benchmark: String,
     pub formula: String,
     pub operation: Operation,
     pub sample: usize,
