@@ -1,4 +1,4 @@
-use crate::fit::{Definition, Fit};
+use crate::fit::{Definition, Fit, FitError};
 use crate::model::{FittedFormula, FittedFormulas, ModelError};
 use crate::parse::{
     FORMULA_SEPARATOR, PIPE_SEPARATOR, ParseResult, is_identifier_character, parse_scalar,
@@ -247,6 +247,20 @@ impl Factor {
             return None;
         };
         Some((arguments.first()?, categorical.state()?))
+    }
+
+    fn contributions(self: &Arc<Self>) -> Result<Vec<ColumnMetadata>, FitError<TransformError>> {
+        let keys = match &self.kind {
+            FactorKind::Literal(_) | FactorKind::Variable(_) => vec![ComponentKey::None],
+            FactorKind::Call { transform, .. } => transform.components()?,
+        };
+        Ok(keys
+            .into_iter()
+            .enumerate()
+            .map(|(position, key)| ColumnMetadata {
+                contributions: vec![(Arc::clone(self), key, position)],
+            })
+            .collect())
     }
 
     fn validate(&self) -> Result<(), ValidationError> {
@@ -568,18 +582,15 @@ impl Term {
                 validate_numeric_field(&column.field())?;
             }
             factors.push(Arc::clone(&result.factor));
-            factor_columns.push(
-                result
-                    .output
-                    .columns()
-                    .clone()
-                    .with_factor(Arc::clone(&result.factor)),
-            );
+            factor_columns.push(MaterializedColumns::new(
+                result.output.frame().clone(),
+                result.contributions.clone(),
+            ));
             categorical.push(match result.output.codes() {
                 Some(factor_codes) => {
                     codes.push(factor_codes.codes());
                     counts.push(factor_codes.count());
-                    kept.push(result.output.frame().width() as u32);
+                    kept.push(factor_codes.kept());
                     true
                 }
                 None => false,
@@ -1129,24 +1140,27 @@ impl<M> MaterializedColumns<M> {
     }
 }
 
-impl MaterializedColumns<ComponentKey> {
-    fn with_factor(self, factor: Arc<Factor>) -> MaterializedColumns<ColumnMetadata> {
-        let metadata = self
-            .metadata
-            .into_iter()
-            .enumerate()
-            .map(|(position, key)| ColumnMetadata {
-                contributions: vec![(Arc::clone(&factor), key, position)],
-            })
-            .collect();
-
-        MaterializedColumns::new(self.frame, metadata)
-    }
-}
-
 struct FittedFactor {
     factor: Arc<Factor>,
     output: FactorData,
+    /// The contributions of each column of `output`
+    contributions: Vec<ColumnMetadata>,
+}
+
+impl FittedFactor {
+    fn new(factor: Arc<Factor>, output: FactorData) -> Result<Self, FitError<TransformError>> {
+        let contributions = factor.contributions()?;
+        assert_eq!(
+            output.frame().width(),
+            contributions.len(),
+            "each column of a factor's data must have contributions",
+        );
+        Ok(Self {
+            factor,
+            output,
+            contributions,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1348,15 +1362,15 @@ fn fit_and_transform_factors(
     let mut transformed = Vec::with_capacity(scheduled.len());
 
     for factor in scheduled {
-        let result = match &factor.kind {
-            FactorKind::Literal(value) => FittedFactor {
-                factor: Arc::clone(factor),
-                output: FactorData::from(Column::new_scalar(
+        let (fitted, output) = match &factor.kind {
+            FactorKind::Literal(value) => (
+                Arc::clone(factor),
+                FactorData::from(Column::new_scalar(
                     factor.render().into(),
                     value.clone(),
                     data.height(),
                 )),
-            },
+            ),
             FactorKind::Variable(variable) => {
                 let column = data
                     .column(&variable.definition().name)
@@ -1368,9 +1382,8 @@ fn fit_and_transform_factors(
                 let factor = Arc::new(Factor {
                     kind: FactorKind::Variable(fitted),
                 });
-                let output = FactorData::from(output);
 
-                FittedFactor { factor, output }
+                (factor, FactorData::from(output))
             }
             FactorKind::Call {
                 transform,
@@ -1397,10 +1410,10 @@ fn fit_and_transform_factors(
                     },
                 });
 
-                FittedFactor { factor, output }
+                (factor, output)
             }
         };
-        transformed.push(result)
+        transformed.push(FittedFactor::new(fitted, output)?)
     }
     Ok(transformed)
 }
@@ -1438,10 +1451,7 @@ fn transform_factors(
                 })?
             }
         };
-        transformed.push(FittedFactor {
-            factor: Arc::clone(factor),
-            output,
-        });
+        transformed.push(FittedFactor::new(Arc::clone(factor), output)?);
     }
     Ok(transformed)
 }
@@ -1655,38 +1665,57 @@ mod tests {
     use winnow::Parser;
 
     #[test]
-    fn grouped_output_keys_identify_group_and_loading_positions() -> Result<(), TransformError> {
-        let inputs = [
-            Column::new("firm".into(), [0_u32, 1]),
-            Column::new("time".into(), [1.0, 2.0]),
-            Column::new("exposure".into(), [0.5, 1.0]),
-        ]
-        .map(FactorData::from);
-        let output = Transform::G(GroupedTransform::new(false, 2))
-            .transform(&inputs.each_ref())
-            .unwrap();
+    fn grouped_output_keys_identify_group_and_loading_positions() {
+        let factor = Arc::new(Factor {
+            kind: FactorKind::Call {
+                transform: Transform::G(GroupedTransform::new(false, 2)),
+                arguments: ["firm", "time", "exposure"]
+                    .map(|name| Arc::new(Factor::from(name)))
+                    .into(),
+            },
+        });
+        let contributions = factor
+            .contributions()
+            .unwrap()
+            .into_iter()
+            .map(|metadata| {
+                let [(contributor, key, position)] = metadata.contributions.as_slice() else {
+                    panic!("each column of a call has exactly one contribution");
+                };
+                assert!(Arc::ptr_eq(contributor, &factor));
+                (key.clone(), *position)
+            })
+            .collect::<Vec<_>>();
 
         assert_eq!(
-            output.columns().metadata,
+            contributions,
             vec![
-                ComponentKey::Scalar(Scalar::from(polars::prelude::PlSmallStr::from_static(
-                    "group",
-                ))),
-                ComponentKey::Tuple(vec![
+                (
                     ComponentKey::Scalar(Scalar::from(polars::prelude::PlSmallStr::from_static(
-                        "loading"
+                        "group",
                     ))),
-                    ComponentKey::Scalar(Scalar::from(1_u64)),
-                ]),
-                ComponentKey::Tuple(vec![
-                    ComponentKey::Scalar(Scalar::from(polars::prelude::PlSmallStr::from_static(
-                        "loading"
-                    ))),
-                    ComponentKey::Scalar(Scalar::from(2_u64)),
-                ]),
+                    0
+                ),
+                (
+                    ComponentKey::Tuple(vec![
+                        ComponentKey::Scalar(Scalar::from(
+                            polars::prelude::PlSmallStr::from_static("loading")
+                        )),
+                        ComponentKey::Scalar(Scalar::from(1_u64)),
+                    ]),
+                    1
+                ),
+                (
+                    ComponentKey::Tuple(vec![
+                        ComponentKey::Scalar(Scalar::from(
+                            polars::prelude::PlSmallStr::from_static("loading")
+                        )),
+                        ComponentKey::Scalar(Scalar::from(2_u64)),
+                    ]),
+                    2
+                ),
             ],
         );
-        Ok(())
     }
 
     mod formulas {

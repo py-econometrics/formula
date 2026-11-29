@@ -477,14 +477,12 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
         let (field, input) = inputs.single()?;
-        // The omitted columns come after the kept ones, so a kept column's code is its output position
-        let columns = state
-            .kept
-            .iter()
-            .map(|(_, column)| column.levels())
-            .chain(state.omitted.iter().map(EncodedColumn::levels))
-            .collect::<Vec<_>>();
-        let codes = Codes::new(input, &state.levels, columns.into_iter())?;
+        let codes = Codes::new(
+            input,
+            &state.levels,
+            state.kept.iter().map(|(_, column)| column.levels()),
+            state.omitted.iter().map(EncodedColumn::levels),
+        )?;
         let names = state
             .kept
             .iter()

@@ -25,7 +25,7 @@ pub use state::{StateValue, TransformState};
 use std::collections::BTreeMap;
 
 use crate::fit::{Fit, FitError};
-use crate::formula::{ComponentKey, MaterializedColumns};
+use crate::formula::ComponentKey;
 pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
 use crate::transform::state::ExportState;
@@ -46,24 +46,13 @@ pub enum ParameterValue {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FactorData {
-    columns: MaterializedColumns<ComponentKey>,
+    frame: DataFrame,
     codes: Option<Codes>,
 }
 
 impl FactorData {
-    pub(crate) fn new(
-        frame: DataFrame,
-        codes: Option<Codes>,
-        components: Vec<ComponentKey>,
-    ) -> Self {
-        Self {
-            columns: MaterializedColumns::new(frame, components),
-            codes,
-        }
-    }
-
-    pub(crate) fn columns(&self) -> &MaterializedColumns<ComponentKey> {
-        &self.columns
+    pub(crate) fn new(frame: DataFrame, codes: Option<Codes>) -> Self {
+        Self { frame, codes }
     }
 
     pub(crate) fn codes(&self) -> Option<&Codes> {
@@ -71,13 +60,13 @@ impl FactorData {
     }
 
     pub(crate) fn frame(&self) -> &DataFrame {
-        self.columns.frame()
+        &self.frame
     }
 }
 
 impl From<Column> for FactorData {
     fn from(column: Column) -> Self {
-        Self::new(column.into_frame(), None, vec![ComponentKey::None])
+        Self::new(column.into_frame(), None)
     }
 }
 
@@ -203,7 +192,7 @@ impl Transform {
             ),
         };
 
-        Ok(FactorData::new(frame, codes, self.components()?))
+        Ok(FactorData::new(frame, codes))
     }
 
     /// The keys of a fitted transform's output columns

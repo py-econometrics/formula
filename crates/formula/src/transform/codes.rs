@@ -87,21 +87,27 @@ pub(super) fn fitted_levels(levels: &Series) -> PolarsResult<Vec<Scalar>> {
 #[derive(Clone, Debug)]
 pub(crate) struct Codes {
     codes: Column,
+    kept: u32,
     count: u32,
 }
 
 impl Codes {
-    /// Each row's code: the position in `columns` of the column that holds the row's value
+    /// Each row's code: the position of the column that holds the row's value among the `kept`
+    /// columns followed by the `omitted` columns
     ///
     /// Each column lists the positions in `levels` of the values it holds. A null, or a value
     /// that isn't one of `levels`, has a null code.
     pub(super) fn new<'a>(
         input: &Column,
         levels: &Series,
-        columns: impl ExactSizeIterator<Item = &'a [usize]>,
+        kept: impl ExactSizeIterator<Item = &'a [usize]>,
+        omitted: impl ExactSizeIterator<Item = &'a [usize]>,
     ) -> PolarsResult<Self> {
-        let count = columns.len() as u32;
-        let level_codes = level_columns(columns, levels.len())
+        let kept_count = kept.len() as u32;
+        let count = kept_count + omitted.len() as u32;
+        // Chaining numbers the kept columns before the omitted ones, so a kept column's code is its
+        // position among the kept columns
+        let level_codes = level_columns(kept.chain(omitted), levels.len())
             .into_iter()
             .map(|column| column as u32)
             .collect::<Vec<_>>();
@@ -138,7 +144,11 @@ impl Codes {
             )?;
             map_codes(&input.clone().into_frame(), &mapping)?
         };
-        Ok(Self { codes, count })
+        Ok(Self {
+            codes,
+            kept: kept_count,
+            count,
+        })
     }
 
     pub(super) fn indicators(
@@ -173,6 +183,10 @@ impl Codes {
 
     pub(crate) fn codes(&self) -> &Column {
         &self.codes
+    }
+
+    pub(crate) fn kept(&self) -> u32 {
+        self.kept
     }
 
     pub(crate) fn count(&self) -> u32 {
@@ -297,9 +311,11 @@ mod tests {
     fn indicators_mark_kept_codes_and_leave_omitted_codes_false() {
         let input = Column::new("x".into(), [Some("a"), Some("b"), Some("c"), None]);
         let levels = Series::new("x".into(), ["a", "b", "c"]);
-        let columns: [&[usize]; 3] = [&[0], &[1], &[2]];
-        let codes = Codes::new(&input, &levels, columns.into_iter()).unwrap();
+        let kept: [&[usize]; 2] = [&[0], &[1]];
+        let omitted: [&[usize]; 1] = [&[2]];
+        let codes = Codes::new(&input, &levels, kept.into_iter(), omitted.into_iter()).unwrap();
         let indicators = codes.indicators(["a", "b"].map(PlSmallStr::from)).unwrap();
+        assert_eq!(codes.kept(), 2);
         assert_eq!(codes.count(), 3);
         let expected = polars::df!(
             "a" => [Some(true), Some(false), Some(false), None],
@@ -319,6 +335,7 @@ mod tests {
         assert_eq!(codes.n_chunks(), 2);
         let codes = Codes {
             codes: codes.into_column(),
+            kept: 2,
             count: 3,
         };
         let indicators = codes.indicators(["a", "b"].map(PlSmallStr::from)).unwrap();
