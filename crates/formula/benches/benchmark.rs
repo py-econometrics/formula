@@ -123,7 +123,7 @@ fn main() {
         "y ~ a:C(g1)",
         "y ~ C(g1):C(year)",
         "y ~ a*b + log(a) | firm + year:g1",
-        "y ~ a*b*C(g1)*C(g2)"
+        "y ~ a*b*C(g1)*C(g2)",
     ] {
         results.samples.extend(measure_samples(
             source,
