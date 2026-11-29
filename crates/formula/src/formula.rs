@@ -228,6 +228,16 @@ impl Factor {
         }
     }
 
+    fn is_categorical(&self) -> bool {
+        matches!(
+            self.kind,
+            FactorKind::Call {
+                transform: Transform::C(_),
+                ..
+            }
+        )
+    }
+
     pub(crate) fn as_categorical(&self) -> Option<(&Factor, &CategoricalState)> {
         let FactorKind::Call {
             transform: Transform::C(categorical),
@@ -355,7 +365,8 @@ impl PartialEq for Term {
 impl FromIterator<Arc<Factor>> for Term {
     fn from_iter<T: IntoIterator<Item = Arc<Factor>>>(factors: T) -> Self {
         let mut factors = collect_unique(factors);
-        factors.sort_by_cached_key(|factor| factor.render());
+        // Sort categorical first and then lexicographically by rendered string
+        factors.sort_by_cached_key(|factor| (!factor.is_categorical(), factor.render()));
         Self {
             factors,
             combinations: None,
