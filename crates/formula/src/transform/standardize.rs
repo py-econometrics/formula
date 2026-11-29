@@ -135,6 +135,7 @@ impl Definition<StandardizeState> for StandardizeDefinition {
 mod tests {
     use super::*;
     use crate::fit::Fitted;
+    use crate::transform::FactorData;
     use polars::prelude::{Column, DataType, PlSmallStr};
 
     fn prepare(values: &[f64]) -> PreparedInput {
@@ -161,8 +162,8 @@ mod tests {
             let transform =
                 crate::transform::Transform::Standardize(crate::fit::Fit::Unfitted(definition));
             assert!(transform.state().is_none());
-            let input = [Column::new("x".into(), [1.0, 2.0, 4.0])];
-            assert!(transform.fit(&input)?.state().is_some());
+            let input = [Column::new("x".into(), [1.0, 2.0, 4.0])].map(FactorData::from);
+            assert!(transform.fit(&input.each_ref())?.state().is_some());
         }
         Ok(())
     }

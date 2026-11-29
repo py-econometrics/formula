@@ -186,7 +186,7 @@ mod tests {
     use super::*;
     use crate::ColumnSelection;
     use crate::parse::parse_expression;
-    use crate::transform::Transform;
+    use crate::transform::{FactorData, Transform};
     use polars::prelude::Column;
     use polars::prelude::DataFrame;
     use winnow::Parser;
@@ -437,13 +437,14 @@ mod tests {
         let input = [Column::new(
             "x".into(),
             [Some(1.0), Some(std::f64::consts::E), None],
-        )];
+        )]
+        .map(FactorData::from);
         let transform = Transform::Expression(ExpressionTransform::LOG);
 
         assert!(!transform.expands());
-        let transform = transform.fit(&input)?;
+        let transform = transform.fit(&input.each_ref())?;
         assert_numeric_output(
-            transform.transform(&input).unwrap().frame(),
+            transform.transform(&input.each_ref()).unwrap().frame(),
             "log(x)",
             &[Some(0.0), Some(1.0), None],
         );
@@ -455,13 +456,14 @@ mod tests {
         let input = [Column::new(
             "x".into(),
             [Some(0.0), Some(1.0), Some(-1.0), None],
-        )];
+        )]
+        .map(FactorData::from);
         let transform = Transform::Expression(ExpressionTransform::EXP);
 
         assert!(!transform.expands());
-        let transform = transform.fit(&input)?;
+        let transform = transform.fit(&input.each_ref())?;
         assert_numeric_output(
-            transform.transform(&input).unwrap().frame(),
+            transform.transform(&input.each_ref()).unwrap().frame(),
             "exp(x)",
             &[
                 Some(1.0),
@@ -484,10 +486,10 @@ mod tests {
             [Column::new("x".into(), [1.0_f64, 2.0])],
         ];
 
-        for input in cases {
+        for input in cases.map(|case| case.map(FactorData::from)) {
             assert_numeric_output(
                 Transform::Expression(ExpressionTransform::LOG)
-                    .transform(&input)
+                    .transform(&input.each_ref())
                     .unwrap()
                     .frame(),
                 "log(x)",
@@ -495,7 +497,7 @@ mod tests {
             );
             assert_numeric_output(
                 Transform::Expression(ExpressionTransform::EXP)
-                    .transform(&input)
+                    .transform(&input.each_ref())
                     .unwrap()
                     .frame(),
                 "exp(x)",
@@ -541,14 +543,16 @@ mod tests {
             [Column::new("x".into(), [true, false])],
         ];
 
-        for input in cases {
+        for input in cases.map(|case| case.map(FactorData::from)) {
             for transform in [
                 Transform::Expression(ExpressionTransform::LOG),
                 Transform::Expression(ExpressionTransform::EXP),
             ] {
-                let transform = transform.fit(&input).expect("stateless fitting succeeds");
+                let transform = transform
+                    .fit(&input.each_ref())
+                    .expect("stateless fitting succeeds");
                 assert!(matches!(
-                    transform.transform(&input),
+                    transform.transform(&input.each_ref()),
                     Err(crate::FitError::Transform(
                         TransformError::NonNumericInput { .. }
                     ))
@@ -559,16 +563,20 @@ mod tests {
 
     #[test]
     fn numeric_transforms_preserve_empty_and_all_null_inputs() -> Result<(), TransformError> {
-        let empty = [Column::new("x".into(), Vec::<f64>::new())];
-        let all_null = [Column::new("x".into(), [None::<f64>, None])];
+        let empty = [Column::new("x".into(), Vec::<f64>::new())].map(FactorData::from);
+        let all_null = [Column::new("x".into(), [None::<f64>, None])].map(FactorData::from);
 
         for (transform, name) in [
             (Transform::Expression(ExpressionTransform::LOG), "log(x)"),
             (Transform::Expression(ExpressionTransform::EXP), "exp(x)"),
         ] {
-            assert_numeric_output(transform.transform(&empty).unwrap().frame(), name, &[]);
             assert_numeric_output(
-                transform.transform(&all_null).unwrap().frame(),
+                transform.transform(&empty.each_ref()).unwrap().frame(),
+                name,
+                &[],
+            );
+            assert_numeric_output(
+                transform.transform(&all_null.each_ref()).unwrap().frame(),
                 name,
                 &[None, None],
             );
@@ -579,20 +587,20 @@ mod tests {
     #[test]
     fn numeric_transforms_follow_float_domain_and_overflow_behavior() -> Result<(), TransformError>
     {
-        let input = [Column::new("x".into(), [-1.0_f64, 0.0, 1.0])];
+        let input = [Column::new("x".into(), [-1.0_f64, 0.0, 1.0])].map(FactorData::from);
         assert_numeric_output(
             Transform::Expression(ExpressionTransform::LOG)
-                .transform(&input)
+                .transform(&input.each_ref())
                 .unwrap()
                 .frame(),
             "log(x)",
             &[Some(f64::NAN), Some(f64::NEG_INFINITY), Some(0.0)],
         );
 
-        let input = [Column::new("x".into(), [1000.0_f64])];
+        let input = [Column::new("x".into(), [1000.0_f64])].map(FactorData::from);
         assert_numeric_output(
             Transform::Expression(ExpressionTransform::EXP)
-                .transform(&input)
+                .transform(&input.each_ref())
                 .unwrap()
                 .frame(),
             "exp(x)",

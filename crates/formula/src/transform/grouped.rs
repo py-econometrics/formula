@@ -127,7 +127,7 @@ impl GroupedTransform {
 mod tests {
     use super::*;
     use crate::fit::FitError;
-    use crate::transform::Transform;
+    use crate::transform::{FactorData, Transform};
     use polars::error::PolarsError;
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
@@ -276,9 +276,10 @@ mod tests {
         let inputs = [
             Column::new("firm".into(), [0_u32, 1]),
             Column::new("time".into(), [1.0]),
-        ];
+        ]
+        .map(FactorData::from);
         assert!(matches!(
-            Transform::G(GroupedTransform::new(false, 1)).transform(&inputs),
+            Transform::G(GroupedTransform::new(false, 1)).transform(&inputs.each_ref()),
             Err(FitError::Transform(TransformError::Polars(
                 PolarsError::ShapeMismatch(_)
             )))
@@ -299,14 +300,15 @@ mod tests {
         let inputs = [
             Column::new("firm".into(), [0_u32, 1]),
             Column::new("time".into(), [1_i32, 2]),
-        ];
-        let before_fit = transform.transform(&inputs).unwrap();
-        let fitted = transform.fit(&inputs)?;
+        ]
+        .map(FactorData::from);
+        let before_fit = transform.transform(&inputs.each_ref()).unwrap();
+        let fitted = transform.fit(&inputs.each_ref())?;
         assert_eq!(transform, fitted);
         assert!(
             before_fit
                 .frame()
-                .equals_missing(fitted.transform(&inputs).unwrap().frame())
+                .equals_missing(fitted.transform(&inputs.each_ref()).unwrap().frame())
         );
         assert!(matches!(
             fitted.transform(&[]),

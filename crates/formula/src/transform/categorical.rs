@@ -566,7 +566,7 @@ impl CategoricalState {
 mod tests {
     use super::*;
     use crate::fit::{Fit, Fitted};
-    use crate::transform::Transform;
+    use crate::transform::{FactorData, Transform};
     use polars::prelude::{CategoricalPhysical, Categories, Column, FrozenCategories};
 
     fn native_dtypes() -> Vec<DataType> {
@@ -930,12 +930,13 @@ mod tests {
         )));
 
         assert!(transform.expands());
+        let arguments = input.clone().map(FactorData::from);
         assert!(matches!(
-            transform.transform(&input),
+            transform.transform(&arguments.each_ref()),
             Err(crate::FitError::NotFitted)
         ));
-        let transform = transform.fit(&input)?;
-        let output = transform.transform(&input).unwrap();
+        let transform = transform.fit(&arguments.each_ref())?;
+        let output = transform.transform(&arguments.each_ref()).unwrap();
         let Transform::C(Fit::Fitted(categorical)) = &transform else {
             unreachable!();
         };

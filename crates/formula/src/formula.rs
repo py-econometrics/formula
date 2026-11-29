@@ -5,9 +5,9 @@ use crate::parse::{
 };
 use crate::selection::ColumnSelection;
 use crate::transform::{
-    ArgumentCount, CategoricalDefinition, CategoricalState, Combinations, GroupedTransform,
-    IntegerEncodingDefinition, IntegerEncodingState, ParameterValue, Transform, TransformError,
-    TransformOutput, validate_numeric_field,
+    ArgumentCount, CategoricalDefinition, CategoricalState, Combinations, FactorData,
+    GroupedTransform, IntegerEncodingDefinition, IntegerEncodingState, ParameterValue, Transform,
+    TransformError, validate_numeric_field,
 };
 use crate::{SelectionError, TransformState};
 use polars::prelude::{
@@ -1135,7 +1135,7 @@ impl MaterializedColumns<ComponentKey> {
 
 struct FittedFactor {
     factor: Arc<Factor>,
-    output: TransformOutput,
+    output: FactorData,
 }
 
 #[derive(Clone, Debug)]
@@ -1340,12 +1340,11 @@ fn fit_and_transform_factors(
         let result = match &factor.kind {
             FactorKind::Literal(value) => FittedFactor {
                 factor: Arc::clone(factor),
-                output: TransformOutput::new(
-                    Column::new_scalar(factor.render().into(), value.clone(), data.height())
-                        .into_frame(),
-                    None,
-                    vec![ComponentKey::None],
-                ),
+                output: FactorData::from(Column::new_scalar(
+                    factor.render().into(),
+                    value.clone(),
+                    data.height(),
+                )),
             },
             FactorKind::Variable(variable) => {
                 let column = data
@@ -1358,8 +1357,7 @@ fn fit_and_transform_factors(
                 let factor = Arc::new(Factor {
                     kind: FactorKind::Variable(fitted),
                 });
-                let output =
-                    TransformOutput::new(output.into_frame(), None, vec![ComponentKey::None]);
+                let output = FactorData::from(output);
 
                 FittedFactor { factor, output }
             }
@@ -1368,11 +1366,11 @@ fn fit_and_transform_factors(
                 arguments,
             } => {
                 let mut fitted_arguments = Vec::with_capacity(arguments.len());
-                let mut inputs = Vec::new();
+                let mut inputs = Vec::with_capacity(arguments.len());
                 for argument in arguments {
                     let result = lookup_factor(&transformed, argument, true);
                     fitted_arguments.push(Arc::clone(&result.factor));
-                    inputs.extend(result.output.frame().columns().iter().cloned());
+                    inputs.push(&result.output);
                 }
 
                 let transform = transform.fit(&inputs).map_err(|error| {
@@ -1404,32 +1402,26 @@ fn transform_factors(
 
     for factor in scheduled {
         let output = match &factor.kind {
-            FactorKind::Literal(value) => TransformOutput::new(
-                Column::new_scalar(factor.render().into(), value.clone(), data.height())
-                    .into_frame(),
-                None,
-                vec![ComponentKey::None],
-            ),
+            FactorKind::Literal(value) => FactorData::from(Column::new_scalar(
+                factor.render().into(),
+                value.clone(),
+                data.height(),
+            )),
             FactorKind::Variable(variable) => {
                 let column = data
                     .column(&variable.definition().name)
                     .map_err(TransformError::from)?;
 
-                TransformOutput::new(
-                    variable.transform(column)?.into_frame(),
-                    None,
-                    vec![ComponentKey::None],
-                )
+                FactorData::from(variable.transform(column)?)
             }
             FactorKind::Call {
                 transform,
                 arguments,
             } => {
-                let mut inputs = Vec::new();
-                for argument in arguments {
-                    let result = lookup_factor(&transformed, argument, false);
-                    inputs.extend(result.output.frame().columns().iter().cloned());
-                }
+                let inputs = arguments
+                    .iter()
+                    .map(|argument| &lookup_factor(&transformed, argument, false).output)
+                    .collect::<Vec<_>>();
                 transform.transform(&inputs).map_err(|error| {
                     ModelError::TransformCall(format!("{}: {error}", factor.render()))
                 })?
@@ -1657,9 +1649,10 @@ mod tests {
             Column::new("firm".into(), [0_u32, 1]),
             Column::new("time".into(), [1.0, 2.0]),
             Column::new("exposure".into(), [0.5, 1.0]),
-        ];
+        ]
+        .map(FactorData::from);
         let output = Transform::G(GroupedTransform::new(false, 2))
-            .transform(&inputs)
+            .transform(&inputs.each_ref())
             .unwrap();
 
         assert_eq!(
@@ -4275,9 +4268,10 @@ mod tests {
             let inputs = [
                 data.column("f1").unwrap().clone(),
                 data.column("f2").unwrap().clone(),
-            ];
-            let summed = inner.transform(&inputs).unwrap();
-            let expected = outer.transform(&[summed.frame()[0].clone()]).unwrap();
+            ]
+            .map(FactorData::from);
+            let summed = inner.transform(&inputs.each_ref()).unwrap();
+            let expected = outer.transform(&[&summed]).unwrap();
             assert!(design.frame().equals_missing(expected.frame()));
         }
     }
