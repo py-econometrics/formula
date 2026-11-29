@@ -58,6 +58,9 @@ The `categorical` workload applies `C` to a string column; `integer` encodes it
 as a fixed effect using pipe syntax. Their `_native` counterparts use a
 categorical copy of the same column.
 Categorical conversion happens during data construction, outside timing.
+The `mixed_interactions` workload, `y ~ a*b*C(g1)*C(g2)`, expands to every
+interaction of two numeric and two categorical columns, so its terms share
+categorical and numeric parts.
 
 The twelve workloads cover numeric interactions, expression transforms, raw and
 orthogonal degree-3 polynomials, categorical encoding, integer encoding,
