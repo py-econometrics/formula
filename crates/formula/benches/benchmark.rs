@@ -49,7 +49,6 @@ fn sample_data(rows: usize) -> PolarsResult<DataFrame> {
 }
 
 fn measure_samples(
-    benchmark: &str,
     formula: &str,
     operation: Operation,
     samples: usize,
@@ -63,7 +62,6 @@ fn measure_samples(
             let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
             // Inspect and drop the output after timing.
             Sample {
-                benchmark: benchmark.to_owned(),
                 formula: formula.to_owned(),
                 operation,
                 sample,
@@ -112,23 +110,22 @@ fn main() {
         threads: env::var("POLARS_MAX_THREADS").ok(),
         samples: Vec::new(),
     };
-    for (name, source) in [
-        ("numeric", "y ~ a*b"),
-        ("transform", "y ~ log(a) + sqrt(b)"),
-        ("polynomial_raw_degree3", "y ~ poly(a, degree=3, raw=true)"),
-        ("polynomial_orthogonal_degree3", "y ~ poly(a, degree=3)"),
-        ("categorical", "y ~ C(g1)"),
-        ("categorical_native", "y ~ C(g_cat)"),
-        ("categorical_many", "y ~ C(year)"),
-        ("integer", "y ~ a | g1"),
-        ("integer_native", "y ~ a | g_cat"),
-        ("interaction", "y ~ a:C(g1)"),
-        ("categorical_interaction", "y ~ C(g1):C(year)"),
-        ("mixed_interactions", "y ~ a*b*C(g1)*C(g2)"),
-        ("fixed_effects", "y ~ a*b + log(a) | firm + year:g1"),
+    for source in [
+        "y ~ a*b",
+        "y ~ log(a) + sqrt(b)",
+        "y ~ poly(a, degree=3, raw=true)",
+        "y ~ poly(a, degree=3)",
+        "y ~ C(g1)",
+        "y ~ C(g_cat)",
+        "y ~ C(year)",
+        "y ~ a | g1",
+        "y ~ a | g_cat",
+        "y ~ a:C(g1)",
+        "y ~ C(g1):C(year)",
+        "y ~ a*b + log(a) | firm + year:g1",
+        "y ~ a*b*C(g1)*C(g2)",
     ] {
         results.samples.extend(measure_samples(
-            name,
             source,
             Operation::ParseAndFit,
             samples,
@@ -144,7 +141,6 @@ fn main() {
             .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         results.samples.extend(measure_samples(
-            name,
             source,
             Operation::Transform,
             samples,
