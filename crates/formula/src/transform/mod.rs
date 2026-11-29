@@ -210,8 +210,7 @@ impl Transform {
                     .iter()
                     .map(|&argument| argument.clone())
                     .collect::<Vec<_>>();
-                let (frame, codes) = interaction.transform(&inputs)?;
-                (frame, Some(codes))
+                interaction.transform(&inputs)?
             }
         };
 

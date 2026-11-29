@@ -33,6 +33,7 @@ fn sample_data(rows: usize) -> PolarsResult<DataFrame> {
                 Some("second")
             }
         }).collect::<Vec<_>>(),
+        "g2" => (0..rows).map(|i| ["low", "middle", "high"][i % 3]).collect::<Vec<_>>(),
         "firm" => (0..rows).map(|i| format!("firm_{}", i % 10_000)).collect::<Vec<_>>(),
         "year" => (0..rows).map(|i| 2000 + ((i / 10_000) % 20) as i32).collect::<Vec<_>>(),
     )?;
@@ -123,6 +124,7 @@ fn main() {
         ("integer_native", "y ~ a | g_cat"),
         ("interaction", "y ~ a:C(g1)"),
         ("categorical_interaction", "y ~ C(g1):C(year)"),
+        ("mixed_interactions", "y ~ a*b*C(g1)*C(g2)"),
         ("fixed_effects", "y ~ a*b + log(a) | firm + year:g1"),
     ] {
         results.samples.extend(measure_samples(

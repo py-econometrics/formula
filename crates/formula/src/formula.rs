@@ -10,7 +10,7 @@ use crate::transform::{
     Transform, TransformError, validate_numeric_field,
 };
 use crate::{SelectionError, TransformState};
-use polars::prelude::{AnyValue, Column, DataFrame, DataType, PolarsResult, Scalar};
+use polars::prelude::{AnyValue, Column, DataFrame, DataType, Field, PolarsResult, Scalar};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use winnow::Parser;
@@ -521,76 +521,10 @@ impl Term {
             .collect()
     }
 
-    fn assemble_columns(
-        &self,
-        height: usize,
-        factor_columns: Vec<MaterializedColumns<ColumnMetadata>>,
-    ) -> Result<MaterializedColumns<ColumnMetadata>, TransformError> {
-        if self.is_intercept() {
-            let column = Column::new_scalar(
-                Self::INTERCEPT_COLUMN_NAME.into(),
-                Scalar::from(1.0_f64),
-                height,
-            );
-            return Ok(MaterializedColumns::single_column(
-                column.into_frame(),
-                ColumnMetadata {
-                    contributions: Vec::new(),
-                },
-            ));
-        }
-        let mut column_groups = factor_columns.into_iter();
-        let mut columns = column_groups
-            .next()
-            .expect("non-intercept terms contain at least one factor");
-        for right_columns in column_groups {
-            let left_columns = columns
-                .iter()
-                .map(|(column, metadata)| Ok((column.cast(&DataType::Float64)?, metadata)))
-                .collect::<PolarsResult<Vec<_>>>()?;
-
-            let right_columns = right_columns
-                .iter()
-                .map(|(column, metadata)| Ok((column.cast(&DataType::Float64)?, metadata)))
-                .collect::<PolarsResult<Vec<_>>>()?;
-
-            let mut interactions = Vec::new();
-            let mut metadata = Vec::new();
-            for (left_column, left_metadata) in &left_columns {
-                for (right_column, right_metadata) in &right_columns {
-                    // Combine columns
-                    interactions.push((left_column * right_column)?.with_name(
-                        format!("{}:{}", left_column.name(), right_column.name()).into(),
-                    ));
-                    // Combine metadata
-                    metadata.push(ColumnMetadata {
-                        contributions: left_metadata
-                            .contributions
-                            .iter()
-                            .chain(&right_metadata.contributions)
-                            .cloned()
-                            .collect(),
-                    });
-                }
-            }
-
-            columns = MaterializedColumns::new(DataFrame::new(height, interactions)?, metadata);
-        }
-
-        Ok(columns)
-    }
-
     fn interaction(&self, fitting: bool) -> Option<Arc<Factor>> {
         if !fitting {
             return self.interaction.clone();
         }
-        // Three or more categorical factors interact from left to right, so `C(a):C(b):C(c)` is the
-        // interaction of the interaction of `C(a)` and `C(b)` with `C(c)`
-        let mut categorical = self
-            .factors
-            .iter()
-            .filter(|factor| factor.is_categorical())
-            .cloned();
         // The unfitted interaction of `left` and `right`
         let interact = |left: Arc<Factor>, right: Arc<Factor>| {
             Arc::new(Factor {
@@ -600,9 +534,20 @@ impl Term {
                 },
             })
         };
-        let first = categorical.next()?;
-        let second = categorical.next()?;
-        Some(categorical.fold(interact(first, second), interact))
+        // Interactions are sorted so that categoricals come before numeric factors
+        let (categorical, numeric): (Vec<_>, Vec<_>) = self
+            .factors
+            .iter()
+            .cloned()
+            .partition(|factor| factor.is_categorical());
+        let [categorical, numeric] =
+            [categorical, numeric].map(|part| part.into_iter().reduce(interact));
+        match (categorical, numeric) {
+            (Some(categorical), Some(numeric)) => Some(interact(categorical, numeric)),
+            // A term with one factor has no interaction
+            (Some(part), None) | (None, Some(part)) => (self.factors.len() > 1).then_some(part),
+            (None, None) => None,
+        }
     }
 
     fn assemble(
@@ -610,32 +555,39 @@ impl Term {
         height: usize,
         transformed: &[FittedFactor],
         fitting: bool,
-    ) -> Result<(Self, MaterializedColumns<ColumnMetadata>), TransformError> {
+    ) -> (Self, MaterializedColumns<ColumnMetadata>) {
+        let factors = self
+            .factors
+            .iter()
+            .map(|factor| Arc::clone(&lookup_factor(transformed, factor, fitting).factor))
+            .collect();
         let interaction = self
             .interaction(fitting)
             .map(|interaction| lookup_factor(transformed, &interaction, fitting));
-        let mut factors = Vec::with_capacity(self.factors.len());
-        let mut factor_columns = Vec::with_capacity(self.factors.len());
-        factor_columns.extend(interaction.map(FittedFactor::columns));
-        for factor in &self.factors {
-            let result = lookup_factor(transformed, factor, fitting);
-            if let FactorKind::Variable(_) = &factor.kind {
-                let [column] = result.output.frame().columns() else {
-                    unreachable!("a variable transforms to exactly one column");
-                };
-                validate_numeric_field(&column.field())?;
-            }
-            factors.push(Arc::clone(&result.factor));
-            if interaction.is_none() || !factor.is_categorical() {
-                factor_columns.push(result.columns());
-            }
-        }
+        // A term's columns are those of its interaction or of its only factor, and the intercept's
+        // is a constant column
+        let columns = match (interaction, self.factors.as_slice()) {
+            (Some(interaction), _) => interaction.columns(),
+            (None, [factor]) => lookup_factor(transformed, factor, fitting).columns(),
+            (None, []) => MaterializedColumns::single_column(
+                Column::new_scalar(
+                    Self::INTERCEPT_COLUMN_NAME.into(),
+                    Scalar::from(1.0_f64),
+                    height,
+                )
+                .into_frame(),
+                ColumnMetadata {
+                    contributions: Vec::new(),
+                },
+            ),
+            (None, _) => unreachable!("a term with two or more factors has an interaction"),
+        };
         let term = Self {
             factors,
             interaction: interaction.map(|result| Arc::clone(&result.factor)),
         };
 
-        Ok((term, self.assemble_columns(height, factor_columns)?))
+        (term, columns)
     }
 }
 
@@ -1424,7 +1376,7 @@ fn assemble_terms(
     height: usize,
     factors: &[FittedFactor],
     fitting: bool,
-) -> Result<Vec<FittedTerm>, TransformError> {
+) -> Vec<FittedTerm> {
     let mut transformed: Vec<FittedTerm> = Vec::new();
 
     for &term in terms {
@@ -1434,11 +1386,11 @@ fn assemble_terms(
         {
             continue;
         }
-        let (term, columns) = term.assemble(height, factors, fitting)?;
+        let (term, columns) = term.assemble(height, factors, fitting);
         transformed.push(FittedTerm { term, columns });
     }
 
-    Ok(transformed)
+    transformed
 }
 
 pub(crate) fn transform_terms(
@@ -1447,16 +1399,29 @@ pub(crate) fn transform_terms(
 ) -> Result<Vec<FittedTerm>, ModelError> {
     let scheduled = schedule_factors(terms, false);
     let factors = transform_factors(&scheduled, data)?;
-    Ok(assemble_terms(terms, data.height(), &factors, false)?)
+    Ok(assemble_terms(terms, data.height(), &factors, false))
 }
 
 fn fit_and_transform_terms(
     terms: &[&Term],
     data: &DataFrame,
 ) -> Result<Vec<FittedTerm>, ModelError> {
+    // Lowering encodes each bare variable of a term whose column is a string, categorical, enum or
+    // Boolean as `C`, so the remaining ones must be numeric. Transforming needs no check, since a
+    // fitted variable rejects any dtype other than the one it was fitted with
+    for factor in terms.iter().flat_map(|term| &term.factors) {
+        if let FactorKind::Variable(variable) = &factor.kind {
+            let name = variable.definition().name();
+            let column = data.column(name).map_err(TransformError::from)?;
+            validate_numeric_field(&Field::new(
+                render_column_name(name).into(),
+                column.dtype().clone(),
+            ))?;
+        }
+    }
     let scheduled = schedule_factors(terms, true);
     let factors = fit_and_transform_factors(&scheduled, data)?;
-    Ok(assemble_terms(terms, data.height(), &factors, true)?)
+    Ok(assemble_terms(terms, data.height(), &factors, true))
 }
 
 /// Whether `left` and `right` are the same factor:
@@ -3118,8 +3083,8 @@ mod tests {
         )
         .unwrap();
         for (source, calls) in [
-            // `C(f)`, `C(g)` and their interaction
-            ("y ~ a:C(f):C(g) + b:C(f):C(g)", 3),
+            // `C(f)`, `C(g)`, their interaction, and its interactions with `a` and with `b`
+            ("y ~ a:C(f):C(g) + b:C(f):C(g)", 5),
             // `C(f)`, `C(g)`, `C(h)`, the interaction of `C(f)` and `C(g)`, and the interaction
             // of that interaction with `C(h)`
             ("y ~ C(f):C(g) + C(f):C(g):C(h)", 5),
@@ -3133,6 +3098,77 @@ mod tests {
             TRANSFORM_CALLS.set((0, 0));
             model.transform(&data).unwrap();
             assert_eq!(TRANSFORM_CALLS.get(), (0, calls), "{source}");
+        }
+    }
+
+    #[test]
+    fn terms_share_the_interactions_of_their_numeric_factors() {
+        use crate::transform::TRANSFORM_CALLS;
+
+        let data = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0],
+            "a" => [1.0, 2.0, 3.0, 4.0],
+            "b" => [4.0, 3.0, 2.0, 1.0],
+            "c" => [2.0, 1.0, 4.0, 3.0],
+            "f" => ["p", "p", "q", "q"],
+            "g" => ["u", "v", "u", "v"],
+        )
+        .unwrap();
+        for (source, calls) in [
+            // The interaction of `a` and `b`, and its interaction with `c`
+            ("y ~ a:b + a:b:c", 2),
+            // `C(f)`, `C(g)`, the interaction of `a` and `b`, and the interactions of `C(f)` and of
+            // `C(g)` with it
+            ("y ~ a:b:C(f) + a:b:C(g)", 5),
+        ] {
+            // Fitting fits and transforms each transform call once
+            TRANSFORM_CALLS.set((0, 0));
+            let model = fit(source, &data);
+            assert_eq!(TRANSFORM_CALLS.get(), (calls, calls), "{source}");
+
+            // Transforming transforms each fitted transform call once
+            TRANSFORM_CALLS.set((0, 0));
+            model.transform(&data).unwrap();
+            assert_eq!(TRANSFORM_CALLS.get(), (0, calls), "{source}");
+        }
+    }
+
+    #[test]
+    fn mixed_interactions_multiply_indicators_by_the_product_of_the_numeric_factors() {
+        // In the first row, the product of `x` and `z` overflows to infinity
+        let data = polars::df!(
+            "y" => [1.0, 2.0],
+            "f" => ["p", "q"],
+            "x" => [1e200, -2.0],
+            "z" => [1e200, 3.0],
+        )
+        .unwrap();
+        let models = crate::parse("y ~ C(f):x:z - 1")
+            .unwrap()
+            .fit(&data, ColumnSelection::All)
+            .unwrap();
+        let fitted = models.iter().next().unwrap().clone();
+        let transformed = fitted.transform(&data).unwrap();
+
+        for model in [&fitted, &transformed] {
+            let frame = model.expression(Role::Independent).unwrap().frame();
+            let column = |name: &str| {
+                frame
+                    .column(name)
+                    .unwrap()
+                    .f64()
+                    .unwrap()
+                    .into_no_null_iter()
+                    .collect::<Vec<_>>()
+            };
+            let p = column("C(f)[`p`]:x:z");
+            assert_eq!(p[0], f64::INFINITY);
+            // A false indicator keeps the sign of the product
+            assert_eq!(p[1].to_bits(), (-0.0_f64).to_bits());
+            let q = column("C(f)[`q`]:x:z");
+            // A false indicator times an infinite product is NaN
+            assert!(q[0].is_nan());
+            assert_eq!(q[1], -6.0);
         }
     }
 
@@ -3507,28 +3543,35 @@ mod tests {
             )
             .unwrap();
 
-            for (source, width) in [
-                ("y ~ C(g) + sw0(x)", 3),
-                ("y ~ C(g, omit='a') + sw0(x)", 3),
-                ("y ~ (C(g, omit='a') + C(g, omit='a'))*z + sw0(x)", 6),
+            // A formula with `*z` also has the interaction of its transform call with `z`
+            for (source, width, calls) in [
+                ("y ~ C(g) + sw0(x)", 3, 1),
+                ("y ~ C(g, omit='a') + sw0(x)", 3, 1),
+                ("y ~ (C(g, omit='a') + C(g, omit='a'))*z + sw0(x)", 6, 2),
                 (
                     "y ~ (poly(x, degree=2, raw=true) + poly(x, raw=true, degree=2))*z + sw0(x)",
                     6,
+                    2,
                 ),
                 (
                     "y ~ (poly(x, degree=2) + poly(x, raw=false, degree=2))*z + sw0(x)",
                     6,
+                    2,
                 ),
-                ("y ~ (poly(x) + poly(x, degree=1, raw=false))*z + sw0(x)", 4),
+                (
+                    "y ~ (poly(x) + poly(x, degree=1, raw=false))*z + sw0(x)",
+                    4,
+                    2,
+                ),
             ] {
                 let specification = crate::parse(source).unwrap();
                 TRANSFORM_CALLS.set((0, 0));
                 let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-                assert_eq!(TRANSFORM_CALLS.get(), (1, 1), "{source}");
+                assert_eq!(TRANSFORM_CALLS.get(), (calls, calls), "{source}");
 
                 TRANSFORM_CALLS.set((0, 0));
                 let applied = collection.transform(&input).unwrap();
-                assert_eq!(TRANSFORM_CALLS.get(), (0, 1), "{source}");
+                assert_eq!(TRANSFORM_CALLS.get(), (0, calls), "{source}");
 
                 for models in [&collection, &applied] {
                     assert_eq!(models.len(), 2);
@@ -3631,7 +3674,8 @@ mod tests {
         let models = specification
             .fit(&training, ColumnSelection::FullRank)
             .unwrap();
-        assert_eq!(TRANSFORM_CALLS.get(), (3, 3));
+        // `sqrt`, `exp`, `sqrt` and the interaction with `x`, which both models share
+        assert_eq!(TRANSFORM_CALLS.get(), (4, 4));
 
         let assert_shared = |models: &crate::FittedFormulas, expected: &[Option<f64>]| {
             let designs = models
@@ -3671,7 +3715,7 @@ mod tests {
         .unwrap();
         TRANSFORM_CALLS.set((0, 0));
         let applied = models.transform(&input).unwrap();
-        assert_eq!(TRANSFORM_CALLS.get(), (0, 3));
+        assert_eq!(TRANSFORM_CALLS.get(), (0, 4));
         assert_shared(
             &applied,
             &[Some(4.0 * std::f64::consts::E.sqrt()), Some(5.0), None],
@@ -3706,8 +3750,9 @@ mod tests {
             .fit(&training, ColumnSelection::FullRank)
             .unwrap();
         let model = models.iter().next().unwrap();
-        // Each transform runs once across both local roles and the child.
-        assert_eq!(TRANSFORM_CALLS.get(), (2, 2));
+        // Each transform runs once across both local roles and the child: `sqrt`, `exp` and the
+        // interaction of `sqrt(g)` with `x`
+        assert_eq!(TRANSFORM_CALLS.get(), (3, 3));
 
         let sqrt = &model.expression(Role::Dependent).unwrap().terms()[0]
             .term
@@ -3736,7 +3781,7 @@ mod tests {
             polars::df!("g" => [Some(1.0), Some(0.0), None], "x" => [5.0, 6.0, 7.0]).unwrap();
         TRANSFORM_CALLS.set((0, 0));
         let applied = model.transform(&input).unwrap();
-        assert_eq!(TRANSFORM_CALLS.get(), (0, 2));
+        assert_eq!(TRANSFORM_CALLS.get(), (0, 3));
         assert!(Arc::ptr_eq(
             sqrt,
             &applied.expression(Role::Dependent).unwrap().terms()[0]
@@ -3849,7 +3894,8 @@ mod tests {
             ("log(x) ~ log(x) - 1", 2),
             ("C(x) ~ C(x) - 1", 2),
             ("C(x, omit='a') ~ C(x, omit='a') - 1", 2),
-            ("C(x):z ~ z:C(x) - 1", 3),
+            // The two sides share the interaction of `C(x)` and `z`
+            ("C(x):z ~ z:C(x) - 1", 4),
             // The two sides share the interaction of `C(x, omit='a')` and `C(z)`
             ("C(x, omit='a'):C(z) ~ C(z):C(x, omit='a') - 1", 5),
             ("poly(x, raw=true) ~ poly(x, degree=1, raw=true) - 1", 2),

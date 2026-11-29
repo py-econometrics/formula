@@ -2,56 +2,105 @@ use super::codes::Codes;
 use super::input::argument_column_name;
 use super::{ArgumentCount, FactorData, TransformDefinition, TransformError};
 use crate::fit::Definition;
-use polars::prelude::{Column, DataFrame, DataType, NamedFrom, PlSmallStr, PolarsResult, Series};
+use polars::prelude::{
+    Column, DataFrame, DataType, Expr, IntoLazy, NULL, NamedFrom, PlSmallStr, PolarsResult, Series,
+    col, lit, when,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InteractionDefinition;
 
 #[derive(Debug)]
-pub(crate) struct InteractionState {
-    /// The number of codes of the left and of the right argument
-    counts: [u32; 2],
-    /// The observed joint codes `left * counts[1] + right`. Combinations in which both codes are
-    /// kept come first, then those in which either code is omitted
-    observed: Vec<u64>,
-    /// The number of observed combinations whose codes are both kept
-    kept: u32,
+pub(crate) enum InteractionState {
+    Categorical {
+        /// The number of codes of the left and of the right argument
+        counts: [u32; 2],
+        /// The observed joint codes `left * counts[1] + right`. Combinations in which both codes
+        /// are kept come first, then those in which either code is omitted
+        observed: Vec<u64>,
+        /// The number of observed combinations whose codes are both kept
+        kept: u32,
+    },
+    Mixed {
+        /// The number of columns of the left and of the right argument
+        widths: [usize; 2],
+    },
 }
 
 impl InteractionState {
     pub(crate) fn argument_columns(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        let right_count = u64::from(self.counts[1]);
-        self.observed[..self.kept as usize]
-            .iter()
-            .map(move |&joint| {
-                (
-                    (joint / right_count) as usize,
-                    (joint % right_count) as usize,
-                )
-            })
+        let (right_count, columns) = match self {
+            Self::Categorical { counts, kept, .. } => (u64::from(counts[1]), *kept as usize),
+            Self::Mixed { widths } => (widths[1] as u64, widths[0] * widths[1]),
+        };
+        (0..columns).map(move |column| {
+            // A joint index is `left * right_count + right`. The columns of a product are all
+            // pairs, so the joint index of a product's column is the column's position
+            let joint = match self {
+                Self::Categorical { observed, .. } => observed[column],
+                Self::Mixed { .. } => column as u64,
+            };
+            let (left, right) = decode_joint_code(joint, right_count);
+            (left as usize, right as usize)
+        })
     }
 }
 
-/// The codes of the two arguments of an interaction
-fn argument_codes(inputs: &[FactorData]) -> Result<[&Codes; 2], TransformError> {
+/// The two arguments of an interaction
+fn arguments(inputs: &[FactorData]) -> Result<[&FactorData; 2], TransformError> {
     let [left, right] = inputs else {
         return Err(TransformError::InputCountMismatch {
             expected: ArgumentCount::Exactly(2),
             actual: inputs.len(),
         });
     };
-    Ok([left, right].map(|argument| {
-        argument
-            .codes()
-            .expect("the arguments of an interaction are categorical")
-    }))
+    Ok([left, right])
 }
 
-/// Each row's joint code `left * right.count() + right`, null where either code is null
-fn joint_codes(left: &Codes, right: &Codes) -> PolarsResult<Column> {
+/// Encode a row's left and right code into the joint code `left * right.count() + right`
+fn encode_joint_codes(left: &Codes, right: &Codes) -> PolarsResult<Column> {
     let left = left.codes().cast(&DataType::UInt64)?;
     let right_codes = right.codes().cast(&DataType::UInt64)?;
     (&left * u64::from(right.count())) + right_codes
+}
+
+/// Decode the code of a combination into its left and right code
+fn decode_joint_code(joint: u64, right_count: u64) -> (u64, u64) {
+    (joint / right_count, joint % right_count)
+}
+
+fn indicator_product(indicator: Expr, values: Expr) -> Expr {
+    let values = values.cast(DataType::Float64);
+    when(indicator.clone().is_null())
+        .then(lit(NULL).cast(DataType::Float64))
+        .when(indicator)
+        .then(values.clone())
+        .otherwise(values * lit(0.0))
+}
+
+fn fit_combinations(left: &Codes, right: &Codes) -> Result<InteractionState, TransformError> {
+    let mut observed = encode_joint_codes(left, right)?
+        .drop_nulls()
+        .unique()?
+        .u64()?
+        .into_no_null_iter()
+        .collect::<Vec<_>>();
+    observed.sort_unstable();
+    // Partition into combinations of codes that are kept by both the left and the right side
+    let right_count = u64::from(right.count());
+    let is_kept = |joint: &u64| {
+        let (left_code, right_code) = (joint / right_count, joint % right_count);
+        left_code < u64::from(left.kept()) && right_code < u64::from(right.kept())
+    };
+    let (mut kept, omitted): (Vec<_>, Vec<_>) = observed.into_iter().partition(is_kept);
+    let kept_count = kept.len() as u32;
+    kept.extend(omitted);
+
+    Ok(InteractionState::Categorical {
+        counts: [left.count(), right.count()],
+        observed: kept,
+        kept: kept_count,
+    })
 }
 
 impl TransformDefinition for InteractionDefinition {
@@ -74,34 +123,16 @@ impl TransformDefinition for InteractionDefinition {
 
 impl Definition<InteractionState> for InteractionDefinition {
     type Input = [FactorData];
-    type Output = (DataFrame, Codes);
+    type Output = (DataFrame, Option<Codes>);
     type Error = TransformError;
 
-    /// Records the combinations of codes in the rows where neither argument's code is null
     fn fit(&self, inputs: &[FactorData]) -> Result<InteractionState, TransformError> {
-        let [left, right] = argument_codes(inputs)?;
-        let mut observed = joint_codes(left, right)?
-            .drop_nulls()
-            .unique()?
-            .u64()?
-            .into_no_null_iter()
-            .collect::<Vec<_>>();
-        observed.sort_unstable();
-
-        let right_count = u64::from(right.count());
-        let is_kept = |joint: &u64| {
-            joint / right_count < u64::from(left.kept())
-                && joint % right_count < u64::from(right.kept())
-        };
-        let (mut kept, omitted): (Vec<_>, Vec<_>) = observed.into_iter().partition(is_kept);
-        let kept_count = kept.len() as u32;
-        kept.extend(omitted);
-
-        Ok(InteractionState {
-            counts: [left.count(), right.count()],
-            observed: kept,
-            kept: kept_count,
-        })
+        let [left, right] = arguments(inputs)?;
+        let widths = [left.frame().width(), right.frame().width()];
+        match (left.codes(), right.codes()) {
+            (Some(left), Some(right)) => fit_combinations(left, right),
+            _ => Ok(InteractionState::Mixed { widths }),
+        }
     }
 
     fn validate(
@@ -109,11 +140,18 @@ impl Definition<InteractionState> for InteractionDefinition {
         state: &InteractionState,
         inputs: &[FactorData],
     ) -> Result<(), TransformError> {
-        let [left, right] = argument_codes(inputs)?;
-        assert_eq!(
-            [left.count(), right.count()],
-            state.counts,
-            "an interaction's arguments have the numbers of codes they had when fitting",
+        let [left, right] = arguments(inputs)?;
+        let counts = [left.codes(), right.codes()].map(|codes| codes.map(Codes::count));
+        let widths = [left.frame().width(), right.frame().width()];
+        let unchanged = match state {
+            InteractionState::Categorical { counts: fitted, .. } => counts == fitted.map(Some),
+            InteractionState::Mixed { widths: fitted } => {
+                counts.contains(&None) && widths == *fitted
+            }
+        };
+        assert!(
+            unchanged,
+            "an interaction's arguments have the codes and columns they had when fitting",
         );
         Ok(())
     }
@@ -123,25 +161,71 @@ impl Definition<InteractionState> for InteractionDefinition {
         state: &InteractionState,
         inputs: &[FactorData],
     ) -> Result<Self::Output, TransformError> {
-        let [left, right] = argument_codes(inputs)?;
-        let joint = joint_codes(left, right)?.with_name(argument_column_name(0));
-        let observed = Series::new(PlSmallStr::EMPTY, state.observed.as_slice());
-        let positions = (0..state.observed.len()).collect::<Vec<_>>();
-        let (kept, omitted) = positions.split_at(state.kept as usize);
-        // Each observed combination is a level of the joint code, with a column of its own
-        let codes = Codes::new(&joint, &observed, kept.chunks(1), omitted.chunks(1))?;
-
+        let [left, right] = arguments(inputs)?;
         let [left_columns, right_columns] =
-            [&inputs[0], &inputs[1]].map(|argument| argument.frame().columns());
+            [left, right].map(|argument| argument.frame().columns());
         let names = state.argument_columns().map(|(left, right)| {
-            format!(
+            PlSmallStr::from(format!(
                 "{}:{}",
                 left_columns[left].name(),
                 right_columns[right].name()
-            )
-            .into()
+            ))
         });
-        Ok((codes.indicators(names)?, codes))
+
+        match state {
+            InteractionState::Categorical { observed, kept, .. } => {
+                let [left_codes, right_codes] = [left, right].map(|argument| {
+                    argument
+                        .codes()
+                        .expect("the arguments of a categorical interaction have codes")
+                });
+                let joint =
+                    encode_joint_codes(left_codes, right_codes)?.with_name(argument_column_name(0));
+                let levels = Series::new(PlSmallStr::EMPTY, observed.as_slice());
+                let positions = (0..observed.len()).collect::<Vec<_>>();
+                let (kept, omitted) = positions.split_at(*kept as usize);
+                // Each observed combination is a level of the joint code, with a column of its own
+                let codes = Codes::new(&joint, &levels, kept.chunks(1), omitted.chunks(1))?;
+                Ok((codes.indicators(names)?, Some(codes)))
+            }
+            InteractionState::Mixed { .. } => {
+                let height = left.frame().height();
+                // Positional names keep column names out of `col`, which treats some specially
+                let inputs = left_columns
+                    .iter()
+                    .chain(right_columns)
+                    .enumerate()
+                    .map(|(index, column)| column.clone().with_name(argument_column_name(index)))
+                    .collect();
+                // The columns of an argument with codes are indicator columns
+                let [left_indicates, right_indicates] =
+                    [left, right].map(|argument| argument.codes().is_some());
+                let products = state
+                    .argument_columns()
+                    .zip(names)
+                    .map(|((left, right), name)| {
+                        let [left, right] = [left, left_columns.len() + right]
+                            .map(|index| col(argument_column_name(index)));
+                        let product = match (left_indicates, right_indicates) {
+                            (true, false) => indicator_product(left, right),
+                            (false, true) => indicator_product(right, left),
+                            _ => left.cast(DataType::Float64) * right.cast(DataType::Float64),
+                        };
+                        product.alias(name)
+                    })
+                    .collect::<Vec<_>>();
+                // A selection without expressions has no rows
+                if products.is_empty() {
+                    return Ok((DataFrame::empty_with_height(height), None));
+                }
+                // Polars evaluates the expressions of one selection in parallel
+                let frame = DataFrame::new(height, inputs)?
+                    .lazy()
+                    .select(products)
+                    .collect()?;
+                Ok((frame, None))
+            }
+        }
     }
 }
 
@@ -245,6 +329,89 @@ mod tests {
         let left = categorical(&[None, None], 0, 0);
         let right = categorical(&[Some(0), None], 1, 1);
         assert!(pairs(left, right).is_empty());
+    }
+
+    /// The columns and codes of the interaction of `left` and `right`, fitted to them
+    fn interact(left: FactorData, right: FactorData) -> (DataFrame, Option<Codes>) {
+        let inputs = [left, right];
+        let state = InteractionDefinition.fit(&inputs).unwrap();
+        InteractionDefinition.transform(&state, &inputs).unwrap()
+    }
+
+    #[test]
+    fn numeric_interactions_multiply_every_pair_of_columns() {
+        let left = polars::df!("a" => [Some(1_i32), Some(2), None], "b" => [0.5, 1.5, 2.5]);
+        let right = polars::df!("x" => [2.0, 3.0, 4.0], "y" => [Some(1.0), None, Some(-1.0)]);
+        let (frame, codes) = interact(
+            FactorData::new(left.unwrap(), None),
+            FactorData::new(right.unwrap(), None),
+        );
+
+        assert!(codes.is_none());
+        let expected = polars::df!(
+            "a:x" => [Some(2.0), Some(6.0), None],
+            "a:y" => [Some(1.0), None, None],
+            "b:x" => [Some(1.0), Some(4.5), Some(10.0)],
+            "b:y" => [Some(0.5), None, Some(-2.5)],
+        )
+        .unwrap();
+        assert!(frame.equals_missing(&expected));
+        assert_eq!(frame.dtypes(), expected.dtypes());
+    }
+
+    #[test]
+    fn mixed_interactions_multiply_indicators_by_values() {
+        let indicator = Column::new(
+            "C(f)[`a`]".into(),
+            [Some(true), Some(false), Some(false), None, Some(true)],
+        );
+        let codes = Column::new(
+            "codes".into(),
+            [Some(0_u32), Some(1), Some(1), None, Some(0)],
+        );
+        let values = Column::new(
+            "x".into(),
+            [Some(2.5), Some(f64::NAN), Some(-3.0), Some(1.0), None],
+        );
+        let (frame, codes) = interact(
+            FactorData::new(
+                indicator.into_frame(),
+                Some(Codes {
+                    codes,
+                    kept: 1,
+                    count: 2,
+                }),
+            ),
+            FactorData::from(values),
+        );
+
+        assert!(codes.is_none());
+        assert_eq!(frame.get_column_names(), ["C(f)[`a`]:x"]);
+        let products = frame[0].f64().unwrap().iter().collect::<Vec<_>>();
+        // A true indicator gives the value, a false indicator gives zero times the value, which is
+        // NaN for NaN and negative zero for a negative value, and a null in either is null
+        assert_eq!(products[0], Some(2.5));
+        assert!(products[1].unwrap().is_nan());
+        assert_eq!(products[2].map(f64::to_bits), Some((-0.0_f64).to_bits()));
+        assert_eq!(products[3..], [None, None]);
+    }
+
+    #[test]
+    fn products_with_an_argument_without_columns_have_no_columns() {
+        let values = FactorData::from(Column::new("x".into(), [1.0, 2.0, 3.0]));
+        let codes = Codes {
+            codes: Column::new("codes".into(), [Some(0_u32), None, Some(0)]),
+            kept: 0,
+            count: 1,
+        };
+        // A numeric and a categorical argument without columns
+        for left in [
+            FactorData::new(DataFrame::empty_with_height(3), None),
+            FactorData::new(DataFrame::empty_with_height(3), Some(codes)),
+        ] {
+            let (frame, _) = interact(left, values.clone());
+            assert_eq!(frame.shape(), (3, 0));
+        }
     }
 
     #[test]
