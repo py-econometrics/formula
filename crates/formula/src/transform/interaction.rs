@@ -246,4 +246,18 @@ mod tests {
         let right = categorical(&[Some(0), None], 1, 1);
         assert!(pairs(left, right).is_empty());
     }
+
+    #[test]
+    fn interactions_are_binary_expanding_calls_rendered_with_colons() {
+        assert_eq!(InteractionDefinition.name(), "interaction");
+        assert_eq!(
+            InteractionDefinition.call_name(&["C(f)", "C(g)"]),
+            "C(f):C(g)"
+        );
+        assert!(InteractionDefinition.expands());
+        assert_eq!(
+            InteractionDefinition.argument_count(),
+            ArgumentCount::Exactly(2)
+        );
+    }
 }
