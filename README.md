@@ -2,8 +2,7 @@
 
 This library is an implementation of Wilkinson formulas in Rust with a Python API.
 It transforms input data according to formula strings representing regression models.
-
-It is designed as the formula-backend for [`PyFixest`](https://github.com/py-econometrics/pyfixest) but intended to be generic, similar to [`patsy`](https://github.com/pydata/patsy) and [`formulaic`](https://github.com/matthewwardrop/formulaic). Ideas, feature requests and contributions are welcome.
+It is designed as the formula-backend for [`PyFixest`](https://github.com/py-econometrics/pyfixest) but intended to be generic.
 
 ## Quickstart
 
