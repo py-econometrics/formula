@@ -4,6 +4,7 @@ mod expression;
 mod grouped;
 mod input;
 mod integer;
+mod interaction;
 mod polynomial;
 mod standardize;
 pub mod state;
@@ -11,13 +12,14 @@ pub mod state;
 pub(crate) use categorical::{CategoricalDefinition, CategoricalState};
 #[cfg(test)]
 pub(crate) use categorical::{LevelSelection, Levels};
-pub(crate) use codes::{Codes, Combinations};
+pub(crate) use codes::Codes;
 pub(crate) use expression::ExpressionTransform;
 pub(crate) use grouped::GroupedTransform;
 pub use input::ArgumentCount;
 use input::PreparedInput;
 pub(crate) use input::validate_numeric_field;
 pub(crate) use integer::IntegerEncodingDefinition;
+pub(crate) use interaction::{InteractionDefinition, InteractionState};
 pub(crate) use polynomial::PolynomialDefinition;
 pub(crate) use standardize::StandardizeDefinition;
 use standardize::StandardizeState;
@@ -78,6 +80,7 @@ pub(crate) enum Transform {
     Standardize(Fit<StandardizeDefinition, StandardizeState>),
     F(Fit<IntegerEncodingDefinition, IntegerEncodingState>),
     G(GroupedTransform),
+    Interaction(Fit<InteractionDefinition, InteractionState>),
 }
 
 pub(crate) trait TransformDefinition {
@@ -109,6 +112,7 @@ impl Transform {
             Self::Standardize(standardize) => standardize.definition(),
             Self::F(integer) => integer.definition(),
             Self::G(grouped) => grouped,
+            Self::Interaction(interaction) => interaction.definition(),
         }
     }
 
@@ -160,6 +164,14 @@ impl Transform {
                 let inputs = self.input(arguments)?;
                 Ok(Self::F(integer.fit(&inputs)?))
             }
+            Self::Interaction(interaction) => {
+                // A `Definition`'s input can't borrow, so the interaction gets clones of the data
+                let inputs = arguments
+                    .iter()
+                    .map(|&argument| argument.clone())
+                    .collect::<Vec<_>>();
+                Ok(Self::Interaction(interaction.fit(&inputs)?))
+            }
 
             Self::Expression(expression) => Ok(Self::Expression(expression.clone())),
             Self::G(grouped) => Ok(Self::G(grouped.clone())),
@@ -173,23 +185,34 @@ impl Transform {
         #[cfg(test)]
         TRANSFORM_CALLS.update(|(fits, transforms)| (fits, transforms + 1));
 
-        let inputs = self.input(arguments).map_err(FitError::Transform)?;
+        let inputs = || self.input(arguments).map_err(FitError::Transform);
         let (frame, codes) = match self {
             Self::Expression(expression) => (
-                expression.transform(&inputs).map_err(FitError::Transform)?,
+                expression
+                    .transform(&inputs()?)
+                    .map_err(FitError::Transform)?,
                 None,
             ),
             Self::C(categorical) => {
-                let (frame, codes) = categorical.transform(&inputs)?;
+                let (frame, codes) = categorical.transform(&inputs()?)?;
                 (frame, Some(codes))
             }
-            Self::Poly(polynomial) => (polynomial.transform(&inputs)?, None),
-            Self::Standardize(standardize) => (standardize.transform(&inputs)?, None),
-            Self::F(integer) => (integer.transform(&inputs)?, None),
+            Self::Poly(polynomial) => (polynomial.transform(&inputs()?)?, None),
+            Self::Standardize(standardize) => (standardize.transform(&inputs()?)?, None),
+            Self::F(integer) => (integer.transform(&inputs()?)?, None),
             Self::G(grouped) => (
-                grouped.transform(&inputs).map_err(FitError::Transform)?,
+                grouped.transform(&inputs()?).map_err(FitError::Transform)?,
                 None,
             ),
+            Self::Interaction(interaction) => {
+                // A `Definition`'s input can't borrow, so the interaction gets clones of the data
+                let inputs = arguments
+                    .iter()
+                    .map(|&argument| argument.clone())
+                    .collect::<Vec<_>>();
+                let (frame, codes) = interaction.transform(&inputs)?;
+                (frame, Some(codes))
+            }
         };
 
         Ok(FactorData::new(frame, codes))
@@ -216,6 +239,9 @@ impl Transform {
                 .ok_or(FitError::NotFitted),
             Self::Expression(_) => Ok(vec![ComponentKey::None]),
             Self::G(grouped) => Ok(grouped.components()),
+            Self::Interaction(_) => unreachable!(
+                "the contributions of an interaction's columns are its arguments' contributions"
+            ),
         }
     }
 
@@ -230,6 +256,8 @@ impl Transform {
 
             Self::Expression(_) => Some(TransformState::default()),
             Self::G(_) => Some(TransformState::default()),
+            // Interactions are internal, so they expose no state
+            Self::Interaction(_) => None,
         }
     }
 }
