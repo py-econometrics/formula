@@ -5,14 +5,12 @@ use crate::parse::{
 };
 use crate::selection::ColumnSelection;
 use crate::transform::{
-    ArgumentCount, CategoricalDefinition, CategoricalState, Combinations, FactorData,
-    GroupedTransform, IntegerEncodingDefinition, IntegerEncodingState, ParameterValue, Transform,
-    TransformError, validate_numeric_field,
+    ArgumentCount, CategoricalDefinition, CategoricalState, FactorData, GroupedTransform,
+    IntegerEncodingDefinition, IntegerEncodingState, InteractionDefinition, ParameterValue,
+    Transform, TransformError, validate_numeric_field,
 };
 use crate::{SelectionError, TransformState};
-use polars::prelude::{
-    AnyValue, ChunkCompareEq, Column, DataFrame, DataType, IntoColumn, PolarsResult, Scalar,
-};
+use polars::prelude::{AnyValue, Column, DataFrame, DataType, PolarsResult, Scalar};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use winnow::Parser;
@@ -252,6 +250,28 @@ impl Factor {
     fn contributions(self: &Arc<Self>) -> Result<Vec<ColumnMetadata>, FitError<TransformError>> {
         let keys = match &self.kind {
             FactorKind::Literal(_) | FactorKind::Variable(_) => vec![ComponentKey::None],
+            FactorKind::Call {
+                transform: Transform::Interaction(interaction),
+                arguments,
+            } => {
+                let state = interaction.state().ok_or(FitError::NotFitted)?;
+                let [left, right] = arguments.as_slice() else {
+                    unreachable!("an interaction has two arguments");
+                };
+                let (left, right) = (left.contributions()?, right.contributions()?);
+                // A column of an interaction has the contributions of the columns it combines
+                return Ok(state
+                    .argument_columns()
+                    .map(|(left_position, right_position)| ColumnMetadata {
+                        contributions: left[left_position]
+                            .contributions
+                            .iter()
+                            .chain(&right[right_position].contributions)
+                            .cloned()
+                            .collect(),
+                    })
+                    .collect());
+            }
             FactorKind::Call { transform, .. } => transform.components()?,
         };
         Ok(keys
@@ -365,8 +385,7 @@ impl<'a> TransformCall<'a> {
 #[derive(Clone, Debug)]
 pub struct Term {
     factors: Vec<Arc<Factor>>,
-    /// Interactions of categorical factor codes observed during fitting
-    combinations: Option<Combinations>,
+    interaction: Option<Arc<Factor>>,
 }
 
 // Terms store their factors sorted, so a:b equals b:a
@@ -383,7 +402,7 @@ impl FromIterator<Arc<Factor>> for Term {
         factors.sort_by_cached_key(|factor| (!factor.is_categorical(), factor.render()));
         Self {
             factors,
-            combinations: None,
+            interaction: None,
         }
     }
 }
@@ -453,7 +472,7 @@ impl Term {
     pub(crate) fn intercept() -> Self {
         Self {
             factors: vec![],
-            combinations: None,
+            interaction: None,
         }
     }
 
@@ -561,18 +580,43 @@ impl Term {
         Ok(columns)
     }
 
+    fn interaction(&self, fitting: bool) -> Option<Arc<Factor>> {
+        if !fitting {
+            return self.interaction.clone();
+        }
+        // Three or more categorical factors interact from left to right, so `C(a):C(b):C(c)` is the
+        // interaction of the interaction of `C(a)` and `C(b)` with `C(c)`
+        let mut categorical = self
+            .factors
+            .iter()
+            .filter(|factor| factor.is_categorical())
+            .cloned();
+        // The unfitted interaction of `left` and `right`
+        let interact = |left: Arc<Factor>, right: Arc<Factor>| {
+            Arc::new(Factor {
+                kind: FactorKind::Call {
+                    transform: Transform::Interaction(Fit::Unfitted(InteractionDefinition)),
+                    arguments: vec![left, right],
+                },
+            })
+        };
+        let first = categorical.next()?;
+        let second = categorical.next()?;
+        Some(categorical.fold(interact(first, second), interact))
+    }
+
     fn assemble(
         &self,
         height: usize,
         transformed: &[FittedFactor],
         fitting: bool,
     ) -> Result<(Self, MaterializedColumns<ColumnMetadata>), TransformError> {
+        let interaction = self
+            .interaction(fitting)
+            .map(|interaction| lookup_factor(transformed, &interaction, fitting));
         let mut factors = Vec::with_capacity(self.factors.len());
         let mut factor_columns = Vec::with_capacity(self.factors.len());
-        let mut categorical = Vec::with_capacity(self.factors.len());
-        let mut codes = Vec::new();
-        let mut counts = Vec::new();
-        let mut kept = Vec::new();
+        factor_columns.extend(interaction.map(FittedFactor::columns));
         for factor in &self.factors {
             let result = lookup_factor(transformed, factor, fitting);
             if let FactorKind::Variable(_) = &factor.kind {
@@ -582,133 +626,16 @@ impl Term {
                 validate_numeric_field(&column.field())?;
             }
             factors.push(Arc::clone(&result.factor));
-            factor_columns.push(MaterializedColumns::new(
-                result.output.frame().clone(),
-                result.contributions.clone(),
-            ));
-            categorical.push(match result.output.codes() {
-                Some(factor_codes) => {
-                    codes.push(factor_codes.codes());
-                    counts.push(factor_codes.count());
-                    kept.push(factor_codes.kept());
-                    true
-                }
-                None => false,
-            });
+            if interaction.is_none() || !factor.is_categorical() {
+                factor_columns.push(result.columns());
+            }
         }
-
-        let combinations = if codes.len() < 2 {
-            // A term with fewer than two categorical factors encodes no combinations
-            None
-        } else if fitting {
-            // Fitting ignores any fitted combinations, as `Fit::fit` ignores a fitted state
-            Some(Combinations::fit(&codes, counts)?)
-        } else {
-            Some(
-                self.combinations
-                    .clone()
-                    .expect("a fitted term with two or more categorical factors has combinations"),
-            )
-        };
-        let columns = match &combinations {
-            None => self.assemble_columns(height, factor_columns)?,
-            Some(combinations) => Self::assemble_combinations(
-                height,
-                &factor_columns,
-                &categorical,
-                &kept,
-                &combinations.transform(&codes)?,
-                combinations,
-            )?,
-        };
         let term = Self {
             factors,
-            combinations,
+            interaction: interaction.map(|result| Arc::clone(&result.factor)),
         };
 
-        Ok((term, columns))
-    }
-
-    /// The columns of a term with two or more categorical factors
-    fn assemble_combinations(
-        height: usize,
-        factor_columns: &[MaterializedColumns<ColumnMetadata>],
-        categorical: &[bool],
-        kept: &[u32],
-        combination: &Column,
-        combinations: &Combinations,
-    ) -> Result<MaterializedColumns<ColumnMetadata>, TransformError> {
-        let categorical_positions: Vec<_> = categorical
-            .iter()
-            .enumerate()
-            .filter_map(|(position, &is_categorical)| is_categorical.then_some(position))
-            .collect();
-        let observed = combinations.observed(kept)?;
-        let has_empty_factor = factor_columns
-            .iter()
-            .any(|factor| factor.metadata.is_empty());
-        if observed.is_empty() || has_empty_factor {
-            return Ok(MaterializedColumns::new(
-                DataFrame::empty_with_height(height),
-                Vec::new(),
-            ));
-        }
-
-        let mut numeric_choices = vec![vec![0; factor_columns.len()]];
-        for (position, factor) in factor_columns.iter().enumerate() {
-            if categorical[position] {
-                continue;
-            }
-            let mut choices = Vec::new();
-            for choice in &numeric_choices {
-                for index in 0..factor.metadata.len() {
-                    let mut indices = choice.clone();
-                    indices[position] = index;
-                    choices.push(indices);
-                }
-            }
-            numeric_choices = choices;
-        }
-
-        let mut interactions = Vec::new();
-        for (codes, joint_code) in observed {
-            for choice in &numeric_choices {
-                let mut indices = choice.clone();
-                for (&position, &code) in categorical_positions.iter().zip(&codes) {
-                    indices[position] = code as usize;
-                }
-                interactions.push((indices, joint_code));
-            }
-        }
-        // Order the interactions as `Self::assemble_columns` does
-        interactions.sort_unstable();
-
-        let combination = combination.as_materialized_series();
-        let mut columns = Vec::new();
-        let mut metadata = Vec::new();
-        for (interaction, code) in &interactions {
-            let mut column = combination.equal(*code)?.into_column();
-            let mut names = Vec::new();
-            let mut contributions = Vec::new();
-            for ((factor, index), is_categorical) in
-                factor_columns.iter().zip(interaction).zip(categorical)
-            {
-                let factor_column = &factor.frame().columns()[*index];
-                if !is_categorical {
-                    column = (&column.cast(&DataType::Float64)?
-                        * &factor_column.cast(&DataType::Float64)?)?;
-                }
-                names.push(factor_column.name().as_str());
-                contributions.extend(factor.metadata[*index].contributions.iter().cloned());
-            }
-            columns.push(column.with_name(names.join(":").into()));
-            metadata.push(ColumnMetadata { contributions });
-        }
-
-        Ok(MaterializedColumns::new(
-            DataFrame::new(height, columns)?,
-            metadata,
-        ))
+        Ok((term, self.assemble_columns(height, factor_columns)?))
     }
 }
 
@@ -1161,6 +1088,10 @@ impl FittedFactor {
             contributions,
         })
     }
+
+    fn columns(&self) -> MaterializedColumns<ColumnMetadata> {
+        MaterializedColumns::new(self.output.frame().clone(), self.contributions.clone())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1479,6 +1410,9 @@ fn schedule_factors(terms: &[&Term], fitting: bool) -> Vec<Arc<Factor>> {
     for term in terms {
         for factor in &term.factors {
             schedule(factor, &mut scheduled, fitting);
+        }
+        if let Some(interaction) = term.interaction(fitting) {
+            schedule(&interaction, &mut scheduled, fitting);
         }
     }
 
@@ -3080,6 +3014,183 @@ mod tests {
     }
 
     #[test]
+    fn nested_categorical_interactions_encode_only_observed_combinations() {
+        // The observed combinations are (a, u, s), (a, v, t), (b, u, s), (b, v, s) and (c, u, t)
+        let training = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0, 5.0],
+            "f" => ["a", "a", "b", "b", "c"],
+            "g" => ["u", "v", "u", "v", "u"],
+            "h" => ["s", "t", "s", "s", "t"],
+            "x" => [1.0, 2.0, 3.0, 4.0, 5.0],
+        )
+        .unwrap();
+        // (a, u, s) and (a, v, t) were observed when fitting, (a, u, t) wasn't although (a, u) was,
+        // and (c, v, t) wasn't because (c, v) wasn't
+        let input = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0],
+            "f" => ["a", "a", "c", "a"],
+            "g" => ["u", "u", "v", "v"],
+            "h" => ["s", "t", "t", "t"],
+            "x" => [5.0, 6.0, 7.0, 8.0],
+        )
+        .unwrap();
+
+        for (source, expected_fit, expected_transform) in [
+            (
+                "C(f):C(g):C(h)",
+                polars::df!(
+                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]" => [true, false, false, false, false],
+                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]" => [false, true, false, false, false],
+                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]" => [false, false, true, false, false],
+                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]" => [false, false, false, true, false],
+                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]" => [false, false, false, false, true],
+                )
+                .unwrap(),
+                polars::df!(
+                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]" => [Some(true), None, None, Some(false)],
+                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]" => [Some(false), None, None, Some(true)],
+                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
+                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
+                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]" => [Some(false), None, None, Some(false)],
+                )
+                .unwrap(),
+            ),
+            // A numeric factor multiplies them into float columns
+            (
+                "C(f):C(g):x:C(h)",
+                polars::df!(
+                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]:x" => [1.0, 0.0, 0.0, 0.0, 0.0],
+                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]:x" => [0.0, 2.0, 0.0, 0.0, 0.0],
+                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]:x" => [0.0, 0.0, 3.0, 0.0, 0.0],
+                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]:x" => [0.0, 0.0, 0.0, 4.0, 0.0],
+                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]:x" => [0.0, 0.0, 0.0, 0.0, 5.0],
+                )
+                .unwrap(),
+                polars::df!(
+                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]:x" => [Some(5.0), None, None, Some(0.0)],
+                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]:x" => [Some(0.0), None, None, Some(8.0)],
+                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]:x" => [Some(0.0), None, None, Some(0.0)],
+                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]:x" => [Some(0.0), None, None, Some(0.0)],
+                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]:x" => [Some(0.0), None, None, Some(0.0)],
+                )
+                .unwrap(),
+            ),
+            // Combinations with the omitted level `a` have no column, but are false where they
+            // were observed and null where they weren't
+            (
+                "C(f, omit='a'):C(g):C(h)",
+                polars::df!(
+                    "C(f, omit='a')[`b`]:C(g)[`u`]:C(h)[`s`]" => [false, false, true, false, false],
+                    "C(f, omit='a')[`b`]:C(g)[`v`]:C(h)[`s`]" => [false, false, false, true, false],
+                    "C(f, omit='a')[`c`]:C(g)[`u`]:C(h)[`t`]" => [false, false, false, false, true],
+                )
+                .unwrap(),
+                polars::df!(
+                    "C(f, omit='a')[`b`]:C(g)[`u`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
+                    "C(f, omit='a')[`b`]:C(g)[`v`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
+                    "C(f, omit='a')[`c`]:C(g)[`u`]:C(h)[`t`]" => [Some(false), None, None, Some(false)],
+                )
+                .unwrap(),
+            ),
+        ] {
+            let fitted = fit(&format!("y ~ {source} - 1"), &training);
+            let transformed = fitted.transform(&input).unwrap();
+
+            for (model, expected) in [(&fitted, expected_fit), (&transformed, expected_transform)] {
+                let frame = model.expression(Role::Independent).unwrap().frame();
+                assert!(frame.equals_missing(&expected), "{source}");
+                assert_eq!(frame.dtypes(), expected.dtypes(), "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn terms_share_the_interactions_of_their_categorical_factors() {
+        use crate::transform::TRANSFORM_CALLS;
+
+        let data = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0],
+            "a" => [1.0, 2.0, 3.0, 4.0],
+            "b" => [4.0, 3.0, 2.0, 1.0],
+            "f" => ["p", "p", "q", "q"],
+            "g" => ["u", "v", "u", "v"],
+            "h" => ["s", "s", "s", "t"],
+        )
+        .unwrap();
+        for (source, calls) in [
+            // `C(f)`, `C(g)` and their interaction
+            ("y ~ a:C(f):C(g) + b:C(f):C(g)", 3),
+            // `C(f)`, `C(g)`, `C(h)`, the interaction of `C(f)` and `C(g)`, and the interaction
+            // of that interaction with `C(h)`
+            ("y ~ C(f):C(g) + C(f):C(g):C(h)", 5),
+        ] {
+            // Fitting fits and transforms each transform call once
+            TRANSFORM_CALLS.set((0, 0));
+            let model = fit(source, &data);
+            assert_eq!(TRANSFORM_CALLS.get(), (calls, calls), "{source}");
+
+            // Transforming transforms each fitted transform call once
+            TRANSFORM_CALLS.set((0, 0));
+            model.transform(&data).unwrap();
+            assert_eq!(TRANSFORM_CALLS.get(), (0, calls), "{source}");
+        }
+    }
+
+    #[test]
+    fn interaction_columns_have_the_contributions_of_their_factors() {
+        let data = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0, 5.0],
+            "f" => ["a", "a", "b", "b", "c"],
+            "g" => ["u", "v", "u", "v", "u"],
+            "h" => ["s", "t", "s", "s", "t"],
+            "x" => [1.0, 2.0, 3.0, 4.0, 5.0],
+        )
+        .unwrap();
+        // The name a column would have if it were named after its contributions
+        let name = |column: &FormulaColumn| {
+            column
+                .contributions()
+                .map(|(factor, key)| match key {
+                    ComponentKey::None => factor.render(),
+                    ComponentKey::Scalar(level) => {
+                        format!(
+                            "{}[`{}`]",
+                            factor.render(),
+                            level.as_any_value().get_str().unwrap()
+                        )
+                    }
+                    ComponentKey::Tuple(_) => unreachable!("these factors have no tuple keys"),
+                })
+                .collect::<Vec<_>>()
+                .join(":")
+        };
+
+        for source in [
+            "y ~ C(f):C(g) - 1",
+            "y ~ C(f):C(g):C(h) - 1",
+            "y ~ C(f, omit='a'):x:C(g):C(h) - 1",
+        ] {
+            let models = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::All)
+                .unwrap();
+            for model in [
+                models.iter().next().unwrap().clone(),
+                models.iter().next().unwrap().transform(&data).unwrap(),
+            ] {
+                let columns = model
+                    .columns(Role::Independent)
+                    .unwrap()
+                    .collect::<Vec<_>>();
+                assert!(!columns.is_empty(), "{source}");
+                for column in columns {
+                    assert_eq!(column.data().name().as_str(), name(&column), "{source}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn transformation_requires_exact_dtypes_for_bare_and_transformed_inputs() {
         let training = polars::df!("y" => [1.0, 2.0], "x" => [2_i32, 3]).unwrap();
         let changed = [
@@ -3739,7 +3850,8 @@ mod tests {
             ("C(x) ~ C(x) - 1", 2),
             ("C(x, omit='a') ~ C(x, omit='a') - 1", 2),
             ("C(x):z ~ z:C(x) - 1", 3),
-            ("C(x, omit='a'):C(z) ~ C(z):C(x, omit='a') - 1", 4),
+            // The two sides share the interaction of `C(x, omit='a')` and `C(z)`
+            ("C(x, omit='a'):C(z) ~ C(z):C(x, omit='a') - 1", 5),
             ("poly(x, raw=true) ~ poly(x, degree=1, raw=true) - 1", 2),
             ("poly(x) ~ poly(x, degree=1, raw=false) - 1", 2),
             ("poly(x, degree=2) ~ poly(x, raw=false, degree=2) - 1", 2),
