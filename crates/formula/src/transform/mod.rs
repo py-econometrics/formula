@@ -45,12 +45,12 @@ pub enum ParameterValue {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct TransformOutput {
+pub(crate) struct FactorData {
     columns: MaterializedColumns<ComponentKey>,
     codes: Option<Codes>,
 }
 
-impl TransformOutput {
+impl FactorData {
     pub(crate) fn new(
         frame: DataFrame,
         codes: Option<Codes>,
@@ -72,6 +72,12 @@ impl TransformOutput {
 
     pub(crate) fn frame(&self) -> &DataFrame {
         self.columns.frame()
+    }
+}
+
+impl From<Column> for FactorData {
+    fn from(column: Column) -> Self {
+        Self::new(column.into_frame(), None, vec![ComponentKey::None])
     }
 }
 
@@ -137,28 +143,32 @@ impl Transform {
         self.definition().call_name(arguments)
     }
 
-    fn input(&self, inputs: &[Column]) -> Result<PreparedInput, TransformError> {
-        PreparedInput::new(inputs, self.definition().deduplicate_inputs())
+    fn input(&self, arguments: &[&FactorData]) -> Result<PreparedInput, TransformError> {
+        let inputs = arguments
+            .iter()
+            .flat_map(|argument| argument.frame().columns().iter().cloned())
+            .collect::<Vec<_>>();
+        PreparedInput::new(&inputs, self.definition().deduplicate_inputs())
     }
 
-    pub(crate) fn fit(&self, inputs: &[Column]) -> Result<Self, TransformError> {
+    pub(crate) fn fit(&self, arguments: &[&FactorData]) -> Result<Self, TransformError> {
         #[cfg(test)]
         TRANSFORM_CALLS.update(|(fits, transforms)| (fits + 1, transforms));
         match self {
             Self::C(categorical) => {
-                let inputs = self.input(inputs)?;
+                let inputs = self.input(arguments)?;
                 Ok(Self::C(categorical.fit(&inputs)?))
             }
             Self::Poly(polynomial) => {
-                let inputs = self.input(inputs)?;
+                let inputs = self.input(arguments)?;
                 Ok(Self::Poly(polynomial.fit(&inputs)?))
             }
             Self::Standardize(standardize) => {
-                let inputs = self.input(inputs)?;
+                let inputs = self.input(arguments)?;
                 Ok(Self::Standardize(standardize.fit(&inputs)?))
             }
             Self::F(integer) => {
-                let inputs = self.input(inputs)?;
+                let inputs = self.input(arguments)?;
                 Ok(Self::F(integer.fit(&inputs)?))
             }
 
@@ -169,12 +179,12 @@ impl Transform {
 
     pub(crate) fn transform(
         &self,
-        inputs: &[Column],
-    ) -> Result<TransformOutput, FitError<TransformError>> {
+        arguments: &[&FactorData],
+    ) -> Result<FactorData, FitError<TransformError>> {
         #[cfg(test)]
         TRANSFORM_CALLS.update(|(fits, transforms)| (fits, transforms + 1));
 
-        let inputs = self.input(inputs).map_err(FitError::Transform)?;
+        let inputs = self.input(arguments).map_err(FitError::Transform)?;
         let (frame, codes) = match self {
             Self::Expression(expression) => (
                 expression.transform(&inputs).map_err(FitError::Transform)?,
@@ -193,7 +203,7 @@ impl Transform {
             ),
         };
 
-        Ok(TransformOutput::new(frame, codes, self.components()?))
+        Ok(FactorData::new(frame, codes, self.components()?))
     }
 
     /// The keys of a fitted transform's output columns
@@ -318,7 +328,7 @@ mod tests {
     fn components_follow_definitions_and_fitted_state() -> Result<(), TransformError> {
         let label = |value: &'static str| Scalar::from(PlSmallStr::from_static(value));
         let key = |value: &'static str| ComponentKey::Scalar(label(value));
-        let labels = [Column::new("x".into(), ["b", "a", "c"])];
+        let labels = [Column::new("x".into(), ["b", "a", "c"])].map(FactorData::from);
         for (selection, bins, expected) in [
             (None, None, vec![key("a"), key("b"), key("c")]),
             (
@@ -346,10 +356,13 @@ mod tests {
             let transform =
                 Transform::C(Fit::Unfitted(CategoricalDefinition::new(selection, bins)));
             assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            assert_eq!(transform.fit(&labels)?.components().unwrap(), expected);
+            assert_eq!(
+                transform.fit(&labels.each_ref())?.components().unwrap(),
+                expected
+            );
         }
 
-        let values = [Column::new("x".into(), [1.0, 2.0, 4.0])];
+        let values = [Column::new("x".into(), [1.0, 2.0, 4.0])].map(FactorData::from);
         let basis = [1_i64, 2].map(|index| ComponentKey::Scalar(Scalar::from(index)));
         for raw in [true, false] {
             let transform = Transform::Poly(Fit::Unfitted(PolynomialDefinition::from_parameters(
@@ -357,7 +370,10 @@ mod tests {
                 Some(ParameterValue::Scalar(Scalar::from(raw))),
             )?));
             assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            assert_eq!(transform.fit(&values)?.components().unwrap(), basis);
+            assert_eq!(
+                transform.fit(&values.each_ref())?.components().unwrap(),
+                basis
+            );
         }
 
         for transform in [
@@ -366,7 +382,7 @@ mod tests {
         ] {
             assert!(matches!(transform.components(), Err(FitError::NotFitted)));
             assert_eq!(
-                transform.fit(&values)?.components().unwrap(),
+                transform.fit(&values.each_ref())?.components().unwrap(),
                 [ComponentKey::None]
             );
         }
@@ -421,18 +437,18 @@ mod tests {
 
     #[test]
     fn transform_enum_delegates_integer_operations() -> Result<(), TransformError> {
-        let inputs = [Column::new("group".into(), ["a", "b", "a"])];
+        let inputs = [Column::new("group".into(), ["a", "b", "a"])].map(FactorData::from);
         let transform = Transform::F(Fit::Unfitted(IntegerEncodingDefinition));
 
         assert!(transform.state().is_none());
         assert!(!transform.expands());
         assert_eq!(transform.argument_count(), ArgumentCount::AtLeast(1));
         assert!(matches!(
-            transform.transform(&inputs),
+            transform.transform(&inputs.each_ref()),
             Err(FitError::NotFitted)
         ));
 
-        let transform = transform.fit(&inputs)?;
+        let transform = transform.fit(&inputs.each_ref())?;
         let state = transform.state().expect("fitted encoder exposes its state");
         assert_eq!(state.iter().count(), 2);
         assert!(matches!(state.get("codes"), Some(StateValue::DataFrame(_))));
@@ -440,7 +456,7 @@ mod tests {
             state.get("levels"),
             Some(StateValue::DataFrame(_))
         ));
-        let output = transform.transform(&inputs).unwrap();
+        let output = transform.transform(&inputs.each_ref()).unwrap();
         assert_eq!(output.frame().get_column_names(), ["group"]);
         assert_eq!(
             output.frame()[0].u32()?.iter().collect::<Vec<_>>(),
@@ -452,7 +468,7 @@ mod tests {
     #[test]
     fn state_distinguishes_unfitted_transforms_from_empty_snapshots() -> Result<(), TransformError>
     {
-        let inputs = [Column::new("x".into(), [1.0, 2.0, 1.0])];
+        let inputs = [Column::new("x".into(), [1.0, 2.0, 1.0])].map(FactorData::from);
         for transform in [
             Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None))),
             Transform::Poly(Fit::Unfitted(PolynomialDefinition::from_parameters(
@@ -461,7 +477,7 @@ mod tests {
             )?)),
         ] {
             assert!(transform.state().is_none());
-            let fitted = transform.fit(&inputs)?;
+            let fitted = transform.fit(&inputs.each_ref())?;
             assert!(
                 fitted
                     .state()
