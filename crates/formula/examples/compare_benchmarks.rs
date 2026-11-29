@@ -100,27 +100,28 @@ fn main() -> ExitCode {
             println!("Mean runtime regressions greater than {limit}% fail the job.");
         }
         println!();
-        println!("| Benchmark | Operation | Base | Candidate | Change | Status |");
+        println!("| Formula | Operation | Base | Candidate | Change | Status |");
         println!("|---|---|---:|---:|---:|---|");
     } else {
-        println!("| Benchmark | Operation | Runtime (ms, mean ± SD) |");
+        println!("| Formula | Operation | Runtime (ms, mean ± SD) |");
         println!("|---|---|---:|");
     }
 
-    for (benchmark, operation) in keys {
+    for (formula, operation) in keys {
+        let formula_cell = formula.replace('|', r"\|");
         let operation_name = match operation {
             Operation::Parse => "Parse",
             Operation::ParseAndFit => "Parse + fit",
             Operation::Transform => "Transform",
         };
         if base.is_none() {
-            let timing = format_summary(&candidate_groups[&(benchmark, operation)]);
-            println!("| {benchmark} | {operation_name} | {timing} |");
+            let timing = format_summary(&candidate_groups[&(formula, operation)]);
+            println!("| {formula_cell} | {operation_name} | {timing} |");
             continue;
         }
         match (
-            base_groups.get(&(benchmark, operation)),
-            candidate_groups.get(&(benchmark, operation)),
+            base_groups.get(&(formula, operation)),
+            candidate_groups.get(&(formula, operation)),
         ) {
             (Some(before), Some(after)) => {
                 let expected = before[0];
@@ -133,7 +134,7 @@ fn main() -> ExitCode {
                 });
                 if !comparable {
                     println!(
-                        "| {benchmark} | {operation_name} | — | — | — | Incomparable configuration or output |"
+                        "| {formula_cell} | {operation_name} | — | — | — | Incomparable configuration or output |"
                     );
                     continue;
                 }
@@ -151,16 +152,16 @@ fn main() -> ExitCode {
                 let before = format_summary(before);
                 let after = format_summary(after);
                 println!(
-                    "| {benchmark} | {operation_name} | {before} | {after} | {change:+.1}% | {status} |"
+                    "| {formula_cell} | {operation_name} | {before} | {after} | {change:+.1}% | {status} |"
                 );
             }
             (None, Some(after)) => {
                 let timing = format_summary(after);
-                println!("| {benchmark} | {operation_name} | — | {timing} | — | Added |");
+                println!("| {formula_cell} | {operation_name} | — | {timing} | — | Added |");
             }
             (Some(before), None) => {
                 let timing = format_summary(before);
-                println!("| {benchmark} | {operation_name} | {timing} | — | — | Removed |");
+                println!("| {formula_cell} | {operation_name} | {timing} | — | — | Removed |");
             }
             (None, None) => unreachable!(),
         }
