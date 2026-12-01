@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use polars::prelude::PlSmallStr;
 
-use crate::formula::{ComponentKey, Factor, FittedTerm, FormulaColumn};
+use crate::formula::{ComponentKey, Factor, FormulaColumn};
 use crate::selection::rank::{Function, greedy_basis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,8 +16,10 @@ pub enum ColumnSelection {
 }
 
 impl ColumnSelection {
-    pub(crate) fn select(&self, candidates: &[&FittedTerm]) -> BTreeSet<PlSmallStr> {
-        let columns = candidates.iter().flat_map(|term| term.columns());
+    pub(crate) fn select<'a>(
+        &self,
+        columns: impl Iterator<Item = FormulaColumn<'a>>,
+    ) -> BTreeSet<PlSmallStr> {
         match self {
             Self::All => columns.map(|column| column.data().name().clone()).collect(),
             Self::FullRank => full_rank(columns),

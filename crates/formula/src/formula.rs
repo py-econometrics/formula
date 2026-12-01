@@ -798,17 +798,17 @@ impl Formula {
             .expressions
             .iter()
             .map(|(&role, expression)| {
-                let candidates = expression
+                let fitted_terms = expression
                     .terms
                     .iter()
                     .map(|term| lookup_term(terms, term, true))
                     .collect::<Vec<_>>();
-                let kept = selection.select(&candidates);
-                let fitted = candidates
+                let columns = fitted_terms.iter().flat_map(|term| term.columns());
+                let kept = selection.select(columns);
+                let fitted = fitted_terms
                     .iter()
-                    .map(|candidate| {
-                        candidate
-                            .select(candidate.column_names().filter(|name| kept.contains(*name)))
+                    .map(|term| {
+                        term.select(term.column_names().filter(|name| kept.contains(*name)))
                     })
                     .collect::<PolarsResult<Vec<_>>>()
                     .map_err(TransformError::from)?;
