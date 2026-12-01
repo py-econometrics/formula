@@ -10,7 +10,9 @@ use crate::transform::{
     Transform, TransformError, validate_numeric_field,
 };
 use crate::{SelectionError, TransformState};
-use polars::prelude::{AnyValue, Column, DataFrame, DataType, Field, PolarsResult, Scalar};
+use polars::prelude::{
+    AnyValue, Column, DataFrame, DataType, Field, PlSmallStr, PolarsResult, Scalar,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use winnow::Parser;
@@ -247,7 +249,9 @@ impl Factor {
         Some((arguments.first()?, categorical.state()?))
     }
 
-    fn contributions(self: &Arc<Self>) -> Result<Vec<ColumnMetadata>, FitError<TransformError>> {
+    fn contributions(
+        self: &Arc<Self>,
+    ) -> Result<Vec<Vec<ColumnContribution>>, FitError<TransformError>> {
         let keys = match &self.kind {
             FactorKind::Literal(_) | FactorKind::Variable(_) => vec![ComponentKey::None],
             FactorKind::Call {
@@ -262,13 +266,12 @@ impl Factor {
                 // A column of an interaction has the contributions of the columns it combines
                 return Ok(state
                     .argument_columns()
-                    .map(|(left_position, right_position)| ColumnMetadata {
-                        contributions: left[left_position]
-                            .contributions
+                    .map(|(left_position, right_position)| {
+                        left[left_position]
                             .iter()
-                            .chain(&right[right_position].contributions)
+                            .chain(&right[right_position])
                             .cloned()
-                            .collect(),
+                            .collect()
                     })
                     .collect());
             }
@@ -277,8 +280,12 @@ impl Factor {
         Ok(keys
             .into_iter()
             .enumerate()
-            .map(|(position, key)| ColumnMetadata {
-                contributions: vec![(Arc::clone(self), key, position)],
+            .map(|(position, key)| {
+                vec![ColumnContribution {
+                    factor: Arc::clone(self),
+                    key,
+                    position,
+                }]
             })
             .collect())
     }
@@ -577,6 +584,7 @@ impl Term {
                 )
                 .into_frame(),
                 ColumnMetadata {
+                    name: Self::INTERCEPT_COLUMN_NAME.into(),
                     contributions: Vec::new(),
                 },
             ),
@@ -803,7 +811,10 @@ impl Formula {
                     .iter()
                     .map(|term| lookup_term(terms, term, true))
                     .collect::<Vec<_>>();
-                let columns = fitted_terms.iter().flat_map(|term| term.columns());
+                let columns = fitted_terms
+                    .iter()
+                    .flat_map(|term| term.columns())
+                    .map(|column| (column.term(), column.metadata));
                 let kept = selection.select(columns);
                 let fitted = fitted_terms
                     .iter()
@@ -986,9 +997,28 @@ pub enum ComponentKey {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnMetadata {
-    /// A factor, its column key, and column's position in the frame derived from the factor
-    contributions: Vec<(Arc<Factor>, ComponentKey, usize)>,
+    pub(crate) name: PlSmallStr,
+    contributions: Vec<ColumnContribution>,
 }
+
+#[derive(Clone, Debug)]
+struct ColumnContribution {
+    factor: Arc<Factor>,
+    key: ComponentKey,
+    /// The position of this contribution in the factor's fitted columns.
+    position: usize,
+}
+
+impl ColumnMetadata {
+    pub(crate) fn contributions_with_positions(
+        &self,
+    ) -> impl Iterator<Item = (&Factor, &ComponentKey, usize)> {
+        self.contributions
+            .iter()
+            .map(|column| (column.factor.as_ref(), &column.key, column.position))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MaterializedColumns<M> {
     frame: DataFrame,
@@ -1022,8 +1052,7 @@ impl<M> MaterializedColumns<M> {
 struct FittedFactor {
     factor: Arc<Factor>,
     output: FactorData,
-    /// The contributions of each column of `output`
-    contributions: Vec<ColumnMetadata>,
+    metadata: Vec<ColumnMetadata>,
 }
 
 impl FittedFactor {
@@ -1034,15 +1063,25 @@ impl FittedFactor {
             contributions.len(),
             "each column of a factor's data must have contributions",
         );
+        let metadata = output
+            .frame()
+            .columns()
+            .iter()
+            .zip(contributions)
+            .map(|(column, contributions)| ColumnMetadata {
+                name: column.name().clone(),
+                contributions,
+            })
+            .collect();
         Ok(Self {
             factor,
             output,
-            contributions,
+            metadata,
         })
     }
 
     fn columns(&self) -> MaterializedColumns<ColumnMetadata> {
-        MaterializedColumns::new(self.output.frame().clone(), self.contributions.clone())
+        MaterializedColumns::new(self.output.frame().clone(), self.metadata.clone())
     }
 }
 
@@ -1063,10 +1102,9 @@ impl FittedTerm {
 
     fn column_names(&self) -> impl Iterator<Item = &str> {
         self.columns
-            .frame()
-            .columns()
+            .metadata
             .iter()
-            .map(|column| column.name().as_str())
+            .map(|column| column.name.as_str())
     }
 
     fn select<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> PolarsResult<Self> {
@@ -1223,18 +1261,8 @@ impl<'a> FormulaColumn<'a> {
 
     pub fn contributions(&self) -> impl Iterator<Item = (&'a Factor, &'a ComponentKey)> + 'a {
         self.metadata
-            .contributions
-            .iter()
-            .map(|(factor, key, _)| (factor.as_ref(), key))
-    }
-
-    pub(crate) fn contributions_with_positions(
-        &self,
-    ) -> impl Iterator<Item = (&'a Factor, &'a ComponentKey, usize)> + 'a {
-        self.metadata
-            .contributions
-            .iter()
-            .map(|(factor, key, position)| (factor.as_ref(), key, *position))
+            .contributions_with_positions()
+            .map(|(factor, key, _)| (factor, key))
     }
 }
 
@@ -1577,8 +1605,15 @@ mod tests {
             .contributions()
             .unwrap()
             .into_iter()
-            .map(|metadata| {
-                let [(contributor, key, position)] = metadata.contributions.as_slice() else {
+            .map(|column| {
+                let [
+                    ColumnContribution {
+                        factor: contributor,
+                        key,
+                        position,
+                    },
+                ] = column.as_slice()
+                else {
                     panic!("each column of a call has exactly one contribution");
                 };
                 assert!(Arc::ptr_eq(contributor, &factor));
