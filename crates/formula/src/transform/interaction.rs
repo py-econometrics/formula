@@ -186,7 +186,7 @@ impl Definition<InteractionState> for InteractionDefinition {
                 let (kept, omitted) = positions.split_at(*kept as usize);
                 // Each observed combination is a level of the joint code, with a column of its own
                 let codes = Codes::new(&joint, &levels, kept.chunks(1), omitted.chunks(1))?;
-                Ok((codes.indicators(names)?, Some(codes)))
+                Ok((codes.indicators(names.map(Some))?, Some(codes)))
             }
             InteractionState::Mixed { .. } => {
                 let height = left.frame().height();

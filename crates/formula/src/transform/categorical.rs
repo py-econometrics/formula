@@ -487,7 +487,7 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             .kept
             .iter()
             .map(|(key, _)| self.output_name(field.name(), key));
-        Ok((codes.indicators(names)?, codes))
+        Ok((codes.indicators(names.map(Some))?, codes))
     }
 }
 
