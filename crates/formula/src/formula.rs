@@ -14,6 +14,7 @@ use polars::prelude::{
     AnyValue, Column, DataFrame, DataType, Field, PlSmallStr, PolarsResult, Scalar,
 };
 use std::collections::BTreeMap;
+use std::fmt::Display;
 use std::sync::Arc;
 use winnow::Parser;
 use winnow::combinator::fail;
@@ -1099,9 +1100,7 @@ impl FittedFactor {
                     .iter()
                     .map(|argument| &argument.output)
                     .collect::<Vec<_>>();
-                transform.transform(&inputs).map_err(|error| {
-                    ModelError::TransformCall(format!("{}: {error}", factor.render()))
-                })?
+                call_result(&factor, transform.transform(&inputs))?
             }
         };
         Self::new(factor, arguments, output)
@@ -1343,9 +1342,7 @@ fn fit_and_transform_factors(
                     .iter()
                     .map(|argument| &argument.output)
                     .collect::<Vec<_>>();
-                let (transform, output) = transform.fit_transform(&inputs).map_err(|error| {
-                    ModelError::TransformCall(format!("{}: {error}", factor.render()))
-                })?;
+                let (transform, output) = call_result(factor, transform.fit_transform(&inputs))?;
                 let factor = Arc::new(Factor {
                     kind: FactorKind::Call {
                         transform,
@@ -1361,6 +1358,10 @@ fn fit_and_transform_factors(
         transformed.push(fitted);
     }
     Ok(transformed)
+}
+
+fn call_result<T>(factor: &Factor, result: Result<T, impl Display>) -> Result<T, ModelError> {
+    result.map_err(|error| ModelError::TransformCall(format!("{}: {error}", factor.render())))
 }
 
 fn transform_factors(
