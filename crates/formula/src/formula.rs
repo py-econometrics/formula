@@ -1082,8 +1082,7 @@ impl FittedFactor {
         arguments: &[&FittedFactor],
         data: &DataFrame,
     ) -> Result<Self, ModelError> {
-        let metadata = factor.column_metadata(arguments)?;
-        let mut output = match &factor.kind {
+        let output = match &factor.kind {
             FactorKind::Literal(value) => FactorData::from(Column::new_scalar(
                 factor.render().into(),
                 value.clone(),
@@ -1105,6 +1104,15 @@ impl FittedFactor {
                 })?
             }
         };
+        Self::new(factor, arguments, output)
+    }
+
+    fn new(
+        factor: Arc<Factor>,
+        arguments: &[&FittedFactor],
+        mut output: FactorData,
+    ) -> Result<Self, ModelError> {
+        let metadata = factor.column_metadata(arguments)?;
         let names = metadata
             .iter()
             .map(|column| column.name.as_str())
@@ -1312,8 +1320,8 @@ fn fit_and_transform_factors(
     let mut transformed = Vec::with_capacity(scheduled.len());
 
     for factor in scheduled {
-        let (fitted, arguments) = match &factor.kind {
-            FactorKind::Literal(_) => (Arc::clone(factor), Vec::new()),
+        let fitted = match &factor.kind {
+            FactorKind::Literal(_) => FittedFactor::build(Arc::clone(factor), &[], data)?,
             FactorKind::Variable(variable) => {
                 let column = data
                     .column(&variable.definition().name)
@@ -1321,7 +1329,7 @@ fn fit_and_transform_factors(
                 let factor = Arc::new(Factor {
                     kind: FactorKind::Variable(variable.fit(column)?),
                 });
-                (factor, Vec::new())
+                FittedFactor::build(factor, &[], data)?
             }
             FactorKind::Call {
                 transform,
@@ -1335,7 +1343,7 @@ fn fit_and_transform_factors(
                     .iter()
                     .map(|argument| &argument.output)
                     .collect::<Vec<_>>();
-                let transform = transform.fit(&inputs).map_err(|error| {
+                let (transform, output) = transform.fit_transform(&inputs).map_err(|error| {
                     ModelError::TransformCall(format!("{}: {error}", factor.render()))
                 })?;
                 let factor = Arc::new(Factor {
@@ -1347,10 +1355,9 @@ fn fit_and_transform_factors(
                             .collect(),
                     },
                 });
-                (factor, arguments)
+                FittedFactor::new(factor, &arguments, output)?
             }
         };
-        let fitted = FittedFactor::build(fitted, &arguments, data)?;
         transformed.push(fitted);
     }
     Ok(transformed)
