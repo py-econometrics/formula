@@ -32,7 +32,7 @@ pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
 use crate::transform::state::ExportState;
 use polars::error::PolarsError;
-use polars::prelude::{Column, DataFrame, PlSmallStr, Scalar};
+use polars::prelude::{Column, DataFrame, PlSmallStr, PolarsResult, Scalar};
 
 fn call_name<'a>(name: &str, arguments: impl IntoIterator<Item = &'a str>) -> PlSmallStr {
     let arguments = arguments.into_iter().collect::<Vec<_>>().join(", ");
@@ -64,6 +64,10 @@ impl FactorData {
     pub(crate) fn frame(&self) -> &DataFrame {
         &self.frame
     }
+
+    pub(crate) fn rename(&mut self, names: &[&str]) -> PolarsResult<()> {
+        self.frame.set_column_names(names)
+    }
 }
 
 impl From<Column> for FactorData {
@@ -88,6 +92,28 @@ pub(crate) trait TransformDefinition {
 
     fn call_name(&self, arguments: &[&str]) -> PlSmallStr {
         call_name(self.name(), arguments.iter().copied())
+    }
+
+    fn column_name(&self, arguments: &[&str], key: &ComponentKey) -> PlSmallStr {
+        let call = self.call_name(arguments);
+        match key {
+            ComponentKey::None => call,
+            key => format!("{call}[{}]", self.render_key(key)).into(),
+        }
+    }
+
+    fn render_key(&self, key: &ComponentKey) -> String {
+        match key {
+            ComponentKey::None => {
+                unreachable!("only the keys of expanding transforms are rendered")
+            }
+            ComponentKey::Scalar(value) => value.as_any_value().str_value().into_owned(),
+            ComponentKey::Tuple(parts) => parts
+                .iter()
+                .map(|part| self.render_key(part))
+                .collect::<Vec<_>>()
+                .join(":"),
+        }
     }
 
     fn expands(&self) -> bool;
@@ -134,6 +160,10 @@ impl Transform {
 
     pub(crate) fn call_name(&self, arguments: &[&str]) -> PlSmallStr {
         self.definition().call_name(arguments)
+    }
+
+    pub(crate) fn column_name(&self, arguments: &[&str], key: &ComponentKey) -> PlSmallStr {
+        self.definition().column_name(arguments, key)
     }
 
     fn input(&self, arguments: &[&FactorData]) -> Result<PreparedInput, TransformError> {
@@ -473,7 +503,6 @@ mod tests {
             Some(StateValue::DataFrame(_))
         ));
         let output = transform.transform(&inputs.each_ref()).unwrap();
-        assert_eq!(output.frame().get_column_names(), ["group"]);
         assert_eq!(
             output.frame()[0].u32()?.iter().collect::<Vec<_>>(),
             vec![Some(0), Some(1), Some(0)]

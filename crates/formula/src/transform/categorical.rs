@@ -1,4 +1,4 @@
-use super::input::PreparedInput;
+use super::input::{PreparedInput, output_column_name};
 use super::{ArgumentCount, ParameterValue, TransformDefinition, TransformError, call_name};
 use crate::fit::Definition;
 use crate::formula::ComponentKey;
@@ -163,13 +163,6 @@ impl CategoricalDefinition {
             AnyValue::StringOwned(value) => format!("'{value}'"),
             _ => Self::level_name(value),
         }
-    }
-
-    fn output_name(&self, input_name: &str, level: &Scalar) -> PlSmallStr {
-        let call = self.call_name(&[input_name]);
-        // Backtick-quote the label, doubling embedded backticks
-        let label = Self::level_name(level).replace('`', "``");
-        format!("{call}[`{label}`]").into()
     }
 
     fn level_name(level: &Scalar) -> String {
@@ -384,6 +377,13 @@ impl TransformDefinition for CategoricalDefinition {
                 .chain(selection_argument.as_deref()),
         )
     }
+
+    fn render_key(&self, key: &ComponentKey) -> String {
+        let ComponentKey::Scalar(label) = key else {
+            unreachable!("the columns of a categorical have scalar keys");
+        };
+        format!("`{}`", Self::level_name(label).replace('`', "``"))
+    }
 }
 
 impl Definition<CategoricalState> for CategoricalDefinition {
@@ -478,13 +478,10 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         state: &CategoricalState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
-        let (field, input) = inputs.single()?;
+        let (_, input) = inputs.single()?;
         let codes = state.encode(input)?;
-        let names = state
-            .kept
-            .iter()
-            .map(|(key, _)| self.output_name(field.name(), key));
-        Ok((codes.indicators(names.map(Some))?, codes))
+        let names = (0..state.kept.len()).map(|position| Some(output_column_name(position)));
+        Ok((codes.indicators(names)?, codes))
     }
 }
 
@@ -603,11 +600,8 @@ mod tests {
             let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &prepared_training)?;
             let output = fitted.transform(&prepared_training)?;
 
-            assert_eq!(output.0.get_column_names(), ["C(x)[`b`]", "C(x)[`d`]"]);
+            assert_eq!(labels(&fitted), ["b", "d"]);
             assert_output(
-                &fitted.definition,
-                &fitted.state,
-                &training,
                 &output.0,
                 &[
                     &[Some(true), Some(false), Some(true)],
@@ -634,25 +628,16 @@ mod tests {
         }
         let enumeration =
             DataType::from_frozen_categories(FrozenCategories::new(["c", "a", "b"]).unwrap());
-        let labels = Column::new("x".into(), ["b", "a", "c", "a"]);
+        let strings = Column::new("x".into(), ["b", "a", "c", "a"]);
 
         for (input, expected) in [
-            (
-                Column::new("x".into(), [10_i64, 9, 2, 9]),
-                ["C(x)[`2`]", "C(x)[`9`]", "C(x)[`10`]"],
-            ),
-            (
-                labels.cast(&categorical)?,
-                ["C(x)[`a`]", "C(x)[`b`]", "C(x)[`c`]"],
-            ),
-            (
-                labels.cast(&enumeration)?,
-                ["C(x)[`c`]", "C(x)[`a`]", "C(x)[`b`]"],
-            ),
+            (Column::new("x".into(), [10_i64, 9, 2, 9]), ["2", "9", "10"]),
+            (strings.cast(&categorical)?, ["a", "b", "c"]),
+            (strings.cast(&enumeration)?, ["c", "a", "b"]),
         ] {
             let prepared = prepare(&[input]);
             let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &prepared)?;
-            assert_eq!(fitted.transform(&prepared)?.0.get_column_names(), expected);
+            assert_eq!(labels(&fitted), expected);
         }
         Ok(())
     }
@@ -669,9 +654,6 @@ mod tests {
             .cast(&dtype)?];
             let prepared_input = prepare(&input);
             assert_output(
-                &fitted.definition,
-                &fitted.state,
-                &input,
                 &fitted.transform(&prepared_input)?.0,
                 &[
                     &[Some(true), None, None, Some(false), None],
@@ -700,14 +682,7 @@ mod tests {
             ];
             let prepared_input = prepare(&input);
             let output = fitted.transform(&prepared_input)?;
-            assert_eq!(output.0.get_column_names(), ["C(x, omit='b')[`d`]"]);
-            assert_output(
-                &fitted.definition,
-                &fitted.state,
-                &input,
-                &output.0,
-                &[&[Some(false), None, None, Some(true)]],
-            );
+            assert_output(&output.0, &[&[Some(false), None, None, Some(true)]]);
         }
         Ok(())
     }
@@ -769,9 +744,6 @@ mod tests {
             let output = fitted.transform(&prepared_input)?;
             assert_eq!(output.0.get_column_names(), original.0.get_column_names());
             assert_output(
-                &fitted.definition,
-                &fitted.state,
-                &input,
                 &output.0,
                 &[&[None, Some(true), None], &[None, Some(false), None]],
             );
@@ -911,9 +883,6 @@ mod tests {
             );
             assert_eq!(state.levels.dtype(), &dtype);
             assert_output(
-                &definition,
-                &state,
-                &inputs,
                 &definition.transform(&state, &prepared_inputs)?.0,
                 &[
                     &[Some(true), None, None, Some(false), None, Some(true), None],
@@ -941,38 +910,25 @@ mod tests {
         ));
         let transform = transform.fit(&arguments.each_ref())?;
         let output = transform.transform(&arguments.each_ref()).unwrap();
-        let Transform::C(Fit::Fitted(categorical)) = &transform else {
-            unreachable!();
-        };
-        assert_output(
-            &categorical.definition,
-            &categorical.state,
-            &input,
-            output.frame(),
-            &[&[Some(false), Some(true)]],
-        );
+        assert_output(output.frame(), &[&[Some(false), Some(true)]]);
         Ok(())
     }
 
-    fn assert_output(
-        definition: &CategoricalDefinition,
-        transform: &CategoricalState,
-        input: &[Column],
-        actual: &DataFrame,
-        expected: &[&[Option<bool>]],
-    ) {
+    /// The labels of the kept columns of `fitted`, in column order
+    fn labels(fitted: &Fitted<CategoricalDefinition, CategoricalState>) -> Vec<String> {
+        fitted
+            .state
+            .kept
+            .iter()
+            .map(|(label, _)| CategoricalDefinition::level_name(label))
+            .collect()
+    }
+
+    fn assert_output(actual: &DataFrame, expected: &[&[Option<bool>]]) {
         let height = expected.first().map_or(0, |column| column.len());
         assert_eq!(actual.shape(), (height, expected.len()));
 
-        let names = transform
-            .kept
-            .iter()
-            .map(|(key, _)| definition.output_name(input[0].name(), key))
-            .collect::<Vec<_>>();
-
-        for (index, (column, expected_values)) in actual.columns().iter().zip(expected).enumerate()
-        {
-            assert_eq!(column.name(), &names[index]);
+        for (column, expected_values) in actual.columns().iter().zip(expected) {
             assert_eq!(column.dtype(), &DataType::Boolean);
             let values: Vec<_> = column
                 .bool()
@@ -1027,16 +983,10 @@ mod tests {
         let second = definition.fit(&second_input)?;
 
         assert_output(
-            &definition,
-            &first,
-            &input,
             &definition.transform(&first, &prepared_input)?.0,
             &[&[Some(false), Some(true), None]],
         );
         assert_output(
-            &definition,
-            &second,
-            &input,
             &definition.transform(&second, &prepared_input)?.0,
             &[&[Some(false), None, Some(true)]],
         );
@@ -1098,26 +1048,8 @@ mod tests {
                 .iter()
                 .map(|values| values.as_slice())
                 .collect::<Vec<_>>();
-            assert_output(
-                &fitted.definition,
-                &fitted.state,
-                &input,
-                &output.0,
-                &expected,
-            );
-            let names = levels[..count]
-                .iter()
-                .map(|level| format!("C(group)[`{level}`]"))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                output
-                    .0
-                    .get_column_names()
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>(),
-                names
-            );
+            assert_output(&output.0, &expected);
+            assert_eq!(labels(&fitted), levels[..count]);
         }
         Ok(())
     }
@@ -1158,26 +1090,8 @@ mod tests {
                 .iter()
                 .map(|values| values.as_slice())
                 .collect::<Vec<_>>();
-            assert_output(
-                &fitted.definition,
-                &fitted.state,
-                &input,
-                &output.0,
-                &expected,
-            );
-            let names = levels[1..count]
-                .iter()
-                .map(|level| format!("C(group, omit='a')[`{level}`]"))
-                .collect::<Vec<_>>();
-            assert_eq!(
-                output
-                    .0
-                    .get_column_names()
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>(),
-                names
-            );
+            assert_output(&output.0, &expected);
+            assert_eq!(labels(&fitted), levels[1..count]);
         }
         Ok(())
     }
@@ -1207,17 +1121,8 @@ mod tests {
         )?;
         let output = fitted.transform(&prepared_input)?;
         // Columns follow the fitted level order, not the order of `keep`
-        assert_eq!(
-            output.0.get_column_names(),
-            [
-                "C(group, keep=['d', 'b'])[`b`]",
-                "C(group, keep=['d', 'b'])[`d`]"
-            ]
-        );
+        assert_eq!(labels(&fitted), ["b", "d"]);
         assert_output(
-            &fitted.definition,
-            &fitted.state,
-            &input,
             &output.0,
             &[
                 &[
@@ -1275,9 +1180,6 @@ mod tests {
             );
             let transform = definition.fit(&prepared_input)?;
             assert_output(
-                &definition,
-                &transform,
-                &input,
                 &definition.transform(&transform, &prepared_input)?.0,
                 &[&[Some(false), Some(true), Some(false)]],
             );
@@ -1296,9 +1198,6 @@ mod tests {
         let transform = definition.fit(&prepared_input)?;
 
         assert_output(
-            &definition,
-            &transform,
-            &input,
             &definition.transform(&transform, &prepared_input)?.0,
             &[&[Some(false), Some(true), Some(false)]],
         );
@@ -1316,9 +1215,6 @@ mod tests {
         let transform = definition.fit(&prepared_input)?;
 
         assert_output(
-            &definition,
-            &transform,
-            &input,
             &definition.transform(&transform, &prepared_input)?.0,
             &[&[Some(true), Some(false), None]],
         );
@@ -1465,9 +1361,6 @@ mod tests {
         };
 
         assert_output(
-            &transform.definition,
-            &transform.state,
-            &input,
             &transform.transform(&prepared_input)?.0,
             &[
                 &[None, Some(true), Some(false)],
@@ -1507,18 +1400,8 @@ mod tests {
         let fitted = Fitted::fit(CategoricalDefinition::new(None, Some(bins)), &training)?;
         let output = fitted.transform(&prepare(&input))?;
 
-        assert_eq!(
-            output.0.get_column_names(),
-            [
-                "C(group, bin={'db': ['d', 'b', 'd'], 'x': 'c'})[`a`]",
-                "C(group, bin={'db': ['d', 'b', 'd'], 'x': 'c'})[`db`]",
-                "C(group, bin={'db': ['d', 'b', 'd'], 'x': 'c'})[`x`]",
-            ]
-        );
+        assert_eq!(labels(&fitted), ["a", "db", "x"]);
         assert_output(
-            &fitted.definition,
-            &fitted.state,
-            &input,
             &output.0,
             &[
                 &[
@@ -1554,27 +1437,17 @@ mod tests {
             )])
         };
         for (selection, expected) in [
-            (
-                LevelSelection::Omit(Levels::Scalar(text("a"))),
-                [
-                    "C(group, bin={'a': ['a', 'b']}, omit='a')[`c`]",
-                    "C(group, bin={'a': ['a', 'b']}, omit='a')[`d`]",
-                ],
-            ),
+            (LevelSelection::Omit(Levels::Scalar(text("a"))), ["c", "d"]),
             (
                 LevelSelection::Keep(Levels::List(vec![text("c"), text("a")])),
-                [
-                    "C(group, bin={'a': ['a', 'b']}, keep=['c', 'a'])[`a`]",
-                    "C(group, bin={'a': ['a', 'b']}, keep=['c', 'a'])[`c`]",
-                ],
+                ["a", "c"],
             ),
         ] {
             let fitted = Fitted::fit(
                 CategoricalDefinition::new(Some(selection), bins()),
                 &training,
             )?;
-            let output = fitted.transform(&training)?;
-            assert_eq!(output.0.get_column_names(), expected);
+            assert_eq!(labels(&fitted), expected);
         }
 
         // Bins covering every level leave a single column
@@ -1604,10 +1477,7 @@ mod tests {
             ),
             &training,
         )?;
-        assert_eq!(
-            named.transform(&training)?.0.get_column_names(),
-            ["C(x, bin={'1': [1, 2]}, omit='1')[`3`]"]
-        );
+        assert_eq!(labels(&named), ["3"]);
 
         let error = CategoricalDefinition::new(
             Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(1_i64)))),

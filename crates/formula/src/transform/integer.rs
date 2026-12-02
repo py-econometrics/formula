@@ -1,11 +1,13 @@
-use super::input::{PreparedInput, argument_column_name};
+use super::input::{PreparedInput, argument_column_name, output_column_name};
 use super::{ArgumentCount, StateValue, TransformDefinition, TransformError};
 use crate::TransformState;
 use crate::fit::Definition;
+use crate::formula::ComponentKey;
 use crate::transform::codes::{CODE_COLUMN, map_codes, tuple_codes};
 use crate::transform::state::ExportState;
 use polars::prelude::{
-    DataFrame, DataType, Field, IntoColumn, IntoLazy, IntoSeries, NULL, Series, col, lit, when,
+    DataFrame, DataType, Field, IntoColumn, IntoLazy, IntoSeries, NULL, PlSmallStr, Series, col,
+    lit, when,
 };
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -38,6 +40,19 @@ impl TransformDefinition for IntegerEncodingDefinition {
 
     fn name(&self) -> &'static str {
         "F"
+    }
+
+    /// The names of the distinct arguments, joined by `:`
+    fn column_name(&self, arguments: &[&str], key: &ComponentKey) -> PlSmallStr {
+        debug_assert_eq!(key, &ComponentKey::None);
+        // Repeated arguments are encoded once, as the inputs are deduplicated
+        let mut distinct = Vec::with_capacity(arguments.len());
+        for &argument in arguments {
+            if !distinct.contains(&argument) {
+                distinct.push(argument);
+            }
+        }
+        distinct.join(":").into()
     }
 }
 
@@ -127,13 +142,7 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
         state: &IntegerEncodingState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
-        let output_name = state
-            .fields
-            .iter()
-            .map(|field| field.name().as_str())
-            .collect::<Vec<_>>()
-            .join(":");
-
+        let output_name = output_column_name(0);
         let frame = match &state.encoding {
             IntegerEncoding::Native(levels) => {
                 let argument = col(argument_column_name(0));
@@ -152,7 +161,7 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
                     .collect()?
             }
             IntegerEncoding::Mapping(mapping) => map_codes(&inputs.frame, mapping)?
-                .with_name(output_name.into())
+                .with_name(output_name)
                 .into_frame(),
         };
 
@@ -345,7 +354,6 @@ mod tests {
 
         let repeated_output = fitted.transform(&repeated.each_ref()).unwrap();
         let unique_output = fitted.transform(&unique.each_ref()).unwrap();
-        assert_eq!(repeated_output.frame().get_column_names(), ["x:y"]);
         assert_integer_output(repeated_output.frame(), &[Some(0), None, Some(1)]);
         assert!(
             repeated_output
@@ -373,7 +381,6 @@ mod tests {
             let fitted = crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
                 .fit(&inputs.each_ref())?;
             let output = fitted.transform(&inputs.each_ref()).unwrap();
-            assert_eq!(output.frame().get_column_names(), ["x"]);
             assert_integer_output(output.frame(), &[Some(3), Some(1), Some(3)]);
             assert!(
                 output
@@ -496,7 +503,6 @@ mod tests {
             let output = definition.transform(&transform, &input)?;
             // Codes are returned in order input data
             assert_integer_output(&output, &[Some(3), Some(2), Some(1), Some(0), None]);
-            assert_eq!(output.columns()[0].name().as_str(), "f1:f2");
             assert_eq!(transform.fields, fitted_fields);
             assert!(mapping.equals_missing(&fitted_mapping));
         }
@@ -525,7 +531,6 @@ mod tests {
             .cast(&dtype)?]);
             let output = fitted.transform(&input)?;
             assert_integer_output(&output, &[Some(1), None, None, Some(3), None, Some(1)]);
-            assert_eq!(output.columns()[0].name().as_str(), "x");
         }
         Ok(())
     }

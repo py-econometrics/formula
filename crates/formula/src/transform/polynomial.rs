@@ -1,6 +1,8 @@
 use crate::fit::Definition;
 use crate::formula::ComponentKey;
-use crate::transform::input::{PreparedInput, argument_column_name, validate_numeric_field};
+use crate::transform::input::{
+    PreparedInput, argument_column_name, output_column_name, validate_numeric_field,
+};
 use crate::transform::{ParameterValue, TransformDefinition, call_name};
 use crate::{ArgumentCount, TransformError};
 use polars::prelude::{
@@ -66,11 +68,6 @@ impl PolynomialDefinition {
 
         Ok(Self { degree, raw })
     }
-    fn output_name(&self, input_name: &str, exponent: usize) -> PlSmallStr {
-        let call = self.call_name(&[input_name]);
-        format!("{call}[{exponent}]").into()
-    }
-
     pub(super) fn components(&self) -> Vec<ComponentKey> {
         (1..=self.degree)
             .map(|basis_index| ComponentKey::Scalar(Scalar::from(basis_index as i64)))
@@ -373,10 +370,7 @@ impl Definition<PolynomialState> for PolynomialDefinition {
             .transform(frame, self.degree)?
             .into_iter()
             .enumerate()
-            .map(|(index, column)| {
-                let basis_index = index + 1;
-                column.with_name(self.output_name(state.field.name().as_str(), basis_index))
-            })
+            .map(|(position, column)| column.with_name(output_column_name(position)))
             .collect();
 
         Ok(DataFrame::new(height, columns)?)
@@ -480,14 +474,10 @@ mod tests {
         );
     }
 
-    fn assert_polynomial_schema(frame: &DataFrame, height: usize, degree: usize, raw: bool) {
+    fn assert_polynomial_schema(frame: &DataFrame, height: usize, degree: usize) {
         assert_eq!(frame.shape(), (height, degree));
-        for (index, column) in frame.columns().iter().enumerate() {
+        for column in frame.columns() {
             assert_eq!(column.dtype(), &DataType::Float64);
-            assert_eq!(
-                column.name().as_str(),
-                format!("poly(x, degree={degree}, raw={raw})[{}]", index + 1)
-            );
         }
     }
 
@@ -502,7 +492,7 @@ mod tests {
             &training,
         )?;
         let output = fitted.transform(&training)?;
-        assert_polynomial_schema(&output, 3, 2, false);
+        assert_polynomial_schema(&output, 3, 2);
 
         // q1 = x / sqrt(2), q2 = (3*x^2 - 2) / sqrt(6).
         for (column, expected) in output.columns().iter().zip([
@@ -539,7 +529,7 @@ mod tests {
                 &prepared_training,
             )?;
             let output = fitted.transform(&prepared_training)?;
-            assert_polynomial_schema(&output, training[0].len(), degree, false);
+            assert_polynomial_schema(&output, training[0].len(), degree);
             let columns = output
                 .columns()
                 .iter()
@@ -577,7 +567,7 @@ mod tests {
         let prediction = prepare(&[Column::new("x".into(), [12.0])]);
         for _ in 0..2 {
             let output = fitted.transform(&prediction)?;
-            assert_polynomial_schema(&output, 1, 2, false);
+            assert_polynomial_schema(&output, 1, 2);
             assert_close(output[0].f64()?.get(0).unwrap(), 2.0 / 2.0_f64.sqrt());
             assert_close(output[1].f64()?.get(0).unwrap(), 10.0 / 6.0_f64.sqrt());
         }
@@ -649,7 +639,7 @@ mod tests {
 
         for fitted in [&clean_fit, &missing_fit] {
             let output = fitted.transform(&missing)?;
-            assert_polynomial_schema(&output, 7, 2, false);
+            assert_polynomial_schema(&output, 7, 2);
             for (column, expected) in output.columns().iter().zip(expected.columns()) {
                 assert_eq!(column.null_count(), 4);
                 for row in [1, 2, 4, 6] {
@@ -753,7 +743,7 @@ mod tests {
             ] {
                 let height = values.len();
                 let output = fitted.transform(&prepare(&[Column::new("x".into(), values)]))?;
-                assert_polynomial_schema(&output, height, 2, raw);
+                assert_polynomial_schema(&output, height, 2);
                 for column in output.columns() {
                     assert_eq!(column.null_count(), height, "raw={raw}");
                 }
@@ -798,7 +788,7 @@ mod tests {
 
         for _ in 0..2 {
             let output = fitted.transform(&prediction)?;
-            assert_polynomial_schema(&output, 3, 3, true);
+            assert_polynomial_schema(&output, 3, 3);
             for (column, expected) in output.columns().iter().zip([
                 [Some(2.0), Some(-3.0), Some(0.0)],
                 [Some(4.0), Some(9.0), Some(0.0)],
@@ -831,7 +821,7 @@ mod tests {
             &inputs,
         )?;
         let output = fitted.transform(&inputs)?;
-        assert_polynomial_schema(&output, 6, 2, true);
+        assert_polynomial_schema(&output, 6, 2);
         for (column, expected) in output.columns().iter().zip([
             [Some(2.0), None, None, None, None, Some(-0.5)],
             [Some(4.0), None, None, None, None, Some(0.25)],
@@ -856,7 +846,7 @@ mod tests {
                 &prepare(&[Column::new("x".into(), values)]),
             )?;
             let output = fitted.transform(&prepare(&[Column::new("x".into(), [3.0])]))?;
-            assert_polynomial_schema(&output, 1, 2, true);
+            assert_polynomial_schema(&output, 1, 2);
             assert_eq!(output[0].f64()?.get(0), Some(3.0));
             assert_eq!(output[1].f64()?.get(0), Some(9.0));
         }
@@ -874,7 +864,7 @@ mod tests {
             &inputs,
         )?;
         let output = fitted.transform(&inputs)?;
-        assert_polynomial_schema(&output, 2, 3, true);
+        assert_polynomial_schema(&output, 2, 3);
         assert_eq!(output[0].f64()?.get(0), Some(f64::MAX));
         assert_eq!(output[1].f64()?.get(0), Some(f64::INFINITY));
         assert_eq!(output[1].f64()?.get(1), Some(f64::INFINITY));
