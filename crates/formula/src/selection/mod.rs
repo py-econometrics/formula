@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use polars::prelude::PlSmallStr;
 
-use crate::formula::{ComponentKey, Factor, FittedTerm, FormulaColumn};
+use crate::formula::{ColumnMetadata, ComponentKey, Factor, Term};
 use crate::selection::rank::{Function, greedy_basis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,29 +16,32 @@ pub enum ColumnSelection {
 }
 
 impl ColumnSelection {
-    pub(crate) fn select(&self, candidates: &[&FittedTerm]) -> BTreeSet<PlSmallStr> {
-        let columns = candidates.iter().flat_map(|term| term.columns());
+    pub(crate) fn select<'a>(
+        &self,
+        columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
+    ) -> BTreeSet<PlSmallStr> {
         match self {
-            Self::All => columns.map(|column| column.data().name().clone()).collect(),
+            Self::All => columns.map(|(_, metadata)| metadata.name.clone()).collect(),
             Self::FullRank => full_rank(columns),
         }
     }
 }
 
-fn full_rank<'a>(columns: impl Iterator<Item = FormulaColumn<'a>>) -> BTreeSet<PlSmallStr> {
+fn full_rank<'a>(
+    columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
+) -> BTreeSet<PlSmallStr> {
     let mut variables = Variables::default();
     let mut candidates = columns
         .enumerate()
-        .map(|(position, column)| {
-            let (function, first_levels) = variables.function(column);
-            let term = column.term();
+        .map(|(position, (term, metadata))| {
+            let (function, first_levels) = variables.function(metadata);
             let priority = (
                 term.factors().count(),
                 term.render(),
                 first_levels,
                 position,
             );
-            (priority, column.data().name(), function)
+            (priority, &metadata.name, function)
         })
         .collect::<Vec<_>>();
     candidates.sort_unstable_by(|(left, ..), (right, ..)| left.cmp(right));
@@ -59,10 +62,10 @@ struct Variables<'a> {
 }
 
 impl<'a> Variables<'a> {
-    fn function(&mut self, column: FormulaColumn<'a>) -> (Function, usize) {
+    fn function(&mut self, metadata: &'a ColumnMetadata) -> (Function, usize) {
         let mut function = Function::one();
         let mut first_levels = 0;
-        for (factor, key, column_position) in column.contributions_with_positions() {
+        for (factor, key, column_position) in metadata.contributions_with_positions() {
             let factor_function = match factor.as_categorical() {
                 Some((input, state)) => {
                     let levels = state.column_levels(column_position);
