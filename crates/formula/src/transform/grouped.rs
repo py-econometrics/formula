@@ -1,4 +1,4 @@
-use super::input::{PreparedInput, validate_numeric_field};
+use super::input::{PreparedInput, output_column_name, validate_numeric_field};
 use super::{ArgumentCount, ParameterValue, TransformDefinition, call_name};
 use crate::{ComponentKey, TransformError};
 use polars::prelude::{Column, DataFrame, DataType, PlSmallStr, Scalar};
@@ -97,25 +97,15 @@ impl GroupedTransform {
 
     pub(crate) fn transform(&self, inputs: &PreparedInput) -> Result<DataFrame, TransformError> {
         let (group, loadings) = self.validate_inputs(inputs)?;
-        let arguments = inputs
-            .fields
-            .iter()
-            .map(|input| input.name().as_str())
-            .collect::<Vec<_>>();
-        let name = self.call_name(&arguments);
-
-        let group = group
-            .clone()
-            .with_name(format!("{name}[{}]", Self::GROUP_KEY).into());
+        let group = group.clone().with_name(output_column_name(0));
         let height = group.len();
         let mut columns = vec![group];
+        // Loadings after groups
         for (index, loading) in loadings.iter().enumerate() {
-            let input_position = index + 1;
-
             columns.push(
                 loading
                     .cast(&DataType::Float64)?
-                    .with_name(format!("{name}[{}:{input_position}]", Self::LOADING_KEY).into()),
+                    .with_name(output_column_name(index + 1)),
             );
         }
 
@@ -140,11 +130,9 @@ mod tests {
             Column::new("firm".into(), [Some(2_u32), None, Some(0)]),
             Column::new("firm".into(), Vec::<u32>::new()),
         ] {
-            let expected = group
-                .clone()
-                .with_name("G(firm, intercept=true)[group]".into());
-            let output = GroupedTransform::new(true, 0).transform(&prepare(&[group]))?;
-            assert!(output.equals_missing(&expected.into_frame()));
+            let output =
+                GroupedTransform::new(true, 0).transform(&prepare(std::slice::from_ref(&group)))?;
+            assert_eq!(output, group.into_frame());
         }
         Ok(())
     }
@@ -160,14 +148,6 @@ mod tests {
         let output = GroupedTransform::new(false, 2).transform(&prepared_inputs)?;
         let frame = &output;
 
-        assert_eq!(
-            frame.get_column_names(),
-            [
-                "G(firm, time, exposure)[group]",
-                "G(firm, time, exposure)[loading:1]",
-                "G(firm, time, exposure)[loading:2]",
-            ],
-        );
         assert_eq!(
             frame[0].u32()?.iter().collect::<Vec<_>>(),
             vec![Some(2), None, Some(0)],

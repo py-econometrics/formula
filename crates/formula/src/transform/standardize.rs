@@ -1,8 +1,8 @@
 //! `center(x)` and `scale(x)`, which learn the mean (and standard deviation)
 //! of `x` when fitting and reuse them when transforming new data.
 
-use super::input::{PreparedInput, validate_numeric_field};
-use super::{ArgumentCount, TransformDefinition, TransformError, call_name};
+use super::input::{PreparedInput, output_column_name, validate_numeric_field};
+use super::{ArgumentCount, TransformDefinition, TransformError};
 use crate::fit::Definition;
 use polars::prelude::{DataFrame, Field, IntoLazy, NULL, col, lit, when};
 
@@ -113,8 +113,7 @@ impl Definition<StandardizeState> for StandardizeDefinition {
         state: &StandardizeState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
-        let (field, input) = inputs.single()?;
-        let name = call_name(self.name(), [field.name().as_str()]);
+        let (_, input) = inputs.single()?;
         // Non-finite values become missing
         let column = col(input.name().clone());
         let finite = when(column.clone().is_finite())
@@ -125,7 +124,7 @@ impl Definition<StandardizeState> for StandardizeDefinition {
             Some(deviation) => centered / lit(deviation),
             None => centered,
         }
-        .alias(name);
+        .alias(output_column_name(0));
         let output = inputs.frame.clone().lazy().select([expression]).collect()?;
         Ok(output)
     }

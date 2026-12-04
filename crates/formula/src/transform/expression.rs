@@ -1,7 +1,7 @@
-use super::input::{PreparedInput, validate_numeric_field};
-use super::{ArgumentCount, TransformDefinition, TransformError, call_name};
+use super::input::{PreparedInput, output_column_name, validate_numeric_field};
+use super::{ArgumentCount, TransformDefinition, TransformError};
 use polars::error::PolarsError;
-use polars::prelude::{DataFrame, DataType, Expr, Field, IntoLazy, PlSmallStr, col, lit};
+use polars::prelude::{DataFrame, DataType, Expr, Field, IntoLazy, col, lit};
 
 type ExpressionBuilder = fn(&[Expr]) -> Result<Expr, TransformError>;
 
@@ -136,12 +136,6 @@ impl ExpressionTransform {
         build: |inputs| Ok(inputs[0].clone().pow(inputs[1].clone())),
     };
 
-    fn output_name(&self, inputs: &PreparedInput) -> PlSmallStr {
-        call_name(
-            self.name,
-            inputs.fields.iter().map(|input| input.name().as_str()),
-        )
-    }
     fn validate_inputs(&self, inputs: &PreparedInput) -> Result<(), TransformError> {
         if !self.argument_count.accepts(inputs.fields.len()) {
             return Err(TransformError::InputCountMismatch {
@@ -164,7 +158,7 @@ impl ExpressionTransform {
             .iter()
             .map(|column| self.input_policy.prepare(col(column.name().clone())))
             .collect::<Vec<_>>();
-        let expression = (self.build)(&expressions)?.alias(self.output_name(inputs));
+        let expression = (self.build)(&expressions)?.alias(output_column_name(0));
         let output = frame.lazy().select([expression]).collect()?;
         if output.shape() != (height, 1) {
             return Err(PolarsError::ShapeMismatch(
@@ -200,9 +194,13 @@ mod tests {
     }
 
     fn assert_numeric_output(actual: &DataFrame, name: &str, expected: &[Option<f64>]) {
+        assert_eq!(actual.columns()[0].name().as_str(), name);
+        assert_numeric_values(actual, expected);
+    }
+
+    fn assert_numeric_values(actual: &DataFrame, expected: &[Option<f64>]) {
         assert_eq!(actual.shape(), (expected.len(), 1));
         let column = &actual.columns()[0];
-        assert_eq!(column.name().as_str(), name);
         assert_eq!(column.dtype(), &DataType::Float64);
 
         for (actual, expected) in column
@@ -443,9 +441,8 @@ mod tests {
 
         assert!(!transform.expands());
         let transform = transform.fit(&input.each_ref())?;
-        assert_numeric_output(
+        assert_numeric_values(
             transform.transform(&input.each_ref()).unwrap().frame(),
-            "log(x)",
             &[Some(0.0), Some(1.0), None],
         );
         Ok(())
@@ -462,9 +459,8 @@ mod tests {
 
         assert!(!transform.expands());
         let transform = transform.fit(&input.each_ref())?;
-        assert_numeric_output(
+        assert_numeric_values(
             transform.transform(&input.each_ref()).unwrap().frame(),
-            "exp(x)",
             &[
                 Some(1.0),
                 Some(std::f64::consts::E),
@@ -487,20 +483,18 @@ mod tests {
         ];
 
         for input in cases.map(|case| case.map(FactorData::from)) {
-            assert_numeric_output(
+            assert_numeric_values(
                 Transform::Expression(ExpressionTransform::LOG)
                     .transform(&input.each_ref())
                     .unwrap()
                     .frame(),
-                "log(x)",
                 &[Some(0.0), Some(std::f64::consts::LN_2)],
             );
-            assert_numeric_output(
+            assert_numeric_values(
                 Transform::Expression(ExpressionTransform::EXP)
                     .transform(&input.each_ref())
                     .unwrap()
                     .frame(),
-                "exp(x)",
                 &[Some(std::f64::consts::E), Some(std::f64::consts::E.powi(2))],
             );
         }
@@ -566,18 +560,13 @@ mod tests {
         let empty = [Column::new("x".into(), Vec::<f64>::new())].map(FactorData::from);
         let all_null = [Column::new("x".into(), [None::<f64>, None])].map(FactorData::from);
 
-        for (transform, name) in [
-            (Transform::Expression(ExpressionTransform::LOG), "log(x)"),
-            (Transform::Expression(ExpressionTransform::EXP), "exp(x)"),
+        for transform in [
+            Transform::Expression(ExpressionTransform::LOG),
+            Transform::Expression(ExpressionTransform::EXP),
         ] {
-            assert_numeric_output(
-                transform.transform(&empty.each_ref()).unwrap().frame(),
-                name,
-                &[],
-            );
-            assert_numeric_output(
+            assert_numeric_values(transform.transform(&empty.each_ref()).unwrap().frame(), &[]);
+            assert_numeric_values(
                 transform.transform(&all_null.each_ref()).unwrap().frame(),
-                name,
                 &[None, None],
             );
         }
@@ -588,22 +577,20 @@ mod tests {
     fn numeric_transforms_follow_float_domain_and_overflow_behavior() -> Result<(), TransformError>
     {
         let input = [Column::new("x".into(), [-1.0_f64, 0.0, 1.0])].map(FactorData::from);
-        assert_numeric_output(
+        assert_numeric_values(
             Transform::Expression(ExpressionTransform::LOG)
                 .transform(&input.each_ref())
                 .unwrap()
                 .frame(),
-            "log(x)",
             &[Some(f64::NAN), Some(f64::NEG_INFINITY), Some(0.0)],
         );
 
         let input = [Column::new("x".into(), [1000.0_f64])].map(FactorData::from);
-        assert_numeric_output(
+        assert_numeric_values(
             Transform::Expression(ExpressionTransform::EXP)
                 .transform(&input.each_ref())
                 .unwrap()
                 .frame(),
-            "exp(x)",
             &[Some(f64::INFINITY)],
         );
         Ok(())

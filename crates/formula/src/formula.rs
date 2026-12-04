@@ -249,43 +249,64 @@ impl Factor {
         Some((arguments.first()?, categorical.state()?))
     }
 
-    fn contributions(
+    fn column_metadata(
         self: &Arc<Self>,
-    ) -> Result<Vec<Vec<ColumnContribution>>, FitError<TransformError>> {
-        let keys = match &self.kind {
-            FactorKind::Literal(_) | FactorKind::Variable(_) => vec![ComponentKey::None],
+        arguments: &[&FittedFactor],
+    ) -> Result<Vec<ColumnMetadata>, FitError<TransformError>> {
+        let (transform, keys) = match &self.kind {
+            FactorKind::Literal(_) | FactorKind::Variable(_) => {
+                return Ok(vec![ColumnMetadata {
+                    name: self.render().into(),
+                    contributions: vec![ColumnContribution {
+                        factor: Arc::clone(self),
+                        key: ComponentKey::None,
+                        position: 0,
+                    }],
+                }]);
+            }
             FactorKind::Call {
                 transform: Transform::Interaction(interaction),
-                arguments,
+                ..
             } => {
                 let state = interaction.state().ok_or(FitError::NotFitted)?;
-                let [left, right] = arguments.as_slice() else {
+                let [left, right] = arguments else {
                     unreachable!("an interaction has two arguments");
                 };
-                let (left, right) = (left.contributions()?, right.contributions()?);
-                // A column of an interaction has the contributions of the columns it combines
+                // Interactions are column names joined by `:`
                 return Ok(state
                     .argument_columns()
                     .map(|(left_position, right_position)| {
-                        left[left_position]
-                            .iter()
-                            .chain(&right[right_position])
-                            .cloned()
-                            .collect()
+                        let left = &left.metadata[left_position];
+                        let right = &right.metadata[right_position];
+                        ColumnMetadata {
+                            name: format!("{}:{}", left.name, right.name).into(),
+                            contributions: left
+                                .contributions
+                                .iter()
+                                .chain(&right.contributions)
+                                .cloned()
+                                .collect(),
+                        }
                     })
                     .collect());
             }
-            FactorKind::Call { transform, .. } => transform.components()?,
+            FactorKind::Call { transform, .. } => (transform, transform.components()?),
         };
+        let names = arguments
+            .iter()
+            .flat_map(|argument| &argument.metadata)
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
         Ok(keys
             .into_iter()
             .enumerate()
-            .map(|(position, key)| {
-                vec![ColumnContribution {
+            .map(|(position, key)| ColumnMetadata {
+                name: transform.column_name(&names, &key),
+                contributions: vec![ColumnContribution {
                     factor: Arc::clone(self),
                     key,
                     position,
-                }]
+                }],
             })
             .collect())
     }
@@ -1056,23 +1077,41 @@ struct FittedFactor {
 }
 
 impl FittedFactor {
-    fn new(factor: Arc<Factor>, output: FactorData) -> Result<Self, FitError<TransformError>> {
-        let contributions = factor.contributions()?;
-        assert_eq!(
-            output.frame().width(),
-            contributions.len(),
-            "each column of a factor's data must have contributions",
-        );
-        let metadata = output
-            .frame()
-            .columns()
+    fn build(
+        factor: Arc<Factor>,
+        arguments: &[&FittedFactor],
+        data: &DataFrame,
+    ) -> Result<Self, ModelError> {
+        let metadata = factor.column_metadata(arguments)?;
+        let mut output = match &factor.kind {
+            FactorKind::Literal(value) => FactorData::from(Column::new_scalar(
+                factor.render().into(),
+                value.clone(),
+                data.height(),
+            )),
+            FactorKind::Variable(variable) => {
+                let column = data
+                    .column(&variable.definition().name)
+                    .map_err(TransformError::from)?;
+                FactorData::from(variable.transform(column)?)
+            }
+            FactorKind::Call { transform, .. } => {
+                let inputs = arguments
+                    .iter()
+                    .map(|argument| &argument.output)
+                    .collect::<Vec<_>>();
+                transform.transform(&inputs).map_err(|error| {
+                    ModelError::TransformCall(format!("{}: {error}", factor.render()))
+                })?
+            }
+        };
+        let names = metadata
             .iter()
-            .zip(contributions)
-            .map(|(column, contributions)| ColumnMetadata {
-                name: column.name().clone(),
-                contributions,
-            })
-            .collect();
+            .map(|column| column.name.as_str())
+            .collect::<Vec<_>>();
+        output
+            .rename(&names)
+            .expect("a factor has one distinct name for each of its columns");
         Ok(Self {
             factor,
             output,
@@ -1273,58 +1312,46 @@ fn fit_and_transform_factors(
     let mut transformed = Vec::with_capacity(scheduled.len());
 
     for factor in scheduled {
-        let (fitted, output) = match &factor.kind {
-            FactorKind::Literal(value) => (
-                Arc::clone(factor),
-                FactorData::from(Column::new_scalar(
-                    factor.render().into(),
-                    value.clone(),
-                    data.height(),
-                )),
-            ),
+        let (fitted, arguments) = match &factor.kind {
+            FactorKind::Literal(_) => (Arc::clone(factor), Vec::new()),
             FactorKind::Variable(variable) => {
                 let column = data
                     .column(&variable.definition().name)
                     .map_err(TransformError::from)?;
-
-                let fitted = variable.fit(column)?;
-                let output = fitted.transform(column)?;
-
                 let factor = Arc::new(Factor {
-                    kind: FactorKind::Variable(fitted),
+                    kind: FactorKind::Variable(variable.fit(column)?),
                 });
-
-                (factor, FactorData::from(output))
+                (factor, Vec::new())
             }
             FactorKind::Call {
                 transform,
                 arguments,
             } => {
-                let mut fitted_arguments = Vec::with_capacity(arguments.len());
-                let mut inputs = Vec::with_capacity(arguments.len());
-                for argument in arguments {
-                    let result = lookup_factor(&transformed, argument, true);
-                    fitted_arguments.push(Arc::clone(&result.factor));
-                    inputs.push(&result.output);
-                }
-
+                let arguments = arguments
+                    .iter()
+                    .map(|argument| lookup_factor(&transformed, argument, true))
+                    .collect::<Vec<_>>();
+                let inputs = arguments
+                    .iter()
+                    .map(|argument| &argument.output)
+                    .collect::<Vec<_>>();
                 let transform = transform.fit(&inputs).map_err(|error| {
-                    ModelError::TransformCall(format!("{}: {error}", factor.render()))
-                })?;
-                let output = transform.transform(&inputs).map_err(|error| {
                     ModelError::TransformCall(format!("{}: {error}", factor.render()))
                 })?;
                 let factor = Arc::new(Factor {
                     kind: FactorKind::Call {
                         transform,
-                        arguments: fitted_arguments,
+                        arguments: arguments
+                            .iter()
+                            .map(|argument| Arc::clone(&argument.factor))
+                            .collect(),
                     },
                 });
-
-                (factor, output)
+                (factor, arguments)
             }
         };
-        transformed.push(FittedFactor::new(fitted, output)?)
+        let fitted = FittedFactor::build(fitted, &arguments, data)?;
+        transformed.push(fitted);
     }
     Ok(transformed)
 }
@@ -1336,33 +1363,15 @@ fn transform_factors(
     let mut transformed = Vec::with_capacity(scheduled.len());
 
     for factor in scheduled {
-        let output = match &factor.kind {
-            FactorKind::Literal(value) => FactorData::from(Column::new_scalar(
-                factor.render().into(),
-                value.clone(),
-                data.height(),
-            )),
-            FactorKind::Variable(variable) => {
-                let column = data
-                    .column(&variable.definition().name)
-                    .map_err(TransformError::from)?;
-
-                FactorData::from(variable.transform(column)?)
-            }
-            FactorKind::Call {
-                transform,
-                arguments,
-            } => {
-                let inputs = arguments
-                    .iter()
-                    .map(|argument| &lookup_factor(&transformed, argument, false).output)
-                    .collect::<Vec<_>>();
-                transform.transform(&inputs).map_err(|error| {
-                    ModelError::TransformCall(format!("{}: {error}", factor.render()))
-                })?
-            }
+        let arguments = match &factor.kind {
+            FactorKind::Call { arguments, .. } => arguments
+                .iter()
+                .map(|argument| lookup_factor(&transformed, argument, false))
+                .collect(),
+            FactorKind::Literal(_) | FactorKind::Variable(_) => Vec::new(),
         };
-        transformed.push(FittedFactor::new(Arc::clone(factor), output)?);
+        let fitted = FittedFactor::build(Arc::clone(factor), &arguments, data)?;
+        transformed.push(fitted);
     }
     Ok(transformed)
 }
@@ -1601,22 +1610,25 @@ mod tests {
                     .into(),
             },
         });
-        let contributions = factor
-            .contributions()
-            .unwrap()
-            .into_iter()
+        let term = Term::from_iter([factor]);
+        let data = polars::df!("firm" => [1_u32], "time" => [2], "exposure" => [3]).unwrap();
+        let factors = fit_and_transform_factors(&schedule_factors(&[&term], true), &data).unwrap();
+        let fitted = factors.last().unwrap();
+        let contributions = fitted
+            .metadata
+            .iter()
             .map(|column| {
                 let [
                     ColumnContribution {
-                        factor: contributor,
+                        factor,
                         key,
                         position,
                     },
-                ] = column.as_slice()
+                ] = column.contributions.as_slice()
                 else {
                     panic!("each column of a call has exactly one contribution");
                 };
-                assert!(Arc::ptr_eq(contributor, &factor));
+                assert!(Arc::ptr_eq(factor, &fitted.factor));
                 (key.clone(), *position)
             })
             .collect::<Vec<_>>();
@@ -2067,6 +2079,14 @@ mod tests {
                     "poly(x, degree=2, raw=true)[1]",
                     "poly(x, degree=2, raw=true)[2]",
                 ],
+            ),
+            (
+                "y ~ C(x) - 1",
+                &["C(x)[`1.0`]", "C(x)[`2.0`]", "C(x)[`3.0`]"],
+            ),
+            (
+                "y ~ C(h, bin={'bc': ['b', 'c']}) - 1",
+                &["C(h, bin={'bc': ['b', 'c']})[`bc`]"],
             ),
         ] {
             // Every candidate column, including the candidates that full rank drops
@@ -4505,7 +4525,7 @@ mod tests {
             .map(FactorData::from);
             let summed = inner.transform(&inputs.each_ref()).unwrap();
             let expected = outer.transform(&[&summed]).unwrap();
-            assert!(design.frame().equals_missing(expected.frame()));
+            assert_eq!(design.frame(), expected.frame());
         }
     }
 }
