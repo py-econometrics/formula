@@ -174,6 +174,7 @@ impl Transform {
         PreparedInput::new(&inputs, self.definition().deduplicate_inputs())
     }
 
+    #[cfg(test)]
     pub(crate) fn fit(&self, arguments: &[&FactorData]) -> Result<Self, TransformError> {
         #[cfg(test)]
         TRANSFORM_CALLS.update(|(fits, transforms)| (fits + 1, transforms));
@@ -206,6 +207,54 @@ impl Transform {
             Self::Expression(expression) => Ok(Self::Expression(expression.clone())),
             Self::G(grouped) => Ok(Self::G(grouped.clone())),
         }
+    }
+
+    pub(crate) fn fit_transform(
+        &self,
+        arguments: &[&FactorData],
+    ) -> Result<(Self, FactorData), TransformError> {
+        #[cfg(test)]
+        TRANSFORM_CALLS.update(|(fits, transforms)| (fits + 1, transforms + 1));
+
+        let inputs = || self.input(arguments);
+        let (transform, frame, codes) = match self {
+            Self::C(categorical) => {
+                let (categorical, (frame, codes)) = categorical.fit_transform(&inputs()?)?;
+                (Self::C(categorical), frame, Some(codes))
+            }
+            Self::Poly(polynomial) => {
+                let (polynomial, frame) = polynomial.fit_transform(&inputs()?)?;
+                (Self::Poly(polynomial), frame, None)
+            }
+            Self::Standardize(standardize) => {
+                let (standardize, frame) = standardize.fit_transform(&inputs()?)?;
+                (Self::Standardize(standardize), frame, None)
+            }
+            Self::F(integer) => {
+                let (integer, frame) = integer.fit_transform(&inputs()?)?;
+                (Self::F(integer), frame, None)
+            }
+            Self::Interaction(interaction) => {
+                // A `Definition`'s input can't borrow, so the interaction gets clones of the data
+                let inputs = arguments
+                    .iter()
+                    .map(|&argument| argument.clone())
+                    .collect::<Vec<_>>();
+                let (interaction, (frame, codes)) = interaction.fit_transform(&inputs)?;
+                (Self::Interaction(interaction), frame, codes)
+            }
+            Self::Expression(expression) => (
+                Self::Expression(expression.clone()),
+                expression.transform(&inputs()?)?,
+                None,
+            ),
+            Self::G(grouped) => (
+                Self::G(grouped.clone()),
+                grouped.transform(&inputs()?)?,
+                None,
+            ),
+        };
+        Ok((transform, FactorData::new(frame, codes)))
     }
 
     pub(crate) fn transform(
