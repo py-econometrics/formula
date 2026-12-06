@@ -59,7 +59,6 @@ impl InteractionState {
         let [left_columns, right_columns] =
             [left, right].map(|argument| argument.frame().columns());
         let height = left.frame().height();
-        // Positional names keep column names out of `col`, which treats some specially
         let inputs = left_columns
             .iter()
             .chain(right_columns)
