@@ -75,24 +75,25 @@ impl FactorData {
         self.codes.as_ref()
     }
 
+    /// All of the factor's columns
     pub(crate) fn frame(&self) -> &DataFrame {
         self.frame
             .as_ref()
+            .filter(|frame| frame.width() == self.width)
             .expect("a factor's columns are built before they're read")
+    }
+
+    /// The factor's columns that are built
+    pub(crate) fn built(&self) -> Option<&DataFrame> {
+        self.frame.as_ref()
     }
 
     pub(crate) fn width(&self) -> usize {
         self.width
     }
 
-    pub(crate) fn is_built(&self) -> bool {
-        self.frame.is_some()
-    }
-
-    pub(crate) fn set_frame(&mut self, mut frame: DataFrame, names: &[&str]) -> PolarsResult<()> {
-        frame.set_column_names(names)?;
+    pub(crate) fn set_frame(&mut self, frame: DataFrame) {
         self.frame = Some(frame);
-        Ok(())
     }
 }
 
@@ -229,7 +230,7 @@ impl Transform {
         arguments: &[&FactorData],
     ) -> Result<(Self, FactorData), TransformError> {
         #[cfg(test)]
-        TRANSFORM_CALLS.update(|(fits, transforms)| (fits + 1, transforms));
+        FIT_CALLS.set(FIT_CALLS.get() + 1);
 
         let inputs = || self.input(arguments);
         let (transform, codes) = match self {
@@ -301,9 +302,6 @@ impl Transform {
         arguments: &[&FactorData],
         codes: Option<&Codes>,
     ) -> Result<DataFrame, FitError<TransformError>> {
-        #[cfg(test)]
-        TRANSFORM_CALLS.update(|(fits, transforms)| (fits, transforms + 1));
-
         // The columns of a transform with codes are the indicator columns of its kept codes
         if let Some(codes) = codes {
             return indicators(codes)
@@ -320,11 +318,7 @@ impl Transform {
             Self::F(integer) => integer.transform(&inputs()?),
             Self::G(grouped) => grouped.transform(&inputs()?).map_err(FitError::Transform),
             Self::Interaction(interaction) => {
-                let state = interaction.state().ok_or(FitError::NotFitted)?;
-                let [left, right] = arguments else {
-                    unreachable!("an interaction has two arguments");
-                };
-                state.products(left, right).map_err(FitError::Transform)
+                interaction.build_products(arguments, &vec![true; self.width()])
             }
             Self::C(_) => unreachable!("a categorical transform has codes"),
         }
@@ -391,9 +385,8 @@ impl Transform {
 
 #[cfg(test)]
 thread_local! {
-    /// Counts (fit calls, transform calls) on the current test thread.
-    pub(crate) static TRANSFORM_CALLS: std::cell::Cell<(usize, usize)> =
-        const { std::cell::Cell::new((0, 0)) };
+    /// Counts the fit calls on the current test thread.
+    pub(crate) static FIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[derive(Debug)]
