@@ -7,8 +7,8 @@ use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
 use crate::{Formula, FormulaColumn};
 use polars::error::{PolarsError, PolarsResult};
-use polars::prelude::{BooleanChunked, ChunkFillNullValue, ChunkFull, Column, DataFrame};
-use std::collections::BTreeMap;
+use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal, lit};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct FittedFormula {
@@ -52,16 +52,7 @@ impl FittedFormula {
 
     /// Boolean mask indicating if all materialized values in a row are not null and finite
     pub fn is_valid(&self) -> PolarsResult<BooleanChunked> {
-        let mut valid = BooleanChunked::full("is_valid".into(), true, self.height);
-        for expression in self.expressions.values() {
-            for column in expression.frame().columns() {
-                valid = &valid & &is_valid(column)?;
-            }
-            for child in expression.children() {
-                valid = &valid & &child.is_valid()?;
-            }
-        }
-        Ok(valid)
+        validity([self], self.height)
     }
 
     pub fn columns(
@@ -155,20 +146,23 @@ impl FittedFormula {
             .ok_or(SelectionError::MissingRole(role))
     }
 
-    fn collect_terms<'a>(&'a self, output: &mut Vec<&'a Term>) {
+    /// The formula followed by its child formulas, recursively
+    fn with_children(&self) -> Vec<&FittedFormula> {
+        let mut formulas = vec![self];
         for expression in self.expressions.values() {
-            output.extend(expression.terms().iter().map(FittedTerm::term));
-
             for child in expression.children() {
-                child.collect_terms(output);
+                formulas.extend(child.with_children());
             }
         }
+        formulas
     }
 
     fn all_terms(&self) -> Vec<&Term> {
-        let mut terms = Vec::new();
-        self.collect_terms(&mut terms);
-        terms
+        self.with_children()
+            .into_iter()
+            .flat_map(|formula| formula.expressions.values())
+            .flat_map(|expression| expression.terms().iter().map(FittedTerm::term))
+            .collect()
     }
 }
 
@@ -229,24 +223,49 @@ impl FittedFormulas {
     }
 
     pub fn is_valid(&self) -> PolarsResult<BooleanChunked> {
-        let mut models = self.iter();
-        let first = models
+        let first = self
+            .iter()
             .next()
             .ok_or_else(|| PolarsError::NoData("no fitted formulas to check".into()))?;
-
-        models.try_fold(first.is_valid()?, |valid, model| {
-            Ok(&valid & &model.is_valid()?)
-        })
+        validity(self, first.height)
     }
 }
 
-fn is_valid(column: &Column) -> PolarsResult<BooleanChunked> {
-    let valid = column.is_not_null();
-    if !column.dtype().is_float() {
-        return Ok(valid);
+/// Whether all columns of `formulas` have finite, non-null values in a given row
+fn validity<'a>(
+    formulas: impl IntoIterator<Item = &'a FittedFormula>,
+    height: usize,
+) -> PolarsResult<BooleanChunked> {
+    let mut seen = HashSet::new();
+    let (columns, checks): (Vec<_>, Vec<_>) = formulas
+        .into_iter()
+        .flat_map(FittedFormula::with_children)
+        .flat_map(|formula| formula.expressions.values())
+        .flat_map(|expression| expression.frame().columns())
+        // Columns of the same name have the same values
+        .filter(|column| seen.insert(column.name()))
+        .map(|column| {
+            let selected = Expr::Column(column.name().clone());
+            let check = if column.dtype().is_float() {
+                let finite = selected
+                    .clone()
+                    .lt(lit(f64::INFINITY))
+                    .and(selected.gt(lit(f64::NEG_INFINITY)));
+                finite.fill_null(lit(false))
+            } else {
+                selected.is_not_null()
+            };
+            (column.clone(), check)
+        })
+        .unzip();
+    if checks.is_empty() {
+        return Ok(BooleanChunked::full("is_valid".into(), true, height));
     }
-    // Also check finiteness for float values
-    Ok(&valid & &column.is_finite()?.fill_null_with_values(false)?)
+    let frame = DataFrame::new(height, columns)?
+        .lazy()
+        .select([all_horizontal(checks)?.alias("is_valid")])
+        .collect()?;
+    Ok(frame.column("is_valid")?.bool()?.clone())
 }
 
 impl<'a> IntoIterator for &'a FittedFormulas {
