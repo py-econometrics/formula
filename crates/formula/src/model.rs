@@ -1,6 +1,7 @@
 use crate::fit::FitError;
 use crate::formula::{
-    FittedExpression, FittedTerm, Role, Term, ValidationError, parse_one, transform_terms,
+    FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, parse_one,
+    transform_term_factors,
 };
 use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
@@ -82,25 +83,29 @@ impl FittedFormula {
         Ok(expression.terms())
     }
 
-    pub(crate) fn assemble(&self, height: usize, terms: &[FittedTerm]) -> Result<Self, ModelError> {
+    pub(crate) fn assemble(
+        &self,
+        factors: &mut [FittedFactor],
+        data: &DataFrame,
+    ) -> Result<Self, ModelError> {
         let expressions = self
             .expressions
             .iter()
             .map(|(&role, transformed)| {
                 transformed
-                    .assemble(height, terms)
+                    .assemble(factors, data)
                     .map(|expression| (role, expression))
             })
             .collect::<Result<BTreeMap<_, _>, ModelError>>()?;
 
-        Ok(Self::new(self.formula.clone(), expressions, height))
+        Ok(Self::new(self.formula.clone(), expressions, data.height()))
     }
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms = self.all_terms();
-        let transformed = transform_terms(&terms, data)?;
+        let mut factors = transform_term_factors(&terms, data)?;
 
-        self.assemble(data.height(), &transformed)
+        self.assemble(&mut factors, data)
     }
 
     pub(crate) fn expression(&self, role: Role) -> Option<&FittedExpression> {
@@ -205,11 +210,11 @@ impl FittedFormulas {
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms: Vec<&Term> = self.iter().flat_map(FittedFormula::all_terms).collect();
-        let transformed = transform_terms(&terms, data)?;
+        let mut factors = transform_term_factors(&terms, data)?;
 
         let entries = self
             .iter()
-            .map(|model| model.assemble(data.height(), &transformed))
+            .map(|model| model.assemble(&mut factors, data))
             .collect::<Result<Vec<_>, ModelError>>()?;
 
         Ok(Self { entries })
