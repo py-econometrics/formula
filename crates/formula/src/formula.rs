@@ -413,14 +413,23 @@ impl<'a> TransformCall<'a> {
 
 #[derive(Clone, Debug)]
 pub struct Term {
-    factors: Vec<Arc<Factor>>,
-    interaction: Option<Arc<Factor>>,
+    kind: TermKind,
+}
+
+#[derive(Clone, Debug)]
+enum TermKind {
+    Intercept,
+    Factor(Arc<Factor>),
+    Interaction {
+        factors: Vec<Arc<Factor>>,
+        interaction: Arc<Factor>,
+    },
 }
 
 // Terms store their factors sorted, so a:b equals b:a
 impl PartialEq for Term {
     fn eq(&self, other: &Self) -> bool {
-        self.factors == other.factors
+        self.factors() == other.factors()
     }
 }
 
@@ -429,11 +438,40 @@ impl FromIterator<Arc<Factor>> for Term {
         let mut factors = collect_unique(factors);
         // Sort categorical first and then lexicographically by rendered string
         factors.sort_by_cached_key(|factor| (!factor.is_categorical(), factor.render()));
-        Self {
-            factors,
-            interaction: None,
-        }
+        let kind = match factors.as_slice() {
+            [] => TermKind::Intercept,
+            [factor] => TermKind::Factor(Arc::clone(factor)),
+            _ => TermKind::Interaction {
+                interaction: interaction(&factors),
+                factors,
+            },
+        };
+        Self { kind }
     }
+}
+
+/// The unfitted interaction of two or more `factors`
+fn interaction(factors: &[Arc<Factor>]) -> Arc<Factor> {
+    // The unfitted interaction of `left` and `right`
+    let interact = |left: Arc<Factor>, right: Arc<Factor>| {
+        Arc::new(Factor {
+            kind: FactorKind::Call {
+                transform: Transform::Interaction(Fit::Unfitted(InteractionDefinition)),
+                arguments: vec![left, right],
+            },
+        })
+    };
+    // The categorical factors and the numeric factors are each reduced to their interaction, and
+    // the categorical part is the left argument of the interaction of the two parts
+    let (categorical, numeric): (Vec<_>, Vec<_>) = factors
+        .iter()
+        .cloned()
+        .partition(|factor| factor.is_categorical());
+    [categorical, numeric]
+        .into_iter()
+        .filter_map(|part| part.into_iter().reduce(interact))
+        .reduce(interact)
+        .expect("two or more factors have an interaction")
 }
 
 impl FromIterator<Factor> for Term {
@@ -494,26 +532,38 @@ impl Term {
         })
     }
 
-    pub fn factors(&self) -> impl Iterator<Item = &Factor> {
-        self.factors.iter().map(Arc::as_ref)
+    pub fn factors(&self) -> &[Arc<Factor>] {
+        match &self.kind {
+            TermKind::Intercept => &[],
+            TermKind::Factor(factor) => std::slice::from_ref(factor),
+            TermKind::Interaction { factors, .. } => factors,
+        }
+    }
+
+    /// The source factor for a term's columns
+    fn source(&self) -> Option<&Arc<Factor>> {
+        match &self.kind {
+            TermKind::Intercept => None,
+            TermKind::Factor(factor) => Some(factor),
+            TermKind::Interaction { interaction, .. } => Some(interaction),
+        }
     }
 
     pub(crate) fn intercept() -> Self {
         Self {
-            factors: vec![],
-            interaction: None,
+            kind: TermKind::Intercept,
         }
     }
 
     pub(crate) fn as_factor(&self) -> Option<&Factor> {
-        match self.factors.as_slice() {
-            [factor] => Some(factor.as_ref()),
-            _ => None,
+        match &self.kind {
+            TermKind::Factor(factor) => Some(factor),
+            TermKind::Intercept | TermKind::Interaction { .. } => None,
         }
     }
 
     fn is_intercept(&self) -> bool {
-        self.factors.is_empty()
+        matches!(self.kind, TermKind::Intercept)
     }
 
     pub(crate) fn render(&self) -> String {
@@ -521,7 +571,7 @@ impl Term {
             return "1".to_owned();
         }
 
-        self.factors
+        self.factors()
             .iter()
             .map(|factor| factor.render())
             .collect::<Vec<_>>()
@@ -529,54 +579,25 @@ impl Term {
     }
 
     fn interact(&self, right: &Term) -> Term {
-        self.factors
+        self.factors()
             .iter()
-            .chain(right.factors.iter())
+            .chain(right.factors())
             .cloned()
             .collect()
     }
 
     fn validate(&self) -> Result<(), ValidationError> {
-        for factor in &self.factors {
+        for factor in self.factors() {
             factor.validate()?;
         }
         Ok(())
     }
 
     fn lower(&self, data: &DataFrame) -> Result<Self, TransformError> {
-        self.factors
+        self.factors()
             .iter()
             .map(|factor| Factor::lower(factor, data))
             .collect()
-    }
-
-    fn interaction(&self, fitting: bool) -> Option<Arc<Factor>> {
-        if !fitting {
-            return self.interaction.clone();
-        }
-        // The unfitted interaction of `left` and `right`
-        let interact = |left: Arc<Factor>, right: Arc<Factor>| {
-            Arc::new(Factor {
-                kind: FactorKind::Call {
-                    transform: Transform::Interaction(Fit::Unfitted(InteractionDefinition)),
-                    arguments: vec![left, right],
-                },
-            })
-        };
-        // Interactions are sorted so that categoricals come before numeric factors
-        let (categorical, numeric): (Vec<_>, Vec<_>) = self
-            .factors
-            .iter()
-            .cloned()
-            .partition(|factor| factor.is_categorical());
-        let [categorical, numeric] =
-            [categorical, numeric].map(|part| part.into_iter().reduce(interact));
-        match (categorical, numeric) {
-            (Some(categorical), Some(numeric)) => Some(interact(categorical, numeric)),
-            // A term with one factor has no interaction
-            (Some(part), None) | (None, Some(part)) => (self.factors.len() > 1).then_some(part),
-            (None, None) => None,
-        }
     }
 
     fn assemble(
@@ -585,20 +606,25 @@ impl Term {
         transformed: &[FittedFactor],
         fitting: bool,
     ) -> (Self, MaterializedColumns<ColumnMetadata>) {
-        let factors = self
-            .factors
-            .iter()
-            .map(|factor| Arc::clone(&lookup_factor(transformed, factor, fitting).factor))
-            .collect();
-        let interaction = self
-            .interaction(fitting)
-            .map(|interaction| lookup_factor(transformed, &interaction, fitting));
-        // A term's columns are those of its interaction or of its only factor, and the intercept's
-        // is a constant column
-        let columns = match (interaction, self.factors.as_slice()) {
-            (Some(interaction), _) => interaction.columns(),
-            (None, [factor]) => lookup_factor(transformed, factor, fitting).columns(),
-            (None, []) => MaterializedColumns::single_column(
+        let fitted = |factor: &Arc<Factor>| lookup_factor(transformed, factor, fitting);
+        let kind = match &self.kind {
+            TermKind::Intercept => TermKind::Intercept,
+            TermKind::Factor(factor) => TermKind::Factor(Arc::clone(&fitted(factor).factor)),
+            TermKind::Interaction {
+                factors,
+                interaction,
+            } => TermKind::Interaction {
+                factors: factors
+                    .iter()
+                    .map(|factor| Arc::clone(&fitted(factor).factor))
+                    .collect(),
+                interaction: Arc::clone(&fitted(interaction).factor),
+            },
+        };
+        // The intercept's column is a constant column
+        let columns = match self.source() {
+            Some(source) => fitted(source).columns(),
+            None => MaterializedColumns::single_column(
                 Column::new_scalar(
                     Self::INTERCEPT_COLUMN_NAME.into(),
                     Scalar::from(1.0_f64),
@@ -610,14 +636,9 @@ impl Term {
                     contributions: Vec::new(),
                 },
             ),
-            (None, _) => unreachable!("a term with two or more factors has an interaction"),
-        };
-        let term = Self {
-            factors,
-            interaction: interaction.map(|result| Arc::clone(&result.factor)),
         };
 
-        (term, columns)
+        (Self { kind }, columns)
     }
 }
 
@@ -757,7 +778,7 @@ impl Expression {
         let factors = self
             .terms
             .iter()
-            .flat_map(|term| term.factors.iter().cloned())
+            .flat_map(|term| term.factors().iter().cloned())
             .collect::<Term>();
 
         let combined = Self::new(
@@ -1140,7 +1161,7 @@ pub struct FittedTerm {
 }
 
 impl FittedTerm {
-    pub fn factors(&self) -> impl Iterator<Item = &Factor> {
+    pub fn factors(&self) -> &[Arc<Factor>] {
         self.term.factors()
     }
 
@@ -1458,11 +1479,9 @@ fn schedule_factors(terms: &[&Term], fitting: bool) -> Vec<Arc<Factor>> {
 
     let mut scheduled = Vec::new();
     for term in terms {
-        for factor in &term.factors {
-            schedule(factor, &mut scheduled, fitting);
-        }
-        if let Some(interaction) = term.interaction(fitting) {
-            schedule(&interaction, &mut scheduled, fitting);
+        // Scheduling a term's source also schedules its factors
+        if let Some(source) = term.source() {
+            schedule(source, &mut scheduled, fitting);
         }
     }
 
@@ -1507,7 +1526,7 @@ fn fit_and_transform_terms(
     // Lowering encodes each bare variable of a term whose column is a string, categorical, enum or
     // Boolean as `C`, so the remaining ones must be numeric. Transforming needs no check, since a
     // fitted variable rejects any dtype other than the one it was fitted with
-    for factor in terms.iter().flat_map(|term| &term.factors) {
+    for factor in terms.iter().flat_map(|term| term.factors()) {
         if let FactorKind::Variable(variable) = &factor.kind {
             let name = variable.definition().name();
             let column = data.column(name).map_err(TransformError::from)?;
@@ -1534,11 +1553,11 @@ fn same_factor(left: &Arc<Factor>, right: &Arc<Factor>, fitting: bool) -> bool {
 }
 
 fn same_term(left: &Term, right: &Term, fitting: bool) -> bool {
-    left.factors.len() == right.factors.len()
+    let [left, right] = [left, right].map(Term::factors);
+    left.len() == right.len()
         && left
-            .factors
             .iter()
-            .zip(&right.factors)
+            .zip(right)
             .all(|(left, right)| same_factor(left, right, fitting))
 }
 
@@ -1602,7 +1621,7 @@ pub(crate) fn encode_fixed_effects(
             .terms
             .into_iter()
             .filter(|term| !term.is_intercept())
-            .map(|term| Term::fixed_effect(term.factors, loadings.clone(), intercept)),
+            .map(|term| Term::fixed_effect(term.factors().to_vec(), loadings.clone(), intercept)),
         expression.children,
     )
 }
@@ -2068,7 +2087,16 @@ mod tests {
             "C(`group name`, keep=['a', 'b'])",
         ] {
             let original = parse_expression.parse(source).unwrap();
-            let label = original[0].terms[0].factors[0].render();
+            let label = original
+                .first()
+                .unwrap()
+                .terms
+                .first()
+                .unwrap()
+                .factors()
+                .first()
+                .unwrap()
+                .render();
             assert_eq!(
                 parse_expression.parse(&label).unwrap(),
                 original,
@@ -3871,27 +3899,53 @@ mod tests {
         // interaction of `sqrt(g)` with `x`
         assert_eq!(TRANSFORM_CALLS.get(), (3, 3));
 
-        let sqrt = &model.expression(Role::Dependent).unwrap().terms()[0]
+        let sqrt = model
+            .expression(Role::Dependent)
+            .unwrap()
+            .terms()
+            .first()
+            .unwrap()
             .term
-            .factors[0];
+            .factors()
+            .first()
+            .unwrap();
         let independent = model.expression(Role::Independent).unwrap().terms();
-        assert!(Arc::ptr_eq(sqrt, &independent[0].term.factors[0]));
-        let FactorKind::Call { arguments, .. } = &independent[1].term.factors[0].kind else {
+        assert!(Arc::ptr_eq(
+            sqrt,
+            independent.first().unwrap().term.factors().first().unwrap()
+        ));
+        let FactorKind::Call { arguments, .. } =
+            &independent[1].term.factors().first().unwrap().kind
+        else {
             panic!("expected exp call");
         };
         assert!(Arc::ptr_eq(sqrt, &arguments[0]));
         let child = &model.expression(Role::Independent).unwrap().children()[0];
         assert!(Arc::ptr_eq(
             sqrt,
-            &child.expression(Role::Dependent).unwrap().terms()[0]
+            child
+                .expression(Role::Dependent)
+                .unwrap()
+                .terms()
+                .first()
+                .unwrap()
                 .term
-                .factors[0]
+                .factors()
+                .first()
+                .unwrap()
         ));
         assert!(Arc::ptr_eq(
-            &independent[1].term.factors[0],
-            &child.expression(Role::Independent).unwrap().terms()[0]
+            independent[1].term.factors().first().unwrap(),
+            child
+                .expression(Role::Independent)
+                .unwrap()
+                .terms()
+                .first()
+                .unwrap()
                 .term
-                .factors[0]
+                .factors()
+                .first()
+                .unwrap()
         ));
 
         let input =
@@ -3901,21 +3955,37 @@ mod tests {
         assert_eq!(TRANSFORM_CALLS.get(), (0, 3));
         assert!(Arc::ptr_eq(
             sqrt,
-            &applied.expression(Role::Dependent).unwrap().terms()[0]
+            applied
+                .expression(Role::Dependent)
+                .unwrap()
+                .terms()
+                .first()
+                .unwrap()
                 .term
-                .factors[0],
+                .factors()
+                .first()
+                .unwrap(),
         ));
         assert!(Arc::ptr_eq(
-            &independent[1].term.factors[0],
-            &applied.expression(Role::Independent).unwrap().terms()[1]
+            independent[1].term.factors().first().unwrap(),
+            applied.expression(Role::Independent).unwrap().terms()[1]
                 .term
-                .factors[0],
+                .factors()
+                .first()
+                .unwrap(),
         ));
         assert!(Arc::ptr_eq(
             sqrt,
-            &applied.expression(Role::Independent).unwrap().terms()[0]
+            applied
+                .expression(Role::Independent)
+                .unwrap()
+                .terms()
+                .first()
+                .unwrap()
                 .term
-                .factors[0],
+                .factors()
+                .first()
+                .unwrap(),
         ));
 
         let expected_dependent = polars::df!("sqrt(g)" => [Some(1.0), Some(0.0), None]).unwrap();
@@ -4030,14 +4100,32 @@ mod tests {
             assert_eq!(scheduled.len(), count, "{source}");
             assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
             assert_eq!(
-                formula.expressions[&Role::Dependent].terms[0].factors[0],
-                formula.expressions[&Role::Independent].terms[0].factors[0],
+                formula.expressions[&Role::Dependent]
+                    .terms
+                    .first()
+                    .unwrap()
+                    .factors()
+                    .first()
+                    .unwrap(),
+                formula.expressions[&Role::Independent]
+                    .terms
+                    .first()
+                    .unwrap()
+                    .factors()
+                    .first()
+                    .unwrap(),
                 "{source}"
             );
             for factor in formula.expressions[&Role::Dependent].terms[0]
-                .factors
+                .factors()
                 .iter()
-                .chain(&formula.expressions[&Role::Independent].terms[0].factors)
+                .chain(
+                    formula.expressions[&Role::Independent]
+                        .terms
+                        .first()
+                        .unwrap()
+                        .factors(),
+                )
             {
                 assert_eq!(
                     scheduled.iter().filter(|entry| *entry == factor).count(),
@@ -4057,8 +4145,14 @@ mod tests {
 
         assert_eq!(scheduled.len(), 3);
         assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
-        assert_eq!(scheduled[1], expression.terms[0].factors[0]);
-        assert_eq!(scheduled[2], expression.terms[1].factors[0]);
+        assert_eq!(
+            &scheduled[1],
+            expression.terms.first().unwrap().factors().first().unwrap()
+        );
+        assert_eq!(
+            &scheduled[2],
+            expression.terms[1].factors().first().unwrap()
+        );
     }
 
     #[test]
@@ -4086,8 +4180,14 @@ mod tests {
         assert_eq!(scheduled.len(), 4);
         assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
         assert_eq!(scheduled[1].as_ref(), &Factor::from("y"));
-        assert_eq!(scheduled[2], expression.terms[0].factors[0]);
-        assert_eq!(scheduled[3], expression.terms[1].factors[0]);
+        assert_eq!(
+            &scheduled[2],
+            expression.terms.first().unwrap().factors().first().unwrap()
+        );
+        assert_eq!(
+            &scheduled[3],
+            expression.terms[1].factors().first().unwrap()
+        );
         assert_ne!(scheduled[2], scheduled[3]);
     }
 
@@ -4108,8 +4208,14 @@ mod tests {
 
             assert_eq!(scheduled.len(), 3, "{source}");
             assert_eq!(scheduled[0].as_ref(), &Factor::from(input));
-            assert_eq!(scheduled[1], expression.terms[0].factors[0]);
-            assert_eq!(scheduled[2], expression.terms[1].factors[0]);
+            assert_eq!(
+                &scheduled[1],
+                expression.terms.first().unwrap().factors().first().unwrap()
+            );
+            assert_eq!(
+                &scheduled[2],
+                expression.terms[1].factors().first().unwrap()
+            );
             assert_ne!(scheduled[1], scheduled[2]);
         }
     }

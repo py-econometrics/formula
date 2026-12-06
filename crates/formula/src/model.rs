@@ -578,7 +578,7 @@ mod tests {
                 assert!(codes.equals_missing(&expected_codes));
                 assert!(levels.equals_missing(&training.select(["firm", "year"]).unwrap()));
 
-                let grouped = term.factors().next().unwrap().call().unwrap();
+                let grouped = term.factors().first().unwrap().call().unwrap();
                 let encoder = grouped.inputs().next().unwrap().call().unwrap();
                 let exported = encoder.state().unwrap();
                 let Some(crate::StateValue::DataFrame(exported_codes)) = exported.get("codes")
@@ -616,8 +616,19 @@ mod tests {
                             &DataType::Float64
                         }
                     );
-                    assert_eq!(term.factors().collect::<Vec<_>>(), vec![*factor]);
-                    assert_eq!(column.term().factors().collect::<Vec<_>>(), vec![*factor]);
+                    assert_eq!(
+                        term.factors().iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+                        vec![*factor]
+                    );
+                    assert_eq!(
+                        column
+                            .term()
+                            .factors()
+                            .iter()
+                            .map(AsRef::as_ref)
+                            .collect::<Vec<_>>(),
+                        vec![*factor]
+                    );
                 }
             }
             assert_eq!(
@@ -791,7 +802,12 @@ mod tests {
                 assert_eq!(key, &ComponentKey::None);
                 assert!(variable.call().is_none());
                 assert_eq!(
-                    column.term().factors().collect::<Vec<_>>(),
+                    column
+                        .term()
+                        .factors()
+                        .iter()
+                        .map(AsRef::as_ref)
+                        .collect::<Vec<_>>(),
                     vec![categorical, variable],
                 );
                 assert_eq!(
@@ -862,7 +878,7 @@ mod tests {
                 let [term] = terms else {
                     panic!("expected one selected interaction term");
                 };
-                let factors = term.factors().collect::<Vec<_>>();
+                let factors = term.factors();
                 assert_eq!(factors.len(), 2);
                 assert_eq!(factors[0].call().unwrap().name(), "C");
                 assert_eq!(factors[1].column(), Some("x"));
@@ -974,19 +990,19 @@ mod tests {
             let fitted = fit("y ~ C(g, omit='a')", &training);
             let terms = fitted.terms(Role::Independent).unwrap();
             assert_eq!(terms.len(), 2);
-            assert_eq!(terms[0].factors().count(), 0);
+            assert!(terms.first().unwrap().factors().is_empty());
             assert_eq!(terms[0].columns().count(), 1);
             assert_eq!(terms[1].columns().count(), 0);
-            let factors = terms[1].factors().collect::<Vec<_>>();
+            let factors = terms[1].factors();
             assert_eq!(factors.len(), 1);
-            assert_eq!(factors[0].call().unwrap().name(), "C");
+            assert_eq!(factors.first().unwrap().call().unwrap().name(), "C");
 
             let columns = fitted
                 .columns(Role::Independent)
                 .unwrap()
                 .collect::<Vec<_>>();
             assert_eq!(columns.len(), 1);
-            assert!(columns[0].term().factors().next().is_none());
+            assert!(columns.first().unwrap().term().factors().is_empty());
             assert!(columns[0].contributions().next().is_none());
             assert_eq!(
                 columns[0].data().f64().unwrap().iter().collect::<Vec<_>>(),
@@ -1002,7 +1018,7 @@ mod tests {
                 let terms = predicted.terms(Role::Independent).unwrap();
                 assert_eq!(terms.len(), 1);
                 assert_eq!(terms[0].columns().count(), 0);
-                assert_eq!(terms[0].factors().collect::<Vec<_>>(), factors);
+                assert_eq!(terms.first().unwrap().factors(), factors);
                 assert_eq!(predicted.columns(Role::Independent).unwrap().count(), 0);
                 assert_eq!(predicted.frame().unwrap().shape(), (data.height(), 0));
                 assert!(
@@ -1068,6 +1084,7 @@ mod tests {
                         .iter()
                         .map(|term| term
                             .factors()
+                            .iter()
                             .map(|factor| factor.column().unwrap())
                             .collect::<Vec<_>>())
                         .collect::<Vec<_>>(),

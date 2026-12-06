@@ -35,12 +35,7 @@ fn full_rank<'a>(
         .enumerate()
         .map(|(position, (term, metadata))| {
             let (function, first_levels) = variables.function(metadata);
-            let priority = (
-                term.factors().count(),
-                term.render(),
-                first_levels,
-                position,
-            );
+            let priority = (term.factors().len(), term.render(), first_levels, position);
             (priority, &metadata.name, function)
         })
         .collect::<Vec<_>>();
