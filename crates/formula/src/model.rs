@@ -247,7 +247,11 @@ fn validity<'a>(
         .map(|column| {
             let selected = Expr::Column(column.name().clone());
             let check = if column.dtype().is_float() {
-                selected.is_finite().fill_null(lit(false))
+                let finite = selected
+                    .clone()
+                    .lt(lit(f64::INFINITY))
+                    .and(selected.gt(lit(f64::NEG_INFINITY)));
+                finite.fill_null(lit(false))
             } else {
                 selected.is_not_null()
             };
