@@ -259,7 +259,7 @@ mod tests {
         ]
         .map(FactorData::from);
         assert!(matches!(
-            Transform::G(GroupedTransform::new(false, 1)).transform(&inputs.each_ref()),
+            Transform::G(GroupedTransform::new(false, 1)).build(&inputs.each_ref(), None),
             Err(FitError::Transform(TransformError::Polars(
                 PolarsError::ShapeMismatch(_)
             )))
@@ -282,16 +282,12 @@ mod tests {
             Column::new("time".into(), [1_i32, 2]),
         ]
         .map(FactorData::from);
-        let before_fit = transform.transform(&inputs.each_ref()).unwrap();
-        let fitted = transform.fit(&inputs.each_ref())?;
+        let before_fit = transform.build(&inputs.each_ref(), None).unwrap();
+        let (fitted, _) = transform.fit(&inputs.each_ref())?;
         assert_eq!(transform, fitted);
-        assert!(
-            before_fit
-                .frame()
-                .equals_missing(fitted.transform(&inputs.each_ref()).unwrap().frame())
-        );
+        assert!(before_fit.equals_missing(&fitted.build(&inputs.each_ref(), None).unwrap()));
         assert!(matches!(
-            fitted.transform(&[]),
+            fitted.build(&[], None),
             Err(FitError::Transform(
                 TransformError::InputCountMismatch { .. }
             ))

@@ -1,4 +1,4 @@
-use super::input::{PreparedInput, output_column_name};
+use super::input::PreparedInput;
 use super::{ArgumentCount, ParameterValue, TransformDefinition, TransformError, call_name};
 use crate::fit::Definition;
 use crate::formula::ComponentKey;
@@ -6,8 +6,8 @@ use crate::transform::codes::{CODE_COLUMN, Codes, fitted_levels, level_columns};
 use polars::chunked_array::cast::CastOptions;
 use polars::error::PolarsResult;
 use polars::prelude::{
-    AnyValue, ChunkFullNull, Column, DataFrame, DataType, IntoColumn, PlHashMap, PlSmallStr,
-    Scalar, Series, SortOptions, UInt32Chunked,
+    AnyValue, ChunkFullNull, Column, DataType, IntoColumn, PlHashMap, PlSmallStr, Scalar, Series,
+    SortOptions, UInt32Chunked,
 };
 use polars_arrow::array::{Array, PrimitiveArray, View};
 use polars_arrow::datatypes::ArrowDataType;
@@ -391,7 +391,7 @@ impl TransformDefinition for CategoricalDefinition {
 
 impl Definition<CategoricalState> for CategoricalDefinition {
     type Input = PreparedInput;
-    type Output = (DataFrame, Codes);
+    type Output = Codes;
     type Error = TransformError;
 
     fn validate(
@@ -482,9 +482,7 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
         let (_, input) = inputs.single()?;
-        let codes = state.encode(input)?;
-        let names = (0..state.kept.len()).map(|position| Some(output_column_name(position)));
-        Ok((codes.indicators(names)?, codes))
+        Ok(state.encode(input)?)
     }
 
     fn fit_transform(
@@ -525,9 +523,7 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             kept: distinct_codes.kept(),
             count: distinct_codes.count(),
         };
-        let names = (0..state.kept.len()).map(|position| Some(output_column_name(position)));
-        let indicators = codes.indicators(names)?;
-        Ok((state, (indicators, codes)))
+        Ok((state, codes))
     }
 }
 
@@ -646,9 +642,9 @@ impl CategoricalState {
 mod tests {
     use super::*;
     use crate::fit::{Fit, Fitted};
-    use crate::transform::{FactorData, Transform};
+    use crate::transform::{FactorData, Transform, indicators};
     use polars::prelude::{
-        CategoricalPhysical, Categories, Column, FrozenCategories, StringChunked,
+        CategoricalPhysical, Categories, Column, DataFrame, FrozenCategories, StringChunked,
     };
     use polars_arrow::array::Utf8ViewArray;
     use polars_arrow::bitmap::Bitmap;
@@ -719,11 +715,10 @@ mod tests {
                 &inputs,
             ),
         ] {
-            let (state, (frame, codes)) = definition.fit_transform(inputs)?;
+            let (state, codes) = definition.fit_transform(inputs)?;
             let expected_state = definition.fit(inputs)?;
-            let (expected_frame, expected_codes) = definition.transform(&expected_state, inputs)?;
+            let expected_codes = definition.transform(&expected_state, inputs)?;
             assert!(state.levels.equals(&expected_state.levels));
-            assert!(frame.equals_missing(&expected_frame));
             assert!(
                 codes
                     .codes()
@@ -744,11 +739,11 @@ mod tests {
             let training = [Column::new("x".into(), ["b", "d", "b"]).cast(&dtype)?];
             let prepared_training = prepare(&training);
             let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &prepared_training)?;
-            let output = fitted.transform(&prepared_training)?;
+            let output = indicators(&fitted.transform(&prepared_training)?)?;
 
             assert_eq!(labels(&fitted), ["b", "d"]);
             assert_output(
-                &output.0,
+                &output,
                 &[
                     &[Some(true), Some(false), Some(true)],
                     &[Some(false), Some(true), Some(false)],
@@ -800,7 +795,7 @@ mod tests {
             .cast(&dtype)?];
             let prepared_input = prepare(&input);
             assert_output(
-                &fitted.transform(&prepared_input)?.0,
+                &indicators(&fitted.transform(&prepared_input)?)?,
                 &[
                     &[Some(true), None, None, Some(false), None],
                     &[Some(false), None, None, Some(true), None],
@@ -827,8 +822,8 @@ mod tests {
                 Column::new("x".into(), [Some("b"), Some("a"), None, Some("d")]).cast(&dtype)?,
             ];
             let prepared_input = prepare(&input);
-            let output = fitted.transform(&prepared_input)?;
-            assert_output(&output.0, &[&[Some(false), None, None, Some(true)]]);
+            let output = indicators(&fitted.transform(&prepared_input)?)?;
+            assert_output(&output, &[&[Some(false), None, None, Some(true)]]);
         }
         Ok(())
     }
@@ -882,18 +877,18 @@ mod tests {
         let dtype = native_dtypes().remove(0);
         let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
         let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
-        let original = fitted.transform(&training)?;
+        let original = indicators(&fitted.transform(&training)?)?;
         let input = [Column::new("x".into(), ["new", "b", "a"]).cast(&dtype)?];
         let prepared_input = prepare(&input);
 
         for _ in 0..2 {
-            let output = fitted.transform(&prepared_input)?;
-            assert_eq!(output.0.get_column_names(), original.0.get_column_names());
+            let output = indicators(&fitted.transform(&prepared_input)?)?;
+            assert_eq!(output.get_column_names(), original.get_column_names());
             assert_output(
-                &output.0,
+                &output,
                 &[&[None, Some(true), None], &[None, Some(false), None]],
             );
-            assert!(fitted.transform(&training)?.0.equals_missing(&original.0));
+            assert!(indicators(&fitted.transform(&training)?)?.equals_missing(&original));
         }
         Ok(())
     }
@@ -927,7 +922,7 @@ mod tests {
                 let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
                 let input =
                     prepare(&[Column::new("x".into(), [Some("a"), None, Some("b")]).cast(&dtype)?]);
-                assert_eq!(fitted.transform(&input)?.0.shape(), (3, 0));
+                assert_eq!(indicators(&fitted.transform(&input)?)?.shape(), (3, 0));
             }
         }
         Ok(())
@@ -939,14 +934,14 @@ mod tests {
         for dtype in native_dtypes() {
             let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
             let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
-            let original = fitted.transform(&training)?;
+            let original = indicators(&fitted.transform(&training)?)?;
             for values in [vec![], vec![None::<&str>, None]] {
                 let height = values.len();
                 let input = prepare(&[Column::new("x".into(), values).cast(&dtype)?]);
-                let output = fitted.transform(&input)?;
-                assert_eq!(output.0.shape(), (height, 2));
-                assert_eq!(output.0.get_column_names(), original.0.get_column_names());
-                for column in output.0.columns() {
+                let output = indicators(&fitted.transform(&input)?)?;
+                assert_eq!(output.shape(), (height, 2));
+                assert_eq!(output.get_column_names(), original.get_column_names());
+                for column in output.columns() {
                     assert_eq!(column.dtype(), &DataType::Boolean);
                     assert_eq!(column.null_count(), height);
                 }
@@ -969,7 +964,7 @@ mod tests {
             )?;
             let input =
                 prepare(&[Column::new("x".into(), [Some("b"), Some("a"), None]).cast(&dtype)?]);
-            assert_eq!(fitted.transform(&input)?.0.shape(), (3, 0));
+            assert_eq!(indicators(&fitted.transform(&input)?)?.shape(), (3, 0));
         }
         Ok(())
     }
@@ -982,7 +977,10 @@ mod tests {
             None,
         );
         let transform = definition.fit(&inputs)?;
-        assert_eq!(definition.transform(&transform, &inputs)?.0.shape(), (3, 0));
+        assert_eq!(
+            indicators(&definition.transform(&transform, &inputs)?)?.shape(),
+            (3, 0)
+        );
         Ok(())
     }
 
@@ -998,7 +996,10 @@ mod tests {
             let inputs = prepare(&[inputs[0].cast(training.dtype())?]);
             let definition = CategoricalDefinition::new(None, None);
             let transform = definition.fit(&prepare(&[training]))?;
-            assert_eq!(definition.transform(&transform, &inputs)?.0.shape(), (2, 0));
+            assert_eq!(
+                indicators(&definition.transform(&transform, &inputs)?)?.shape(),
+                (2, 0)
+            );
         }
         Ok(())
     }
@@ -1029,7 +1030,7 @@ mod tests {
             );
             assert_eq!(state.levels.dtype(), &dtype);
             assert_output(
-                &definition.transform(&state, &prepared_inputs)?.0,
+                &indicators(&definition.transform(&state, &prepared_inputs)?)?,
                 &[
                     &[Some(true), None, None, Some(false), None, Some(true), None],
                     &[Some(false), None, None, Some(true), None, Some(false), None],
@@ -1054,9 +1055,12 @@ mod tests {
             transform.transform(&arguments.each_ref()),
             Err(crate::FitError::NotFitted)
         ));
-        let transform = transform.fit(&arguments.each_ref())?;
+        let (transform, _) = transform.fit(&arguments.each_ref())?;
         let output = transform.transform(&arguments.each_ref()).unwrap();
-        assert_output(output.frame(), &[&[Some(false), Some(true)]]);
+        let frame = transform
+            .build(&arguments.each_ref(), output.codes())
+            .unwrap();
+        assert_output(&frame, &[&[Some(false), Some(true)]]);
         Ok(())
     }
 
@@ -1129,11 +1133,11 @@ mod tests {
         let second = definition.fit(&second_input)?;
 
         assert_output(
-            &definition.transform(&first, &prepared_input)?.0,
+            &indicators(&definition.transform(&first, &prepared_input)?)?,
             &[&[Some(false), Some(true), None]],
         );
         assert_output(
-            &definition.transform(&second, &prepared_input)?.0,
+            &indicators(&definition.transform(&second, &prepared_input)?)?,
             &[&[Some(false), None, Some(true)]],
         );
 
@@ -1151,19 +1155,13 @@ mod tests {
         let training = prepare(&[Column::new("group".into(), ["a", "b"])]);
         let invalid = prepare(&[Column::new("group".into(), ["b", "c"])]);
         let transform = Fit::Fitted(Fitted::fit(definition.clone(), &training)?);
-        let original = transform.transform(&training).unwrap();
+        let original = indicators(&transform.transform(&training).unwrap())?;
 
         assert!(matches!(
             transform.fit(&invalid),
             Err(TransformError::InvalidParameter(_))
         ));
-        assert!(
-            transform
-                .transform(&training)
-                .unwrap()
-                .0
-                .equals_missing(&original.0)
-        );
+        assert!(indicators(&transform.transform(&training).unwrap())?.equals_missing(&original));
         assert_eq!(transform.definition(), &definition);
         Ok(())
     }
@@ -1184,7 +1182,7 @@ mod tests {
             let prepared_input = prepare(&input);
             let definition = CategoricalDefinition::new(None, None);
             let fitted = Fitted::fit(definition, &training)?;
-            let output = fitted.transform(&prepared_input)?;
+            let output = indicators(&fitted.transform(&prepared_input)?)?;
             let mut expected = vec![
                 [Some(true), Some(false), None, None],
                 [Some(false), Some(true), None, None],
@@ -1194,7 +1192,7 @@ mod tests {
                 .iter()
                 .map(|values| values.as_slice())
                 .collect::<Vec<_>>();
-            assert_output(&output.0, &expected);
+            assert_output(&output, &expected);
             assert_eq!(labels(&fitted), levels[..count]);
         }
         Ok(())
@@ -1225,7 +1223,7 @@ mod tests {
                 ),
                 &training,
             )?;
-            let output = fitted.transform(&prepared_input)?;
+            let output = indicators(&fitted.transform(&prepared_input)?)?;
             let mut expected = vec![
                 [Some(false), Some(true), Some(false), None, None],
                 [Some(false), Some(false), Some(true), None, None],
@@ -1236,7 +1234,7 @@ mod tests {
                 .iter()
                 .map(|values| values.as_slice())
                 .collect::<Vec<_>>();
-            assert_output(&output.0, &expected);
+            assert_output(&output, &expected);
             assert_eq!(labels(&fitted), levels[1..count]);
         }
         Ok(())
@@ -1265,11 +1263,11 @@ mod tests {
             CategoricalDefinition::new(Some(LevelSelection::Keep(keep)), None),
             &training,
         )?;
-        let output = fitted.transform(&prepared_input)?;
+        let output = indicators(&fitted.transform(&prepared_input)?)?;
         // Columns follow the fitted level order, not the order of `keep`
         assert_eq!(labels(&fitted), ["b", "d"]);
         assert_output(
-            &output.0,
+            &output,
             &[
                 &[
                     Some(false),
@@ -1326,7 +1324,7 @@ mod tests {
             );
             let transform = definition.fit(&prepared_input)?;
             assert_output(
-                &definition.transform(&transform, &prepared_input)?.0,
+                &indicators(&definition.transform(&transform, &prepared_input)?)?,
                 &[&[Some(false), Some(true), Some(false)]],
             );
         }
@@ -1344,7 +1342,7 @@ mod tests {
         let transform = definition.fit(&prepared_input)?;
 
         assert_output(
-            &definition.transform(&transform, &prepared_input)?.0,
+            &indicators(&definition.transform(&transform, &prepared_input)?)?,
             &[&[Some(false), Some(true), Some(false)]],
         );
         Ok(())
@@ -1361,7 +1359,7 @@ mod tests {
         let transform = definition.fit(&prepared_input)?;
 
         assert_output(
-            &definition.transform(&transform, &prepared_input)?.0,
+            &indicators(&definition.transform(&transform, &prepared_input)?)?,
             &[&[Some(true), Some(false), None]],
         );
         Ok(())
@@ -1492,14 +1490,11 @@ mod tests {
         let prepared_input = prepare(&input);
         let definition = CategoricalDefinition::new(None, None);
         let original = Fit::Fitted(Fitted::fit(definition, &first)?);
-        let original_output = original.transform(&prepared_input).unwrap();
+        let original_output = indicators(&original.transform(&prepared_input).unwrap())?;
         let transform = original.fit(&second)?;
         assert!(
-            original
-                .transform(&prepared_input)
-                .unwrap()
-                .0
-                .equals_missing(&original_output.0)
+            indicators(&original.transform(&prepared_input).unwrap())?
+                .equals_missing(&original_output)
         );
 
         let Fit::Fitted(transform) = transform else {
@@ -1507,7 +1502,7 @@ mod tests {
         };
 
         assert_output(
-            &transform.transform(&prepared_input)?.0,
+            &indicators(&transform.transform(&prepared_input)?)?,
             &[
                 &[None, Some(true), Some(false)],
                 &[None, Some(false), Some(true)],
@@ -1544,11 +1539,11 @@ mod tests {
             (PlSmallStr::from_static("x"), Levels::Scalar(text("c"))),
         ];
         let fitted = Fitted::fit(CategoricalDefinition::new(None, Some(bins)), &training)?;
-        let output = fitted.transform(&prepare(&input))?;
+        let output = indicators(&fitted.transform(&prepare(&input))?)?;
 
         assert_eq!(labels(&fitted), ["a", "db", "x"]);
         assert_output(
-            &output.0,
+            &output,
             &[
                 &[
                     Some(true),
@@ -1602,7 +1597,7 @@ mod tests {
             Levels::List(vec![text("a"), text("b"), text("c"), text("d")]),
         )];
         let fitted = Fitted::fit(CategoricalDefinition::new(None, Some(all)), &training)?;
-        assert_eq!(fitted.transform(&training)?.0.width(), 1);
+        assert_eq!(indicators(&fitted.transform(&training)?)?.width(), 1);
         Ok(())
     }
 

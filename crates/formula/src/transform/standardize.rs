@@ -162,7 +162,8 @@ mod tests {
                 crate::transform::Transform::Standardize(crate::fit::Fit::Unfitted(definition));
             assert!(transform.state().is_none());
             let input = [Column::new("x".into(), [1.0, 2.0, 4.0])].map(FactorData::from);
-            assert!(transform.fit(&input.each_ref())?.state().is_some());
+            let (transform, _) = transform.fit(&input.each_ref())?;
+            assert!(transform.state().is_some());
         }
         Ok(())
     }
