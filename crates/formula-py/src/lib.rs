@@ -235,7 +235,7 @@ impl FittedFormula {
         self.inner
             .children(role.into())
             .map(|children| FittedFormulas {
-                inner: children.iter().cloned().collect(),
+                inner: children.clone(),
             })
             .map_err(|error| PyKeyError::new_err(error.to_string()))
     }
