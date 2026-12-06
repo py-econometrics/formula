@@ -212,6 +212,18 @@ impl Transform {
         }
     }
 
+    pub(crate) fn transform_reads_columns(&self) -> bool {
+        match self {
+            Self::C(_) => true,
+            Self::Poly(_)
+            | Self::Standardize(_)
+            | Self::F(_)
+            | Self::Interaction(_)
+            | Self::Expression(_)
+            | Self::G(_) => false,
+        }
+    }
+
     pub(crate) fn fit(
         &self,
         arguments: &[&FactorData],
