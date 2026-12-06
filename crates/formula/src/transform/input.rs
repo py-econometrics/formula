@@ -29,6 +29,11 @@ pub(super) fn argument_column_name(index: usize) -> PlSmallStr {
     format!("__arg_{index}").into()
 }
 
+/// Internal name of a transform output column at `position`
+pub(super) fn output_column_name(position: usize) -> PlSmallStr {
+    format!("__output_{position}").into()
+}
+
 #[derive(Debug)]
 pub(crate) struct PreparedInput {
     pub(super) frame: DataFrame,

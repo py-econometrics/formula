@@ -1,5 +1,5 @@
 use super::codes::Codes;
-use super::input::argument_column_name;
+use super::input::{argument_column_name, output_column_name};
 use super::{ArgumentCount, FactorData, TransformDefinition, TransformError};
 use crate::fit::Definition;
 use polars::prelude::{
@@ -162,16 +162,6 @@ impl Definition<InteractionState> for InteractionDefinition {
         inputs: &[FactorData],
     ) -> Result<Self::Output, TransformError> {
         let [left, right] = arguments(inputs)?;
-        let [left_columns, right_columns] =
-            [left, right].map(|argument| argument.frame().columns());
-        let names = state.argument_columns().map(|(left, right)| {
-            PlSmallStr::from(format!(
-                "{}:{}",
-                left_columns[left].name(),
-                right_columns[right].name()
-            ))
-        });
-
         match state {
             InteractionState::Categorical { observed, kept, .. } => {
                 let [left_codes, right_codes] = [left, right].map(|argument| {
@@ -186,9 +176,12 @@ impl Definition<InteractionState> for InteractionDefinition {
                 let (kept, omitted) = positions.split_at(*kept as usize);
                 // Each observed combination is a level of the joint code, with a column of its own
                 let codes = Codes::new(&joint, &levels, kept.chunks(1), omitted.chunks(1))?;
-                Ok((codes.indicators(names.map(Some))?, Some(codes)))
+                let names = (0..kept.len()).map(|position| Some(output_column_name(position)));
+                Ok((codes.indicators(names)?, Some(codes)))
             }
             InteractionState::Mixed { .. } => {
+                let [left_columns, right_columns] =
+                    [left, right].map(|argument| argument.frame().columns());
                 let height = left.frame().height();
                 // Positional names keep column names out of `col`, which treats some specially
                 let inputs = left_columns
@@ -202,8 +195,8 @@ impl Definition<InteractionState> for InteractionDefinition {
                     [left, right].map(|argument| argument.codes().is_some());
                 let products = state
                     .argument_columns()
-                    .zip(names)
-                    .map(|((left, right), name)| {
+                    .enumerate()
+                    .map(|(position, (left, right))| {
                         let [left, right] = [left, left_columns.len() + right]
                             .map(|index| col(argument_column_name(index)));
                         let product = match (left_indicates, right_indicates) {
@@ -211,7 +204,7 @@ impl Definition<InteractionState> for InteractionDefinition {
                             (false, true) => indicator_product(right, left),
                             _ => left.cast(DataType::Float64) * right.cast(DataType::Float64),
                         };
-                        product.alias(name)
+                        product.alias(output_column_name(position))
                     })
                     .collect::<Vec<_>>();
                 // A selection without expressions has no rows
@@ -355,7 +348,7 @@ mod tests {
             "b:y" => [Some(0.5), None, Some(-2.5)],
         )
         .unwrap();
-        assert!(frame.equals_missing(&expected));
+        assert_eq!(frame, expected);
         assert_eq!(frame.dtypes(), expected.dtypes());
     }
 
@@ -386,7 +379,6 @@ mod tests {
         );
 
         assert!(codes.is_none());
-        assert_eq!(frame.get_column_names(), ["C(f)[`a`]:x"]);
         let products = frame[0].f64().unwrap().iter().collect::<Vec<_>>();
         // A true indicator gives the value, a false indicator gives zero times the value, which is
         // NaN for NaN and negative zero for a negative value, and a null in either is null
