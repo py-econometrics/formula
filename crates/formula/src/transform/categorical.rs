@@ -2,12 +2,15 @@ use super::input::{PreparedInput, output_column_name};
 use super::{ArgumentCount, ParameterValue, TransformDefinition, TransformError, call_name};
 use crate::fit::Definition;
 use crate::formula::ComponentKey;
-use crate::transform::codes::{Codes, fitted_levels, level_columns};
+use crate::transform::codes::{CODE_COLUMN, Codes, fitted_levels, level_columns};
 use polars::chunked_array::cast::CastOptions;
 use polars::error::PolarsResult;
 use polars::prelude::{
-    AnyValue, Column, DataFrame, DataType, PlSmallStr, Scalar, Series, SortOptions,
+    AnyValue, ChunkFullNull, Column, DataFrame, DataType, IntoColumn, PlHashMap, PlSmallStr,
+    Scalar, Series, SortOptions, UInt32Chunked,
 };
+use polars_arrow::array::{Array, PrimitiveArray, View};
+use polars_arrow::datatypes::ArrowDataType;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -483,6 +486,82 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         let names = (0..state.kept.len()).map(|position| Some(output_column_name(position)));
         Ok((codes.indicators(names)?, codes))
     }
+
+    fn fit_transform(
+        &self,
+        inputs: &PreparedInput,
+    ) -> Result<(CategoricalState, Self::Output), TransformError> {
+        let (field, input) = inputs.single()?;
+        if input.dtype() != &DataType::String {
+            let state = self.fit(inputs)?;
+            let output = self.transform(&state, inputs)?;
+            return Ok((state, output));
+        }
+        let (distinct, positions) = distinct_strings(field.name().clone(), input)?;
+        let distinct = PreparedInput::new(&[distinct], false)?;
+        let state = self.fit(&distinct)?;
+        let distinct_codes = state.encode(distinct.single()?.1)?;
+        let lookup = distinct_codes
+            .codes()
+            .u32()?
+            .iter()
+            .map(|code| code.expect("every distinct string is a fitted level"))
+            .collect::<Vec<_>>();
+        let codes = if lookup.is_empty() {
+            // Every row is null
+            UInt32Chunked::full_null(CODE_COLUMN.into(), positions.len())
+        } else {
+            let values = positions
+                .values()
+                .iter()
+                .map(|&position| lookup[position as usize])
+                .collect::<Vec<_>>();
+            let validity = positions.validity().cloned();
+            let array = PrimitiveArray::new(ArrowDataType::UInt32, values.into(), validity);
+            UInt32Chunked::with_chunk(CODE_COLUMN.into(), array)
+        };
+        let codes = Codes {
+            codes: codes.into_column(),
+            kept: distinct_codes.kept(),
+            count: distinct_codes.count(),
+        };
+        let names = (0..state.kept.len()).map(|position| Some(output_column_name(position)));
+        let indicators = codes.indicators(names)?;
+        Ok((state, (indicators, codes)))
+    }
+}
+
+/// Determines the distinct strings of and their positions in `input`
+fn distinct_strings(
+    name: PlSmallStr,
+    input: &Column,
+) -> PolarsResult<(Column, PrimitiveArray<u32>)> {
+    let strings = input.as_materialized_series().str()?.rechunk();
+    let array = strings.downcast_as_array();
+    let mut inline = PlHashMap::<u128, u32>::default();
+    let mut long = PlHashMap::<&str, u32>::default();
+    let mut distinct = Vec::new();
+    let mut positions = Vec::with_capacity(array.len());
+    for (row, view) in array.views().iter().enumerate() {
+        // A null row is stored at position 0 but never read
+        if !array.is_valid(row) {
+            positions.push(0);
+            continue;
+        }
+        let next = distinct.len() as u32;
+        let position = if view.length <= View::MAX_INLINE_SIZE {
+            *inline.entry(view.as_u128()).or_insert(next)
+        } else {
+            *long.entry(array.value(row)).or_insert(next)
+        };
+        if position == next {
+            distinct.push(array.value(row));
+        }
+        positions.push(position);
+    }
+    let validity = array.validity().cloned();
+    let positions = PrimitiveArray::new(ArrowDataType::UInt32, positions.into(), validity);
+    Ok((Column::new(name, distinct), positions))
 }
 
 #[derive(Debug)]
@@ -568,7 +647,11 @@ mod tests {
     use super::*;
     use crate::fit::{Fit, Fitted};
     use crate::transform::{FactorData, Transform};
-    use polars::prelude::{CategoricalPhysical, Categories, Column, FrozenCategories};
+    use polars::prelude::{
+        CategoricalPhysical, Categories, Column, FrozenCategories, StringChunked,
+    };
+    use polars_arrow::array::Utf8ViewArray;
+    use polars_arrow::bitmap::Bitmap;
 
     fn native_dtypes() -> Vec<DataType> {
         let categorical = DataType::from_categories(Categories::random(
@@ -590,6 +673,69 @@ mod tests {
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
         PreparedInput::new(inputs, false).unwrap()
+    }
+
+    #[test]
+    fn fit_transform_of_strings_matches_fit_then_transform() -> Result<(), TransformError> {
+        let label = |value: &'static str| Scalar::from(PlSmallStr::from_static(value));
+        // A string longer than 12 bytes isn't stored in its view. The fourth row is null and its
+        // slot holds "b", and the last row is null and its slot holds "d", which no other row holds
+        let long = "a string longer than 12 bytes";
+        let strings = Utf8ViewArray::from_slice_values(["b", long, "a", "b", "c", long, "d"])
+            .with_validity(Some(Bitmap::from([
+                true, true, true, false, true, true, false,
+            ])));
+        let inputs = prepare(&[StringChunked::with_chunk("x".into(), strings).into_column()]);
+        // An input whose every row is null has no distinct strings
+        let nulls = prepare(&[Column::new("x".into(), [None::<&str>, None])]);
+        for (definition, inputs) in [
+            (CategoricalDefinition::new(None, None), &nulls),
+            (CategoricalDefinition::new(None, None), &inputs),
+            (
+                CategoricalDefinition::new(
+                    Some(LevelSelection::Omit(Levels::Scalar(label("b")))),
+                    None,
+                ),
+                &inputs,
+            ),
+            (
+                CategoricalDefinition::new(
+                    Some(LevelSelection::Keep(Levels::List(vec![
+                        label("c"),
+                        label(long),
+                    ]))),
+                    None,
+                ),
+                &inputs,
+            ),
+            (
+                CategoricalDefinition::new(
+                    None,
+                    Some(vec![(
+                        PlSmallStr::from_static("ac"),
+                        Levels::List(vec![label("a"), label("c")]),
+                    )]),
+                ),
+                &inputs,
+            ),
+        ] {
+            let (state, (frame, codes)) = definition.fit_transform(inputs)?;
+            let expected_state = definition.fit(inputs)?;
+            let (expected_frame, expected_codes) = definition.transform(&expected_state, inputs)?;
+            assert!(state.levels.equals(&expected_state.levels));
+            assert!(frame.equals_missing(&expected_frame));
+            assert!(
+                codes
+                    .codes()
+                    .as_materialized_series()
+                    .equals_missing(expected_codes.codes().as_materialized_series())
+            );
+            assert_eq!(
+                (codes.kept(), codes.count()),
+                (expected_codes.kept(), expected_codes.count())
+            );
+        }
+        Ok(())
     }
 
     #[test]
