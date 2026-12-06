@@ -879,8 +879,9 @@ impl Formula {
                     .iter()
                     .map(|child| child.assemble(factors, data, selection))
                     .collect::<Result<Vec<_>, ModelError>>()?;
-                let expression = FittedExpression::new(data.height(), fitted, children)
-                    .map_err(TransformError::from)?;
+                let expression =
+                    FittedExpression::new(data.height(), fitted, FittedFormulas::new(children))
+                        .map_err(TransformError::from)?;
                 Ok((role, expression))
             })
             .collect::<Result<BTreeMap<_, _>, ModelError>>()?;
@@ -1312,15 +1313,11 @@ impl FittedTerm {
 pub(crate) struct FittedExpression {
     terms: Vec<FittedTerm>,
     frame: DataFrame,
-    children: Vec<FittedFormula>,
+    children: FittedFormulas,
 }
 
 impl FittedExpression {
-    fn new(
-        height: usize,
-        terms: Vec<FittedTerm>,
-        children: Vec<FittedFormula>,
-    ) -> PolarsResult<Self> {
+    fn new(height: usize, terms: Vec<FittedTerm>, children: FittedFormulas) -> PolarsResult<Self> {
         let columns = terms
             .iter()
             .flat_map(|term| term.columns.frame().columns().iter().cloned())
@@ -1350,7 +1347,7 @@ impl FittedExpression {
         &self.frame
     }
 
-    pub(crate) fn children(&self) -> &[FittedFormula] {
+    pub(crate) fn children(&self) -> &FittedFormulas {
         &self.children
     }
 
@@ -1379,7 +1376,10 @@ impl FittedExpression {
             .map(|child| child.assemble(factors, data))
             .collect::<Result<Vec<_>, ModelError>>()?;
 
-        Ok(Self::new(data.height(), terms, children).map_err(TransformError::from)?)
+        Ok(
+            Self::new(data.height(), terms, FittedFormulas::new(children))
+                .map_err(TransformError::from)?,
+        )
     }
 
     pub(crate) fn select_terms(&self, query: &Expression) -> Result<Self, SelectionError> {
@@ -1396,7 +1396,8 @@ impl FittedExpression {
             .cloned()
             .collect::<Vec<_>>();
 
-        Self::new(self.frame.height(), terms, Vec::new()).map_err(SelectionError::Frame)
+        Self::new(self.frame.height(), terms, FittedFormulas::new(Vec::new()))
+            .map_err(SelectionError::Frame)
     }
 }
 
@@ -1918,15 +1919,23 @@ mod tests {
         assert_eq!(model.formula(), &root);
 
         let check = |model: &FittedFormula, data: &DataFrame| {
-            let children = model.children(Role::Independent).unwrap();
+            let children = model
+                .children(Role::Independent)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>();
             assert_eq!(children.len(), 2);
-            let grandchildren = children[0].children(Role::Dependent).unwrap();
+            let grandchildren = children[0]
+                .children(Role::Dependent)
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>();
             assert_eq!(grandchildren.len(), 1);
             for (node, columns) in [
                 (model, ["y", "x"]),
-                (&children[0], ["a", "z"]),
-                (&grandchildren[0], ["b", "w"]),
-                (&children[1], ["c", "v"]),
+                (children[0], ["a", "z"]),
+                (grandchildren[0], ["b", "w"]),
+                (children[1], ["c", "v"]),
             ] {
                 assert!(
                     node.frame()
@@ -2003,7 +2012,8 @@ mod tests {
                 let training = original.frame().clone();
                 let child_training = original
                     .children()
-                    .first()
+                    .iter()
+                    .next()
                     .map(|child| child.frame().unwrap());
                 let selected = model.select(&[role]).unwrap();
                 assert_eq!(selected.formula(), model.formula());
@@ -2042,13 +2052,22 @@ mod tests {
                     if let Some(child_training) = &child_training {
                         assert_eq!(selected.children(role).unwrap().len(), 1);
                         assert!(
-                            transformed.children(role).unwrap()[0]
+                            transformed
+                                .children(role)
+                                .unwrap()
+                                .iter()
+                                .next()
+                                .unwrap()
                                 .frame()
                                 .unwrap()
                                 .equals_missing(&child_training.slice(1, 1))
                         );
                         assert!(
-                            original.children()[0]
+                            original
+                                .children()
+                                .iter()
+                                .next()
+                                .unwrap()
                                 .frame()
                                 .unwrap()
                                 .equals_missing(child_training)
@@ -2460,7 +2479,12 @@ mod tests {
                     .unwrap();
                 let model = models.iter().next().unwrap();
                 let training_node = if as_child {
-                    &model.children(Role::Independent).unwrap()[0]
+                    model
+                        .children(Role::Independent)
+                        .unwrap()
+                        .iter()
+                        .next()
+                        .unwrap()
                 } else {
                     model
                 };
@@ -2488,7 +2512,12 @@ mod tests {
                     };
                     assert_eq!(FIT_CALLS.get(), 0);
                     let node = if as_child {
-                        &output.children(Role::Independent).unwrap()[0]
+                        output
+                            .children(Role::Independent)
+                            .unwrap()
+                            .iter()
+                            .next()
+                            .unwrap()
                     } else {
                         &output
                     };
@@ -4139,7 +4168,13 @@ mod tests {
             panic!("expected exp call");
         };
         assert!(Arc::ptr_eq(sqrt, &arguments[0]));
-        let child = &model.expression(Role::Independent).unwrap().children()[0];
+        let child = model
+            .expression(Role::Independent)
+            .unwrap()
+            .children()
+            .iter()
+            .next()
+            .unwrap();
         assert!(Arc::ptr_eq(
             sqrt,
             child
@@ -4227,7 +4262,13 @@ mod tests {
                 .frame()
                 .equals_missing(&expected_independent)
         );
-        let child = &applied.expression(Role::Independent).unwrap().children()[0];
+        let child = applied
+            .expression(Role::Independent)
+            .unwrap()
+            .children()
+            .iter()
+            .next()
+            .unwrap();
         assert!(
             child
                 .expression(Role::Dependent)
@@ -4493,8 +4534,12 @@ mod tests {
                     .to_vec(),
             ),
         };
-        let expression =
-            FittedExpression::new(training.height(), vec![fitted], Vec::new()).unwrap();
+        let expression = FittedExpression::new(
+            training.height(),
+            vec![fitted],
+            FittedFormulas::new(Vec::new()),
+        )
+        .unwrap();
 
         let input = polars::df!("g" => ["c", "b", "a"], "x" => [10.0, 20.0, 30.0]).unwrap();
         let terms = expression

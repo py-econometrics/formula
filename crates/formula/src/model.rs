@@ -149,7 +149,7 @@ impl FittedFormula {
         ))
     }
 
-    pub fn children(&self, role: Role) -> Result<&[Self], SelectionError> {
+    pub fn children(&self, role: Role) -> Result<&FittedFormulas, SelectionError> {
         self.expression(role)
             .map(FittedExpression::children)
             .ok_or(SelectionError::MissingRole(role))
@@ -172,14 +172,9 @@ impl FittedFormula {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct FittedFormulas {
     entries: Vec<FittedFormula>,
-}
-
-impl FromIterator<FittedFormula> for FittedFormulas {
-    fn from_iter<T: IntoIterator<Item = FittedFormula>>(entries: T) -> Self {
-        Self::new(entries.into_iter().collect())
-    }
 }
 
 impl FittedFormulas {
@@ -240,15 +235,6 @@ impl FittedFormulas {
             .ok_or_else(|| PolarsError::NoData("no fitted formulas to check".into()))?;
 
         models.try_fold(first.is_valid()?, |valid, model| {
-            if model.height != first.height {
-                return Err(PolarsError::ShapeMismatch(
-                    format!(
-                        "fitted formulas have {} and {} rows",
-                        first.height, model.height
-                    )
-                    .into(),
-                ));
-            }
             Ok(&valid & &model.is_valid()?)
         })
     }
@@ -1387,75 +1373,6 @@ mod tests {
     }
 
     #[test]
-    fn collecting_fitted_formulas_preserves_order_duplicates_and_frames() {
-        let data = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0]).unwrap();
-        let models = crate::parse_many(["y ~ x", "y ~ x - 1"])
-            .unwrap()
-            .fit(&data, ColumnSelection::FullRank)
-            .unwrap();
-        let first = models.iter().next().unwrap();
-        let second = models.iter().nth(1).unwrap();
-        let entries = [second.clone(), first.clone(), second.clone()];
-        let collected = entries.iter().cloned().collect::<super::FittedFormulas>();
-
-        assert_eq!(collected.len(), entries.len());
-        for (actual, expected) in collected.iter().zip(&entries) {
-            assert_eq!(actual.formula(), expected.formula());
-            assert!(
-                actual
-                    .frame()
-                    .unwrap()
-                    .equals_missing(&expected.frame().unwrap())
-            );
-        }
-    }
-
-    #[test]
-    fn collected_models_from_separate_fits_transform_with_their_own_state() {
-        fn frames(model: &crate::FittedFormula) -> Vec<polars::prelude::DataFrame> {
-            let mut output = vec![model.frame().unwrap()];
-            if let Ok(children) = model.children(Role::Independent) {
-                output.extend(children.iter().flat_map(frames));
-            }
-            output
-        }
-
-        // The two fits observe different levels of g
-        let first = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0], "g" => ["a", "b"]).unwrap();
-        let second = polars::df!(
-            "y" => [1.0, 2.0, 3.0], "x" => [3.0, 4.0, 5.0], "g" => ["a", "b", "c"],
-        )
-        .unwrap();
-        let input = polars::df!("y" => [6.0, 7.0], "x" => [8.0, 9.0], "g" => ["c", "a"]).unwrap();
-
-        for source in ["y ~ C(g) - 1", "y ~ x + [x ~ C(g) - 1]"] {
-            let fits = [&first, &second].map(|data| {
-                crate::parse(source)
-                    .unwrap()
-                    .fit(data, ColumnSelection::FullRank)
-                    .unwrap()
-            });
-            let collected = fits
-                .iter()
-                .flat_map(super::FittedFormulas::iter)
-                .cloned()
-                .collect::<super::FittedFormulas>();
-            let transformed = collected.transform(&input).unwrap();
-
-            assert_eq!(transformed.len(), fits.len(), "{source}");
-            for (fit, actual) in fits.iter().zip(transformed.iter()) {
-                let expected = fit.transform(&input).unwrap();
-                let expected = frames(expected.iter().next().unwrap());
-                let actual = frames(actual);
-                assert_eq!(actual.len(), expected.len(), "{source}");
-                for (actual, expected) in actual.iter().zip(&expected) {
-                    assert!(actual.equals_missing(expected), "{source}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn models_select_preserves_formula_keys_order_and_fitted_state() {
         let data = polars::df!(
             "y" => [1.0, 2.0, 3.0], "x" => [4.0, 5.0, 6.0],
@@ -1744,7 +1661,6 @@ mod tests {
 
     mod valid_rows {
         use super::*;
-        use crate::FittedFormulas;
         use polars::error::PolarsError;
         use polars::prelude::DataFrame;
 
@@ -1796,22 +1712,11 @@ mod tests {
             let expected = [true, false, false, false, true, true].map(Some);
             assert_eq!(mask(models.is_valid().unwrap()), expected);
 
-            let empty = FittedFormulas::from_iter([]);
-            assert!(matches!(empty.is_valid(), Err(PolarsError::NoData(_))));
-
-            let short = crate::parse("y ~ x")
+            let empty = crate::parse_many([])
                 .unwrap()
-                .fit(&data.head(Some(2)), ColumnSelection::FullRank)
+                .fit(&data, ColumnSelection::FullRank)
                 .unwrap();
-            let mixed = models
-                .iter()
-                .chain(&short)
-                .cloned()
-                .collect::<FittedFormulas>();
-            assert!(matches!(
-                mixed.is_valid(),
-                Err(PolarsError::ShapeMismatch(_))
-            ));
+            assert!(matches!(empty.is_valid(), Err(PolarsError::NoData(_))));
         }
     }
 }
