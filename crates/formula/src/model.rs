@@ -7,9 +7,7 @@ use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
 use crate::{Formula, FormulaColumn};
 use polars::error::{PolarsError, PolarsResult};
-use polars::prelude::{
-    BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal, lit,
-};
+use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal, lit};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug)]
