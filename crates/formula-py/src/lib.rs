@@ -480,7 +480,8 @@ impl FittedTerm {
         let factors = self
             .inner
             .factors()
-            .map(Factor::from)
+            .iter()
+            .map(|factor| Factor::from(factor.as_ref()))
             .map(|factor| Py::new(py, factor))
             .collect::<PyResult<Vec<_>>>()?;
 
@@ -518,7 +519,12 @@ impl From<formula::FormulaColumn<'_>> for FormulaColumn {
     fn from(column: formula::FormulaColumn<'_>) -> Self {
         Self {
             data: column.data().clone(),
-            term: column.term().factors().map(Factor::from).collect(),
+            term: column
+                .term()
+                .factors()
+                .iter()
+                .map(|factor| Factor::from(factor.as_ref()))
+                .collect(),
             contributions: column
                 .contributions()
                 .map(|(factor, key)| FactorContribution {
