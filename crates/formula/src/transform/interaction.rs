@@ -44,6 +44,49 @@ impl InteractionState {
             (left as usize, right as usize)
         })
     }
+
+    pub(super) fn products(
+        &self,
+        left: &FactorData,
+        right: &FactorData,
+    ) -> Result<DataFrame, TransformError> {
+        let [left_columns, right_columns] =
+            [left, right].map(|argument| argument.frame().columns());
+        let height = left.frame().height();
+        // Positional names keep column names out of `col`, which treats some specially
+        let inputs = left_columns
+            .iter()
+            .chain(right_columns)
+            .enumerate()
+            .map(|(index, column)| column.clone().with_name(argument_column_name(index)))
+            .collect();
+        // The columns of an argument with codes are indicator columns
+        let [left_indicates, right_indicates] =
+            [left, right].map(|argument| argument.codes().is_some());
+        let products = self
+            .argument_columns()
+            .enumerate()
+            .map(|(position, (left, right))| {
+                let [left, right] = [left, left_columns.len() + right]
+                    .map(|index| col(argument_column_name(index)));
+                let product = match (left_indicates, right_indicates) {
+                    (true, false) => indicator_product(left, right),
+                    (false, true) => indicator_product(right, left),
+                    _ => left.cast(DataType::Float64) * right.cast(DataType::Float64),
+                };
+                product.alias(output_column_name(position))
+            })
+            .collect::<Vec<_>>();
+        // A selection without expressions has no rows
+        if products.is_empty() {
+            return Ok(DataFrame::empty_with_height(height));
+        }
+        // Polars evaluates the expressions of one selection in parallel
+        Ok(DataFrame::new(height, inputs)?
+            .lazy()
+            .select(products)
+            .collect()?)
+    }
 }
 
 /// The two arguments of an interaction
@@ -123,12 +166,12 @@ impl TransformDefinition for InteractionDefinition {
 
 impl Definition<InteractionState> for InteractionDefinition {
     type Input = [FactorData];
-    type Output = (DataFrame, Option<Codes>);
+    type Output = Option<Codes>;
     type Error = TransformError;
 
     fn fit(&self, inputs: &[FactorData]) -> Result<InteractionState, TransformError> {
         let [left, right] = arguments(inputs)?;
-        let widths = [left.frame().width(), right.frame().width()];
+        let widths = [left.width(), right.width()];
         match (left.codes(), right.codes()) {
             (Some(left), Some(right)) => fit_combinations(left, right),
             _ => Ok(InteractionState::Mixed { widths }),
@@ -142,7 +185,7 @@ impl Definition<InteractionState> for InteractionDefinition {
     ) -> Result<(), TransformError> {
         let [left, right] = arguments(inputs)?;
         let counts = [left.codes(), right.codes()].map(|codes| codes.map(Codes::count));
-        let widths = [left.frame().width(), right.frame().width()];
+        let widths = [left.width(), right.width()];
         let unchanged = match state {
             InteractionState::Categorical { counts: fitted, .. } => counts == fitted.map(Some),
             InteractionState::Mixed { widths: fitted } => {
@@ -176,48 +219,9 @@ impl Definition<InteractionState> for InteractionDefinition {
                 let (kept, omitted) = positions.split_at(*kept as usize);
                 // Each observed combination is a level of the joint code, with a column of its own
                 let codes = Codes::new(&joint, &levels, kept.chunks(1), omitted.chunks(1))?;
-                let names = (0..kept.len()).map(|position| Some(output_column_name(position)));
-                Ok((codes.indicators(names)?, Some(codes)))
+                Ok(Some(codes))
             }
-            InteractionState::Mixed { .. } => {
-                let [left_columns, right_columns] =
-                    [left, right].map(|argument| argument.frame().columns());
-                let height = left.frame().height();
-                // Positional names keep column names out of `col`, which treats some specially
-                let inputs = left_columns
-                    .iter()
-                    .chain(right_columns)
-                    .enumerate()
-                    .map(|(index, column)| column.clone().with_name(argument_column_name(index)))
-                    .collect();
-                // The columns of an argument with codes are indicator columns
-                let [left_indicates, right_indicates] =
-                    [left, right].map(|argument| argument.codes().is_some());
-                let products = state
-                    .argument_columns()
-                    .enumerate()
-                    .map(|(position, (left, right))| {
-                        let [left, right] = [left, left_columns.len() + right]
-                            .map(|index| col(argument_column_name(index)));
-                        let product = match (left_indicates, right_indicates) {
-                            (true, false) => indicator_product(left, right),
-                            (false, true) => indicator_product(right, left),
-                            _ => left.cast(DataType::Float64) * right.cast(DataType::Float64),
-                        };
-                        product.alias(output_column_name(position))
-                    })
-                    .collect::<Vec<_>>();
-                // A selection without expressions has no rows
-                if products.is_empty() {
-                    return Ok((DataFrame::empty_with_height(height), None));
-                }
-                // Polars evaluates the expressions of one selection in parallel
-                let frame = DataFrame::new(height, inputs)?
-                    .lazy()
-                    .select(products)
-                    .collect()?;
-                Ok((frame, None))
-            }
+            InteractionState::Mixed { .. } => Ok(None),
         }
     }
 }
@@ -272,9 +276,11 @@ mod tests {
     fn rows_have_the_codes_of_their_observed_combinations() {
         // The data of `C` fitted to `training` and applied to `values`
         let encode = |training: &Column, values: &Column| {
-            Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None)))
-                .fit(&[&FactorData::from(training.clone())])
-                .unwrap()
+            let (transform, _) =
+                Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None)))
+                    .fit(&[&FactorData::from(training.clone())])
+                    .unwrap();
+            transform
                 .transform(&[&FactorData::from(values.clone())])
                 .unwrap()
         };
@@ -298,7 +304,7 @@ mod tests {
             ];
 
             let [left, right] = [0, 1].map(|index| encode(&training[index], &training[index]));
-            let interaction = Transform::Interaction(Fit::Unfitted(InteractionDefinition))
+            let (interaction, _) = Transform::Interaction(Fit::Unfitted(InteractionDefinition))
                 .fit(&[&left, &right])
                 .unwrap();
             let [left, right] = [0, 1].map(|index| encode(&training[index], &input[index]));
@@ -324,11 +330,12 @@ mod tests {
         assert!(pairs(left, right).is_empty());
     }
 
-    /// The columns and codes of the interaction of `left` and `right`, fitted to them
+    /// The columns and codes of the mixed interaction of `left` and `right`, fitted to them
     fn interact(left: FactorData, right: FactorData) -> (DataFrame, Option<Codes>) {
         let inputs = [left, right];
         let state = InteractionDefinition.fit(&inputs).unwrap();
-        InteractionDefinition.transform(&state, &inputs).unwrap()
+        let codes = InteractionDefinition.transform(&state, &inputs).unwrap();
+        (state.products(&inputs[0], &inputs[1]).unwrap(), codes)
     }
 
     #[test]
