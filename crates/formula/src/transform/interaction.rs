@@ -1,11 +1,15 @@
-use super::codes::Codes;
+use super::codes::{CODE_COLUMN, Codes};
 use super::input::{argument_column_name, output_column_name};
 use super::{ArgumentCount, FactorData, TransformDefinition, TransformError};
 use crate::fit::{Definition, Fit, FitError};
 use polars::prelude::{
-    Column, DataFrame, DataType, Expr, IntoLazy, NULL, NamedFrom, PlSmallStr, PolarsResult, Series,
+    DataFrame, DataType, Expr, IntoColumn, IntoLazy, NULL, PlSmallStr, PolarsResult, UInt32Chunked,
     col, lit, when,
 };
+use polars_arrow::array::PrimitiveArray;
+use polars_arrow::bitmap::Bitmap;
+use polars_arrow::compute::utils::combine_validities_and;
+use polars_arrow::datatypes::ArrowDataType;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InteractionDefinition;
@@ -103,11 +107,67 @@ fn arguments(inputs: &[FactorData]) -> Result<[&FactorData; 2], TransformError> 
     Ok([left, right])
 }
 
-/// Encode a row's left and right code into the joint code `left * right.count() + right`
-fn encode_joint_codes(left: &Codes, right: &Codes) -> PolarsResult<Column> {
-    let left = left.codes().cast(&DataType::UInt64)?;
-    let right_codes = right.codes().cast(&DataType::UInt64)?;
-    (&left * u64::from(right.count())) + right_codes
+fn code_array(codes: &Codes) -> PolarsResult<PrimitiveArray<u32>> {
+    let codes = codes.codes().as_materialized_series().u32()?.rechunk();
+    Ok(codes.downcast_as_array().clone())
+}
+
+fn observed_joint_codes(left: &Codes, right: &Codes) -> PolarsResult<Vec<u64>> {
+    let right_count = right.count() as usize;
+    let mut seen = vec![false; left.count() as usize * right_count];
+    let [left, right] = [code_array(left)?, code_array(right)?];
+    let (left_values, right_values) = (left.values().as_slice(), right.values().as_slice());
+    let mut mark = |row: usize| {
+        seen[left_values[row] as usize * right_count + right_values[row] as usize] = true
+    };
+    match combine_validities_and(left.validity(), right.validity()) {
+        Some(valid) => valid.true_idx_iter().for_each(&mut mark),
+        None => (0..left_values.len()).for_each(&mut mark),
+    }
+    Ok(seen
+        .iter()
+        .enumerate()
+        .filter_map(|(joint, &seen)| seen.then_some(joint as u64))
+        .collect())
+}
+
+/// Joint codes are constructed as `left * right.count() + right`
+fn combination_codes(
+    left: &Codes,
+    right: &Codes,
+    observed: &[u64],
+    kept: u32,
+) -> PolarsResult<Codes> {
+    const UNOBSERVED: u32 = u32::MAX;
+    let right_count = u64::from(right.count());
+    let joint_count = u64::from(left.count()) * right_count;
+    // The position in `observed` of each joint code
+    let mut table = vec![UNOBSERVED; joint_count as usize];
+    for (code, &joint) in observed.iter().enumerate() {
+        table[joint as usize] = code as u32;
+    }
+    let [left, right] = [code_array(left)?, code_array(right)?];
+    let values = left
+        .values()
+        .iter()
+        .zip(right.values().iter())
+        .map(|(&left, &right)| {
+            let joint = u64::from(left) * right_count + u64::from(right);
+            // A null code can hold any value, so a row with a null code can have a joint code
+            // beyond the table
+            table.get(joint as usize).copied().unwrap_or(UNOBSERVED)
+        })
+        .collect::<Vec<_>>();
+    let observed_rows =
+        Bitmap::from_trusted_len_iter(values.iter().map(|&code| code != UNOBSERVED));
+    let both = combine_validities_and(left.validity(), right.validity());
+    let validity = combine_validities_and(both.as_ref(), Some(&observed_rows));
+    let array = PrimitiveArray::new(ArrowDataType::UInt32, values.into(), validity);
+    Ok(Codes {
+        codes: UInt32Chunked::with_chunk(CODE_COLUMN.into(), array).into_column(),
+        kept,
+        count: observed.len() as u32,
+    })
 }
 
 /// Decode the code of a combination into its left and right code
@@ -125,13 +185,7 @@ fn indicator_product(indicator: Expr, values: Expr) -> Expr {
 }
 
 fn fit_combinations(left: &Codes, right: &Codes) -> Result<InteractionState, TransformError> {
-    let mut observed = encode_joint_codes(left, right)?
-        .drop_nulls()
-        .unique()?
-        .u64()?
-        .into_no_null_iter()
-        .collect::<Vec<_>>();
-    observed.sort_unstable();
+    let observed = observed_joint_codes(left, right)?;
     // Partition into combinations of codes that are kept by both the left and the right side
     let right_count = u64::from(right.count());
     let is_kept = |joint: &u64| {
@@ -236,13 +290,7 @@ impl Definition<InteractionState> for InteractionDefinition {
                         .codes()
                         .expect("the arguments of a categorical interaction have codes")
                 });
-                let joint =
-                    encode_joint_codes(left_codes, right_codes)?.with_name(argument_column_name(0));
-                let levels = Series::new(PlSmallStr::EMPTY, observed.as_slice());
-                let positions = (0..observed.len()).collect::<Vec<_>>();
-                let (kept, omitted) = positions.split_at(*kept as usize);
-                // Each observed combination is a level of the joint code, with a column of its own
-                let codes = Codes::new(&joint, &levels, kept.chunks(1), omitted.chunks(1))?;
+                let codes = combination_codes(left_codes, right_codes, observed, *kept)?;
                 Ok(Some(codes))
             }
             InteractionState::Mixed { .. } => Ok(None),
@@ -255,6 +303,7 @@ mod tests {
     use super::*;
     use crate::fit::Fit;
     use crate::transform::{CategoricalDefinition, Transform};
+    use polars::prelude::Column;
 
     /// The data of a categorical factor with the given codes, numbers of kept and of all codes,
     /// and no columns
@@ -272,8 +321,8 @@ mod tests {
     }
 
     #[test]
-    fn pairs_decode_full_width_unsigned_codes() {
-        let count = u32::MAX;
+    fn pairs_decode_observed_joint_codes() {
+        let count = 5;
         let left = [count - 1, 1, count - 2].map(Some);
         let right = [count - 2, 2, count - 3].map(Some);
         let expected = [(1, 2), (count - 2, count - 3), (count - 1, count - 2)]
@@ -308,8 +357,6 @@ mod tests {
                 .transform(&[&FactorData::from(values.clone())])
                 .unwrap()
         };
-        // `Codes::new` compares each row with each observed combination when there are at most
-        // eight, and looks the combinations up with a join when there are more
         for levels in [2, 4] {
             let labels = (0..levels)
                 .map(|level| format!("l{level}"))
