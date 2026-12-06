@@ -5,7 +5,9 @@ use crate::formula::ComponentKey;
 use crate::transform::codes::{Codes, fitted_levels, level_columns};
 use polars::chunked_array::cast::CastOptions;
 use polars::error::PolarsResult;
-use polars::prelude::{AnyValue, DataFrame, DataType, PlSmallStr, Scalar, Series, SortOptions};
+use polars::prelude::{
+    AnyValue, Column, DataFrame, DataType, PlSmallStr, Scalar, Series, SortOptions,
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -477,17 +479,12 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
         let (field, input) = inputs.single()?;
-        let codes = Codes::new(
-            input,
-            &state.levels,
-            state.kept.iter().map(|(_, column)| column.levels()),
-            state.omitted.iter().map(EncodedColumn::levels),
-        )?;
+        let codes = state.encode(input)?;
         let names = state
             .kept
             .iter()
             .map(|(key, _)| self.output_name(field.name(), key));
-        Ok((codes.indicators(names)?, codes))
+        Ok((codes.indicators(names.map(Some))?, codes))
     }
 }
 
@@ -541,6 +538,15 @@ impl CategoricalState {
             kept,
             omitted,
         })
+    }
+
+    fn encode(&self, input: &Column) -> PolarsResult<Codes> {
+        Codes::new(
+            input,
+            &self.levels,
+            self.kept.iter().map(|(_, column)| column.levels()),
+            self.omitted.iter().map(EncodedColumn::levels),
+        )
     }
 
     pub(crate) fn level_count(&self) -> usize {
