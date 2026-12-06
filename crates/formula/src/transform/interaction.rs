@@ -1,7 +1,7 @@
 use super::codes::Codes;
 use super::input::{argument_column_name, output_column_name};
 use super::{ArgumentCount, FactorData, TransformDefinition, TransformError};
-use crate::fit::Definition;
+use crate::fit::{Definition, Fit, FitError};
 use polars::prelude::{
     Column, DataFrame, DataType, Expr, IntoLazy, NULL, NamedFrom, PlSmallStr, PolarsResult, Series,
     col, lit, when,
@@ -45,10 +45,12 @@ impl InteractionState {
         })
     }
 
+    /// Construct products of `left` and `right` for selected `columns`
     pub(super) fn products(
         &self,
         left: &FactorData,
         right: &FactorData,
+        columns: &[bool],
     ) -> Result<DataFrame, TransformError> {
         let [left_columns, right_columns] =
             [left, right].map(|argument| argument.frame().columns());
@@ -66,6 +68,7 @@ impl InteractionState {
         let products = self
             .argument_columns()
             .enumerate()
+            .filter(|&(position, _)| columns[position])
             .map(|(position, (left, right))| {
                 let [left, right] = [left, left_columns.len() + right]
                     .map(|index| col(argument_column_name(index)));
@@ -161,6 +164,27 @@ impl TransformDefinition for InteractionDefinition {
 
     fn argument_count(&self) -> ArgumentCount {
         ArgumentCount::Exactly(2)
+    }
+}
+
+impl Fit<InteractionDefinition, InteractionState> {
+    pub(crate) fn is_mixed(&self) -> bool {
+        matches!(self.state(), Some(InteractionState::Mixed { .. }))
+    }
+
+    /// Builds the products marked in `columns`
+    pub(crate) fn build_products(
+        &self,
+        arguments: &[&FactorData],
+        columns: &[bool],
+    ) -> Result<DataFrame, FitError<TransformError>> {
+        let state = self.state().ok_or(FitError::NotFitted)?;
+        let [left, right] = arguments else {
+            unreachable!("an interaction has two arguments");
+        };
+        state
+            .products(left, right, columns)
+            .map_err(FitError::Transform)
     }
 }
 
@@ -335,7 +359,11 @@ mod tests {
         let inputs = [left, right];
         let state = InteractionDefinition.fit(&inputs).unwrap();
         let codes = InteractionDefinition.transform(&state, &inputs).unwrap();
-        (state.products(&inputs[0], &inputs[1]).unwrap(), codes)
+        let columns = vec![true; state.argument_columns().count()];
+        (
+            state.products(&inputs[0], &inputs[1], &columns).unwrap(),
+            codes,
+        )
     }
 
     #[test]
