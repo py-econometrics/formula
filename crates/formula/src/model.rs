@@ -7,9 +7,7 @@ use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
 use crate::{Formula, FormulaColumn};
 use polars::error::{PolarsError, PolarsResult};
-use polars::prelude::{
-    BooleanChunked, ChunkFull, Column, DataFrame, Expr, IntoLazy, all_horizontal, lit,
-};
+use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal, lit};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -248,7 +246,19 @@ fn validity<'a>(
         .flat_map(|expression| expression.frame().columns())
         // Columns of the same name have the same values
         .filter(|column| seen.insert(column.name()))
-        .map(|column| (column.clone(), valid_values(column)))
+        .map(|column| {
+            let selected = Expr::Column(column.name().clone());
+            let check = if column.dtype().is_float() {
+                let finite = selected
+                    .clone()
+                    .lt(lit(f64::INFINITY))
+                    .and(selected.gt(lit(f64::NEG_INFINITY)));
+                finite.fill_null(lit(false))
+            } else {
+                selected.is_not_null()
+            };
+            (column.clone(), check)
+        })
         .unzip();
     if checks.is_empty() {
         return Ok(BooleanChunked::full("is_valid".into(), true, height));
@@ -258,19 +268,6 @@ fn validity<'a>(
         .select([all_horizontal(checks)?.alias("is_valid")])
         .collect()?;
     Ok(frame.column("is_valid")?.bool()?.clone())
-}
-
-pub(crate) fn valid_values(column: &Column) -> Expr {
-    let selected = Expr::Column(column.name().clone());
-    if column.dtype().is_float() {
-        let finite = selected
-            .clone()
-            .lt(lit(f64::INFINITY))
-            .and(selected.gt(lit(f64::NEG_INFINITY)));
-        finite.fill_null(lit(false))
-    } else {
-        selected.is_not_null()
-    }
 }
 
 impl<'a> IntoIterator for &'a FittedFormulas {

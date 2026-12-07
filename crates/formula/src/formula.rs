@@ -1,5 +1,5 @@
 use crate::fit::{Definition, Fit, FitError};
-use crate::model::{FittedFormula, FittedFormulas, ModelError, valid_values};
+use crate::model::{FittedFormula, FittedFormulas, ModelError};
 use crate::parse::{
     FORMULA_SEPARATOR, PIPE_SEPARATOR, ParseResult, is_identifier_character, parse_scalar,
 };
@@ -11,9 +11,9 @@ use crate::transform::{
 };
 use crate::{SelectionError, TransformState};
 use polars::prelude::{
-    AnyValue, Column, DataFrame, DataType, Field, IntoColumn, IntoLazy, PlSmallStr, PolarsResult,
-    Scalar, all_horizontal,
+    AnyValue, Column, DataFrame, DataType, Field, IntoColumn, PlSmallStr, PolarsResult, Scalar,
 };
+use polars_arrow::bitmap::Bitmap;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -1599,25 +1599,17 @@ pub(crate) fn nullify_invalid_rows<'a>(
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
     let variables = data.select(names)?;
-    if variables.columns().iter().all(all_valid) {
-        return Ok(Cow::Borrowed(data));
-    }
-    let checks = variables
+    let valid = variables
         .columns()
         .iter()
-        .map(valid_values)
-        .collect::<Vec<_>>();
-    let checked = variables
-        .clone()
-        .lazy()
-        .select([all_horizontal(checks)?.alias("valid")])
-        .collect()?;
-    let valid = checked.column("valid")?.bool()?;
-    if valid.all() {
+        .map(valid_rows)
+        .collect::<PolarsResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .reduce(|left, right| &left & &right);
+    let Some(valid) = valid.filter(|valid| valid.unset_bits() > 0) else {
         return Ok(Cow::Borrowed(data));
-    }
-    // The checks have no nulls, so their values are the valid rows
-    let valid = valid.rechunk().downcast_as_array().values().clone();
+    };
     // A variable is valid in every valid row, so the valid rows are its validity
     let columns = variables
         .columns()
@@ -1631,23 +1623,23 @@ pub(crate) fn nullify_invalid_rows<'a>(
     Ok(Cow::Owned(DataFrame::new(data.height(), columns)?))
 }
 
-/// Whether every value of `column` is non-null and, if a 32- or 64-bit float, finite.
-fn all_valid(column: &Column) -> bool {
-    if column.null_count() > 0 {
-        return false;
+/// The rows in which `column` is non-null and, if a float, finite. `None` if that is every row.
+fn valid_rows(column: &Column) -> PolarsResult<Option<Bitmap>> {
+    let validity = column.rechunk_validity();
+    if !column.dtype().is_float() {
+        return Ok(validity);
     }
-    let series = column.as_materialized_series();
-    match series.dtype() {
-        DataType::Float32 => series.f32().is_ok_and(|values| {
-            let mut arrays = values.downcast_iter();
-            arrays.all(|array| array.values().iter().all(|value| value.is_finite()))
-        }),
-        DataType::Float64 => series.f64().is_ok_and(|values| {
-            let mut arrays = values.downcast_iter();
-            arrays.all(|array| array.values().iter().all(|value| value.is_finite()))
-        }),
-        dtype => !dtype.is_float(),
+    let values = column.cast(&DataType::Float64)?;
+    let values = values.as_materialized_series().f64()?.rechunk();
+    let values = values.downcast_as_array().values();
+    if values.iter().all(|value| value.is_finite()) {
+        return Ok(validity);
     }
+    let finite = Bitmap::from_trusted_len_iter(values.iter().map(|value| value.is_finite()));
+    Ok(Some(match validity {
+        Some(validity) => &validity & &finite,
+        None => finite,
+    }))
 }
 
 fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFactor>, ModelError> {
