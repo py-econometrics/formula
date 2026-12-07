@@ -1,5 +1,5 @@
 use crate::fit::{Definition, Fit, FitError};
-use crate::model::{FittedFormula, FittedFormulas, ModelError};
+use crate::model::{FittedFormula, FittedFormulas, ModelError, valid_values};
 use crate::parse::{
     FORMULA_SEPARATOR, PIPE_SEPARATOR, ParseResult, is_identifier_character, parse_scalar,
 };
@@ -11,8 +11,10 @@ use crate::transform::{
 };
 use crate::{SelectionError, TransformState};
 use polars::prelude::{
-    AnyValue, Column, DataFrame, DataType, Field, PlSmallStr, PolarsResult, Scalar,
+    AnyValue, Column, DataFrame, DataType, Field, IntoColumn, IntoLazy, PlSmallStr, PolarsResult,
+    Scalar, all_horizontal,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
@@ -985,12 +987,13 @@ impl Formulas {
             .flat_map(Formula::all_terms)
             .collect::<Vec<_>>();
 
+        let data = nullify_invalid_rows(&terms, data)?;
         // Fit factors once across every formula
-        let mut factors = fit_term_factors(&terms, data)?;
+        let mut factors = fit_term_factors(&terms, &data)?;
 
         let entries = lowered
             .iter()
-            .map(|formula| formula.assemble(&mut factors, data, &selection))
+            .map(|formula| formula.assemble(&mut factors, &data, &selection))
             .collect::<Result<Vec<_>, ModelError>>()?;
 
         Ok(FittedFormulas::new(entries))
@@ -1585,6 +1588,66 @@ pub(crate) fn transform_term_factors(
     data: &DataFrame,
 ) -> Result<Vec<FittedFactor>, ModelError> {
     transform_factors(&schedule_factors(terms, false), data)
+}
+
+pub(crate) fn nullify_invalid_rows<'a>(
+    terms: &[&Term],
+    data: &'a DataFrame,
+) -> Result<Cow<'a, DataFrame>, TransformError> {
+    let names = schedule_factors(terms, false)
+        .iter()
+        .filter_map(|factor| factor.column().map(PlSmallStr::from))
+        .collect::<BTreeSet<_>>();
+    let variables = data.select(names)?;
+    if variables.columns().iter().all(all_valid) {
+        return Ok(Cow::Borrowed(data));
+    }
+    let checks = variables
+        .columns()
+        .iter()
+        .map(valid_values)
+        .collect::<Vec<_>>();
+    let checked = variables
+        .clone()
+        .lazy()
+        .select([all_horizontal(checks)?.alias("valid")])
+        .collect()?;
+    let valid = checked.column("valid")?.bool()?;
+    if valid.all() {
+        return Ok(Cow::Borrowed(data));
+    }
+    // The checks have no nulls, so their values are the valid rows
+    let valid = valid.rechunk().downcast_as_array().values().clone();
+    // A variable is valid in every valid row, so the valid rows are its validity
+    let columns = variables
+        .columns()
+        .iter()
+        .map(|column| {
+            let series = column.as_materialized_series();
+            series.with_validity(Some(valid.clone())).into_column()
+        })
+        .collect();
+
+    Ok(Cow::Owned(DataFrame::new(data.height(), columns)?))
+}
+
+/// Whether every value of `column` is non-null and, if a 32- or 64-bit float, finite.
+fn all_valid(column: &Column) -> bool {
+    if column.null_count() > 0 {
+        return false;
+    }
+    let series = column.as_materialized_series();
+    match series.dtype() {
+        DataType::Float32 => series.f32().is_ok_and(|values| {
+            let mut arrays = values.downcast_iter();
+            arrays.all(|array| array.values().iter().all(|value| value.is_finite()))
+        }),
+        DataType::Float64 => series.f64().is_ok_and(|values| {
+            let mut arrays = values.downcast_iter();
+            arrays.all(|array| array.values().iter().all(|value| value.is_finite()))
+        }),
+        dtype => !dtype.is_float(),
+    }
 }
 
 fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFactor>, ModelError> {
@@ -3804,7 +3867,10 @@ mod tests {
                     &["1", "v", INTERACTION],
                 ),
             ];
-            let mut expected_columns = data.clone();
+            // Every variable is null in the row with a null `g`
+            let mut expected_columns = data
+                .take(&polars::prelude::IdxCa::from_iter([Some(0), Some(1), None]))
+                .unwrap();
             expected_columns
                 .with_column(Column::new("1".into(), [1.0; 3]))
                 .unwrap();
@@ -3827,7 +3893,7 @@ mod tests {
                 );
                 assert!(
                     model.expression(Role::Dependent).unwrap().frame()[0]
-                        .equals_missing(data.column(response).unwrap())
+                        .equals_missing(expected_columns.column(response).unwrap())
                 );
                 let frame = model.expression(Role::Independent).unwrap().frame();
                 assert_eq!(frame.get_column_names(), names);
