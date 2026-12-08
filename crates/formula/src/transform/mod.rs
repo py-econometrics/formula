@@ -32,7 +32,8 @@ pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
 use crate::transform::state::ExportState;
 use polars::error::PolarsError;
-use polars::prelude::{Column, DataFrame, PlSmallStr, PolarsResult, Scalar};
+use polars::prelude::{Column, DataFrame, IntoColumn, PlSmallStr, PolarsResult, Scalar};
+use polars_arrow::bitmap::Bitmap;
 
 fn call_name<'a>(name: &str, arguments: impl IntoIterator<Item = &'a str>) -> PlSmallStr {
     let arguments = arguments.into_iter().collect::<Vec<_>>().join(", ");
@@ -95,6 +96,31 @@ impl FactorData {
     pub(crate) fn set_frame(&mut self, frame: DataFrame) {
         self.frame = Some(frame);
     }
+
+    pub(crate) fn nullify_rows(&mut self, valid: &Bitmap) -> PolarsResult<()> {
+        if let Some(codes) = &mut self.codes {
+            codes.codes = nullify_rows(&codes.codes, valid);
+        }
+        if let Some(frame) = &self.frame {
+            let height = frame.height();
+            let columns = frame
+                .columns()
+                .iter()
+                .map(|column| nullify_rows(column, valid))
+                .collect();
+            self.frame = Some(DataFrame::new(height, columns)?);
+        }
+        Ok(())
+    }
+}
+
+fn nullify_rows(column: &Column, valid: &Bitmap) -> Column {
+    let series = column.as_materialized_series();
+    let validity = match series.rechunk_validity() {
+        Some(validity) => &validity & valid,
+        None => valid.clone(),
+    };
+    series.with_validity(Some(validity)).into_column()
 }
 
 /// The indicator columns of every kept code, named by position
