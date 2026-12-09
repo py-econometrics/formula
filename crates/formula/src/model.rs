@@ -1,7 +1,7 @@
 use crate::fit::FitError;
 use crate::formula::{
-    FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, parse_one,
-    transform_term_factors,
+    FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, nullify_invalid_rows,
+    parse_one, transform_term_factors,
 };
 use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
@@ -94,9 +94,10 @@ impl FittedFormula {
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms = self.all_terms();
-        let mut factors = transform_term_factors(&terms, data)?;
+        let data = nullify_invalid_rows(&terms, data)?;
+        let mut factors = transform_term_factors(&terms, &data)?;
 
-        self.assemble(&mut factors, data)
+        self.assemble(&mut factors, &data)
     }
 
     pub(crate) fn expression(&self, role: Role) -> Option<&FittedExpression> {
@@ -199,11 +200,12 @@ impl FittedFormulas {
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms: Vec<&Term> = self.iter().flat_map(FittedFormula::all_terms).collect();
-        let mut factors = transform_term_factors(&terms, data)?;
+        let data = nullify_invalid_rows(&terms, data)?;
+        let mut factors = transform_term_factors(&terms, &data)?;
 
         let entries = self
             .iter()
-            .map(|model| model.assemble(&mut factors, data))
+            .map(|model| model.assemble(&mut factors, &data))
             .collect::<Result<Vec<_>, ModelError>>()?;
 
         Ok(Self { entries })
@@ -426,17 +428,18 @@ mod tests {
             );
             let effects = model.expression(Role::FixedEffect).unwrap().frame();
             assert_eq!(effects.shape(), (3, 3));
+            // The rows with a null slope are null in every column
             assert_eq!(
                 effects[0].u32().unwrap().iter().collect::<Vec<_>>(),
-                [Some(0), Some(1), Some(2)],
+                [Some(0), None, None],
             );
             assert_eq!(
                 effects[1].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(2.0), None, Some(4.0)],
+                [Some(2.0), None, None],
             );
             assert_eq!(
                 effects[2].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(0.5), Some(1.0), None],
+                [Some(0.5), None, None],
             );
 
             let predicted = model.transform(&data.head(Some(0))).unwrap();
@@ -1712,8 +1715,8 @@ mod tests {
             assert_eq!(mask(model.is_valid().unwrap()), expected);
             assert_eq!(model.frame().unwrap().height(), data.height());
 
+            // Every variable is null in a row with an invalid input in any role
             let independent = model.select(&[Role::Independent]).unwrap();
-            let expected = [true, true, false, false, true, true].map(Some);
             assert_eq!(mask(independent.is_valid().unwrap()), expected);
 
             let prediction = data.slice(2, 2);
@@ -1736,6 +1739,100 @@ mod tests {
                 .fit(&data, ColumnSelection::FullRank)
                 .unwrap();
             assert!(matches!(empty.is_valid(), Err(PolarsError::NoData(_))));
+        }
+
+        #[test]
+        fn unused_columns_leave_rows_valid() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "x" => [4.0, 5.0, 6.0],
+                "w" => [Some(7.0), None, Some(f64::NAN)],
+            )
+            .unwrap();
+            let models = crate::parse("y ~ x")
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .unwrap();
+            let model = models.iter().next().unwrap();
+            // No formula reads `w`, so its null and NaN null no row
+            let expected = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "1" => [1.0; 3],
+                "x" => [4.0, 5.0, 6.0],
+            )
+            .unwrap();
+            assert!(model.frame().unwrap().equals_missing(&expected));
+            let transformed = model.transform(&data).unwrap();
+            assert!(transformed.frame().unwrap().equals_missing(&expected));
+        }
+
+        #[test]
+        fn formulas_fitted_together_share_their_invalid_rows() {
+            let data = data();
+            for models in [
+                crate::parse("y ~ sw(log(x), z)").unwrap(),
+                crate::parse_many(["y ~ log(x)", "y ~ z"]).unwrap(),
+            ] {
+                let models = models.fit(&data, ColumnSelection::FullRank).unwrap();
+                let model = models.iter().next().unwrap();
+                // The NaN `z` of the other formula invalidates the third row
+                let expected = [true, false, false, false, true, true].map(Some);
+                assert_eq!(mask(model.is_valid().unwrap()), expected);
+
+                // Transformed alone, the model reads only its own variables
+                let transformed = model.transform(&data).unwrap();
+                let expected = [true, false, true, false, true, true].map(Some);
+                assert_eq!(mask(transformed.is_valid().unwrap()), expected);
+            }
+        }
+
+        #[test]
+        fn rows_with_an_invalid_input_are_invalid() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "s" => [Some("a"), Some("a"), None],
+            )
+            .unwrap();
+            let models = crate::parse("y ~ s")
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .unwrap();
+            let model = models.iter().next().unwrap();
+
+            // `s` has one level, so `C(s)` has no columns, and the null `s` nulls `y`
+            let expected = polars::df!(
+                "y" => [Some(1.0), Some(2.0), None],
+                "1" => [1.0; 3],
+            )
+            .unwrap();
+            assert!(model.frame().unwrap().equals_missing(&expected));
+            assert_eq!(
+                mask(model.is_valid().unwrap()),
+                [true, true, false].map(Some)
+            );
+            let transformed = model.transform(&data).unwrap();
+            assert!(transformed.frame().unwrap().equals_missing(&expected));
+        }
+
+        #[test]
+        fn rows_with_an_invalid_input_are_left_out_of_fitting() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+                "g" => ["a", "b", "b", "c", "c", "b"],
+                "x" => [None, Some(1.0), Some(2.0), Some(3.0), Some(4.0), Some(5.0)],
+            )
+            .unwrap();
+            let models = crate::parse("y ~ C(g) + x")
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .unwrap();
+            let model = models.iter().next().unwrap();
+
+            // `a` occurs only in the row with a null `x`, so `C(g)` omits `b` instead
+            let names = model.frame().unwrap().get_column_names_owned();
+            assert_eq!(names, ["y", "1", "C(g)[`c`]", "x"]);
+            let expected = [false, true, true, true, true, true].map(Some);
+            assert_eq!(mask(model.is_valid().unwrap()), expected);
         }
     }
 }

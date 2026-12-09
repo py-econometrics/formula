@@ -13,11 +13,21 @@ def data() -> polars.DataFrame:
     return polars.DataFrame(
         {
             "y": [1.0, 2.0, 3.0],
-            "x": [4.0, None, 6.0],
+            "x": [4.0, 5.0, 6.0],
             "z": [7.0, 8.0, 9.0],
             "firm": ["a", "b", "a"],
         }
     )
+
+
+def with_null_x(data: polars.DataFrame) -> polars.DataFrame:
+    """`data` with a null `x` in its second row"""
+    return data.with_columns(polars.Series("x", [4.0, None, 6.0]))
+
+
+def nulled(data: polars.DataFrame) -> polars.DataFrame:
+    """`data` with every column null in the rows with a null `x`"""
+    return data.select(polars.when(polars.col("x").is_not_null()).then(polars.all()))
 
 
 @pytest.mark.parametrize(
@@ -86,12 +96,13 @@ def test_empty_unfitted_formulas_are_an_empty_collection():
 
 
 def test_role_frames_preserve_rows_and_nulls(data):
+    data = with_null_x(data)
     model = formula.parse("y ~ x | firm").fit(data)[0]
 
     dependent = model.select(formula.Role.Dependent).frame()
     independent = model.select(formula.Role.Independent).frame()
-    assert_frame_equal(dependent, data.select("y"))
-    assert_frame_equal(independent, data.select("x"))
+    assert_frame_equal(dependent, nulled(data).select("y"))
+    assert_frame_equal(independent, nulled(data).select("x"))
     fixed_effects = model.select(formula.Role.FixedEffect).frame()
     assert fixed_effects.shape == (data.height, 1)
     assert fixed_effects.schema == {
@@ -99,10 +110,10 @@ def test_role_frames_preserve_rows_and_nulls(data):
     }
 
     frame = model.frame()
-    assert_frame_equal(frame, data.select("y", "x").hstack(fixed_effects))
+    assert_frame_equal(frame, nulled(data).select("y", "x").hstack(fixed_effects))
     assert_frame_equal(
         model.select([formula.Role.Dependent, formula.Role.FixedEffect]).frame(),
-        data.select("y").hstack(fixed_effects),
+        nulled(data).select("y").hstack(fixed_effects),
     )
     keep = frame.select(polars.all_horizontal(polars.all().is_not_null())).to_series()
     assert keep.to_list() == [True, False, True]
@@ -121,6 +132,16 @@ def test_combined_frame_preserves_input_height_on_fitting_and_transformation(
         fitted.transform(input_data),
     ):
         assert_frame_equal(model.frame(), input_data.select("y", "x"))
+
+
+def test_rows_with_an_invalid_input_are_null_in_every_variable(data):
+    data = with_null_x(data)
+    model = formula.parse("y ~ x + z - 1").fit(data)[0]
+    expected = nulled(data).select("y", "x", "z")
+
+    assert_frame_equal(model.frame(), expected)
+    assert_frame_equal(model.transform(data).frame(), expected)
+    assert model.is_valid().to_list() == [True, False, True]
 
 
 def test_is_valid_marks_rows_without_dropping_them():
@@ -423,7 +444,7 @@ def test_varying_slope_selection_exports_typed_prediction_columns(data):
                 [4.0, 5.0, None], dtype=polars.Float64
             ),
             "G(firm, time, exposure)[loading:2]": polars.Series(
-                [2.0, 2.5, 3.0], dtype=polars.Float64
+                [2.0, 2.5, None], dtype=polars.Float64
             ),
         }
     )
@@ -511,7 +532,9 @@ def test_fixed_effect_data_tracks_prediction_rows(specification):
     )
     for data in (prediction, prediction.head(0)):
         (effect,) = model.transform(data).fixed_effects
-        assert effect.codes.to_list() == [1, None, 0][: data.height]
+        # A slope reads `x`, which is null in the last row
+        last = 0 if specification == "group" else None
+        assert effect.codes.to_list() == [1, None, last][: data.height]
         assert effect.codes.dtype == polars.UInt32
         assert effect.intercept is ("[[" not in specification)
         if specification == "group":
