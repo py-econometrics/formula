@@ -1742,6 +1742,51 @@ mod tests {
         }
 
         #[test]
+        fn unused_columns_leave_rows_valid() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "x" => [4.0, 5.0, 6.0],
+                "w" => [Some(7.0), None, Some(f64::NAN)],
+            )
+            .unwrap();
+            let models = crate::parse("y ~ x")
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .unwrap();
+            let model = models.iter().next().unwrap();
+            // No formula reads `w`, so its null and NaN null no row
+            let expected = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "1" => [1.0; 3],
+                "x" => [4.0, 5.0, 6.0],
+            )
+            .unwrap();
+            assert!(model.frame().unwrap().equals_missing(&expected));
+            let transformed = model.transform(&data).unwrap();
+            assert!(transformed.frame().unwrap().equals_missing(&expected));
+        }
+
+        #[test]
+        fn formulas_fitted_together_share_their_invalid_rows() {
+            let data = data();
+            for models in [
+                crate::parse("y ~ sw(log(x), z)").unwrap(),
+                crate::parse_many(["y ~ log(x)", "y ~ z"]).unwrap(),
+            ] {
+                let models = models.fit(&data, ColumnSelection::FullRank).unwrap();
+                let model = models.iter().next().unwrap();
+                // The NaN `z` of the other formula invalidates the third row
+                let expected = [true, false, false, false, true, true].map(Some);
+                assert_eq!(mask(model.is_valid().unwrap()), expected);
+
+                // Transformed alone, the model reads only its own variables
+                let transformed = model.transform(&data).unwrap();
+                let expected = [true, false, true, false, true, true].map(Some);
+                assert_eq!(mask(transformed.is_valid().unwrap()), expected);
+            }
+        }
+
+        #[test]
         fn rows_with_an_invalid_input_are_invalid() {
             let data = polars::df!(
                 "y" => [1.0, 2.0, 3.0],
