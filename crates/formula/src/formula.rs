@@ -987,7 +987,7 @@ impl Formulas {
             .flat_map(Formula::all_terms)
             .collect::<Vec<_>>();
 
-        let data = nullify_invalid_rows(&terms, data)?;
+        let data = nullify_invalid_variable_rows(&terms, data)?;
         // Fit factors once across every formula
         let mut factors = fit_term_factors(&terms, &data)?;
 
@@ -1546,7 +1546,11 @@ fn transform_factors(
                 (Vec::new(), FactorData::unbuilt(None, 1))
             }
         };
-        let fitted = FittedFactor::new(Arc::clone(factor), &arguments, output)?;
+        let mut fitted = FittedFactor::new(Arc::clone(factor), &arguments, output)?;
+        // Build a variable eagerly for validity mask
+        if matches!(factor.kind, FactorKind::Variable(_)) {
+            fitted.build(&transformed, data, &[true])?;
+        }
         transformed.push(fitted);
     }
     Ok(transformed)
@@ -1582,35 +1586,43 @@ fn schedule_factors(terms: &[&Term], fitting: bool) -> Vec<Arc<Factor>> {
     scheduled
 }
 
-/// Schedules the fitted factors of `terms` and transform on `data`
 pub(crate) fn transform_term_factors(
     terms: &[&Term],
     data: &DataFrame,
 ) -> Result<Vec<FittedFactor>, ModelError> {
-    transform_factors(&schedule_factors(terms, false), data)
+    let mut factors = transform_factors(&schedule_factors(terms, false), data)?;
+    let (_, valid_inputs) = valid_variable_rows(terms, data).map_err(TransformError::from)?;
+    let valid_codes = factors
+        .iter()
+        .filter_map(|factor| factor.output.codes())
+        .filter_map(|codes| codes.codes().rechunk_validity());
+    let validity_mask = valid_inputs
+        .into_iter()
+        .chain(valid_codes)
+        .reduce(|left, right| &left & &right)
+        .filter(|valid| valid.unset_bits() > 0);
+    let Some(valid) = validity_mask else {
+        // If there's no validity mask, all rows are valid
+        return Ok(factors);
+    };
+    for factor in &mut factors {
+        factor
+            .output
+            .nullify_rows(&valid)
+            .map_err(TransformError::from)?;
+    }
+
+    Ok(factors)
 }
 
-pub(crate) fn nullify_invalid_rows<'a>(
+pub(crate) fn nullify_invalid_variable_rows<'a>(
     terms: &[&Term],
     data: &'a DataFrame,
 ) -> Result<Cow<'a, DataFrame>, TransformError> {
-    let names = schedule_factors(terms, false)
-        .iter()
-        .filter_map(|factor| factor.column().map(PlSmallStr::from))
-        .collect::<BTreeSet<_>>();
-    let variables = data.select(names)?;
-    let valid = variables
-        .columns()
-        .iter()
-        .map(valid_rows)
-        .collect::<PolarsResult<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .reduce(|left, right| &left & &right);
-    let Some(valid) = valid.filter(|valid| valid.unset_bits() > 0) else {
+    let (variables, validity_mask) = valid_variable_rows(terms, data)?;
+    let Some(valid) = validity_mask else {
         return Ok(Cow::Borrowed(data));
     };
-    // A variable is valid in every valid row, so the valid rows are its validity
     let columns = variables
         .columns()
         .iter()
@@ -1621,6 +1633,28 @@ pub(crate) fn nullify_invalid_rows<'a>(
         .collect();
 
     Ok(Cow::Owned(DataFrame::new(data.height(), columns)?))
+}
+
+fn valid_variable_rows(
+    terms: &[&Term],
+    data: &DataFrame,
+) -> PolarsResult<(DataFrame, Option<Bitmap>)> {
+    let names = schedule_factors(terms, false)
+        .iter()
+        .filter_map(|factor| factor.column().map(PlSmallStr::from))
+        .collect::<BTreeSet<_>>();
+    let variables = data.select(names)?;
+    let validity_mask = variables
+        .columns()
+        .iter()
+        .map(valid_rows)
+        .collect::<PolarsResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .reduce(|left, right| &left & &right)
+        .filter(|valid| valid.unset_bits() > 0);
+
+    Ok((variables, validity_mask))
 }
 
 /// The rows in which `column` is non-null and, if a float, finite. `None` if that is every row.

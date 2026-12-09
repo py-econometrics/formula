@@ -1,7 +1,7 @@
 use crate::fit::FitError;
 use crate::formula::{
-    FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, nullify_invalid_rows,
-    parse_one, transform_term_factors,
+    FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, parse_one,
+    transform_term_factors,
 };
 use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
@@ -94,10 +94,9 @@ impl FittedFormula {
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms = self.all_terms();
-        let data = nullify_invalid_rows(&terms, data)?;
-        let mut factors = transform_term_factors(&terms, &data)?;
+        let mut factors = transform_term_factors(&terms, data)?;
 
-        self.assemble(&mut factors, &data)
+        self.assemble(&mut factors, data)
     }
 
     pub(crate) fn expression(&self, role: Role) -> Option<&FittedExpression> {
@@ -200,12 +199,11 @@ impl FittedFormulas {
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms: Vec<&Term> = self.iter().flat_map(FittedFormula::all_terms).collect();
-        let data = nullify_invalid_rows(&terms, data)?;
-        let mut factors = transform_term_factors(&terms, &data)?;
+        let mut factors = transform_term_factors(&terms, data)?;
 
         let entries = self
             .iter()
-            .map(|model| model.assemble(&mut factors, &data))
+            .map(|model| model.assemble(&mut factors, data))
             .collect::<Result<Vec<_>, ModelError>>()?;
 
         Ok(Self { entries })
@@ -1833,6 +1831,77 @@ mod tests {
             assert_eq!(names, ["y", "1", "C(g)[`c`]", "x"]);
             let expected = [false, true, true, true, true, true].map(Some);
             assert_eq!(mask(model.is_valid().unwrap()), expected);
+        }
+
+        #[test]
+        fn levels_only_in_invalid_rows_are_unseen() {
+            let training = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "x" => [Some(4.0), None, Some(6.0)],
+                "g" => ["a", "b", "a"],
+            )
+            .unwrap();
+            let models = crate::parse("y ~ x + g")
+                .unwrap()
+                .fit(&training, ColumnSelection::FullRank)
+                .unwrap();
+            let model = models.iter().next().unwrap();
+            // `b` occurs only in the row with a null `x`, so `g` has one level and no columns
+            let names = model.frame().unwrap().get_column_names_owned();
+            assert_eq!(names, ["y", "1", "x"]);
+
+            let prediction = polars::df!(
+                "y" => [1.0, 2.0],
+                "x" => [4.0, 5.0],
+                "g" => ["a", "b"],
+            )
+            .unwrap();
+            let transformed = model.transform(&prediction).unwrap();
+            assert_eq!(
+                mask(transformed.is_valid().unwrap()),
+                [true, false].map(Some)
+            );
+            let expected = polars::df!(
+                "y" => [Some(1.0), None],
+                "1" => [1.0; 2],
+                "x" => [Some(4.0), None],
+            )
+            .unwrap();
+            assert!(transformed.frame().unwrap().equals_missing(&expected));
+        }
+
+        #[test]
+        fn unobserved_levels_are_invalid_without_columns() {
+            let training = polars::df!(
+                "y" => [1.0, 2.0, 3.0, 4.0],
+                "s" => ["c", "c", "c", "c"],
+                "t" => ["u", "v", "u", "v"],
+            )
+            .unwrap();
+            // The second row has the unobserved level `d` of `s`
+            let prediction = polars::df!(
+                "y" => [1.0, 2.0],
+                "s" => ["c", "d"],
+                "t" => ["u", "u"],
+            )
+            .unwrap();
+            // `s` has one level, so the columns of `s` duplicate `1`, and those of `s:t` are
+            // spanned by `1` and `t`
+            for (source, columns) in [
+                ("y ~ s", &["y", "1"][..]),
+                ("y ~ t + s:t", &["y", "1", "C(t)[`v`]"][..]),
+            ] {
+                let models = crate::parse(source)
+                    .unwrap()
+                    .fit(&training, ColumnSelection::FullRank)
+                    .unwrap();
+                let model = models.iter().next().unwrap();
+                let names = model.frame().unwrap().get_column_names_owned();
+                assert_eq!(names, columns, "{source}");
+                let transformed = model.transform(&prediction).unwrap();
+                let expected = [true, false].map(Some);
+                assert_eq!(mask(transformed.is_valid().unwrap()), expected, "{source}");
+            }
         }
     }
 }
