@@ -32,13 +32,35 @@ pub(super) fn tuple_codes(frame: &DataFrame) -> PolarsResult<DataFrame> {
 }
 
 pub(super) fn map_codes(frame: &DataFrame, mapping: &DataFrame) -> PolarsResult<Column> {
+    // A join is slower when a column contains nulls; join on columns without nulls and use
+    // the validity mask to nullify later which works because it's an n:1 left join
+    let validity = frame
+        .columns()
+        .iter()
+        .filter_map(Column::rechunk_validity)
+        .reduce(|left, right| &left & &right);
+    let frame = match validity {
+        None => frame.clone(),
+        Some(_) => {
+            let columns = frame
+                .columns()
+                .iter()
+                .map(|column| {
+                    column
+                        .as_materialized_series()
+                        .with_validity(None)
+                        .into_column()
+                })
+                .collect();
+            DataFrame::new(frame.height(), columns)?
+        }
+    };
     let keys = frame
         .columns()
         .iter()
         .map(|column| col(column.name().clone()))
         .collect::<Vec<_>>();
     let codes = frame
-        .clone()
         .lazy()
         .join_builder()
         .with(mapping.clone().lazy())
@@ -49,7 +71,19 @@ pub(super) fn map_codes(frame: &DataFrame, mapping: &DataFrame) -> PolarsResult<
         .finish()
         .select([col(CODE_COLUMN)])
         .collect()?;
-    Ok(codes.column(CODE_COLUMN)?.clone())
+    let codes = codes.column(CODE_COLUMN)?;
+    let Some(validity) = validity else {
+        return Ok(codes.clone());
+    };
+    // A code is also null where the join found no level
+    let validity = match codes.rechunk_validity() {
+        Some(found) => &found & &validity,
+        None => validity,
+    };
+    Ok(codes
+        .as_materialized_series()
+        .with_validity(Some(validity))
+        .into_column())
 }
 
 /// The position of the column among `columns` that holds each of `level_count` levels
@@ -209,6 +243,7 @@ impl Codes {
 mod tests {
     use super::*;
     use polars::prelude::NamedFrom;
+    use polars_arrow::bitmap::Bitmap;
 
     #[test]
     fn indicators_mark_kept_codes_and_leave_omitted_codes_false() {
@@ -233,6 +268,20 @@ mod tests {
         let selected = codes.indicators([None, Some("b".into())]).unwrap();
         assert!(selected.equals_missing(&expected.select(["b"]).unwrap()));
         assert_eq!(codes.indicators([None, None]).unwrap().shape(), (4, 0));
+    }
+
+    #[test]
+    fn map_codes_are_null_where_a_key_is_null() {
+        let mapping = polars::df!("x" => [1_i64, 2, 3], CODE_COLUMN => [0_u32, 1, 2]).unwrap();
+        // `x` is null in the second and fourth rows, where the values under the nulls are levels, and
+        // the fifth row's 4 isn't a level
+        let x = Series::new("x".into(), [1_i64, 2, 3, 3, 4])
+            .with_validity(Some(Bitmap::from([true, false, true, false, true])));
+        let codes = map_codes(&x.into_frame(), &mapping).unwrap();
+        assert_eq!(
+            codes.u32().unwrap().iter().collect::<Vec<_>>(),
+            [Some(0), None, Some(2), None, None]
+        );
     }
 
     #[test]
