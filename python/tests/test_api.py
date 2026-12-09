@@ -13,16 +13,20 @@ def data() -> polars.DataFrame:
     return polars.DataFrame(
         {
             "y": [1.0, 2.0, 3.0],
-            "x": [4.0, None, 6.0],
+            "x": [4.0, 5.0, 6.0],
             "z": [7.0, 8.0, 9.0],
             "firm": ["a", "b", "a"],
         }
     )
 
 
-@pytest.fixture
-def nulled_data(data) -> polars.DataFrame:
-    """`data` with every column null in the row with a null `x`"""
+def with_null_x(data: polars.DataFrame) -> polars.DataFrame:
+    """`data` with a null `x` in its second row"""
+    return data.with_columns(polars.Series("x", [4.0, None, 6.0]))
+
+
+def nulled(data: polars.DataFrame) -> polars.DataFrame:
+    """`data` with every column null in the rows with a null `x`"""
     return data.select(polars.when(polars.col("x").is_not_null()).then(polars.all()))
 
 
@@ -35,14 +39,14 @@ def nulled_data(data) -> polars.DataFrame:
         ([], []),
     ],
 )
-def test_parse_and_fit(formulas, expected_columns, data, nulled_data):
+def test_parse_and_fit(formulas, expected_columns, data):
     specification = formula.parse(formulas)
     models = specification.fit(data)
 
     assert len(models) == len(expected_columns)
     for index, column in enumerate(expected_columns):
         frame = models[index].select(formula.Role.Independent).frame()
-        assert_frame_equal(frame, nulled_data.select(column))
+        assert_frame_equal(frame, data.select(column))
 
 
 def test_unfitted_formulas_support_indexing_and_iteration():
@@ -91,13 +95,14 @@ def test_empty_unfitted_formulas_are_an_empty_collection():
         formulas["y ~ x"]
 
 
-def test_role_frames_preserve_rows_and_nulls(data, nulled_data):
+def test_role_frames_preserve_rows_and_nulls(data):
+    data = with_null_x(data)
     model = formula.parse("y ~ x | firm").fit(data)[0]
 
     dependent = model.select(formula.Role.Dependent).frame()
     independent = model.select(formula.Role.Independent).frame()
-    assert_frame_equal(dependent, nulled_data.select("y"))
-    assert_frame_equal(independent, nulled_data.select("x"))
+    assert_frame_equal(dependent, nulled(data).select("y"))
+    assert_frame_equal(independent, nulled(data).select("x"))
     fixed_effects = model.select(formula.Role.FixedEffect).frame()
     assert fixed_effects.shape == (data.height, 1)
     assert fixed_effects.schema == {
@@ -105,10 +110,10 @@ def test_role_frames_preserve_rows_and_nulls(data, nulled_data):
     }
 
     frame = model.frame()
-    assert_frame_equal(frame, nulled_data.select("y", "x").hstack(fixed_effects))
+    assert_frame_equal(frame, nulled(data).select("y", "x").hstack(fixed_effects))
     assert_frame_equal(
         model.select([formula.Role.Dependent, formula.Role.FixedEffect]).frame(),
-        nulled_data.select("y").hstack(fixed_effects),
+        nulled(data).select("y").hstack(fixed_effects),
     )
     keep = frame.select(polars.all_horizontal(polars.all().is_not_null())).to_series()
     assert keep.to_list() == [True, False, True]
@@ -117,7 +122,7 @@ def test_role_frames_preserve_rows_and_nulls(data, nulled_data):
 
 @pytest.mark.parametrize("height", [0, 1, 3])
 def test_combined_frame_preserves_input_height_on_fitting_and_transformation(
-    data, nulled_data, height
+    data, height
 ):
     specification = formula.parse("y ~ x - 1")
     input_data = data.head(height)
@@ -126,7 +131,17 @@ def test_combined_frame_preserves_input_height_on_fitting_and_transformation(
         specification.fit(input_data)[0],
         fitted.transform(input_data),
     ):
-        assert_frame_equal(model.frame(), nulled_data.head(height).select("y", "x"))
+        assert_frame_equal(model.frame(), input_data.select("y", "x"))
+
+
+def test_rows_with_an_invalid_input_are_null_in_every_variable(data):
+    data = with_null_x(data)
+    model = formula.parse("y ~ x + z - 1").fit(data)[0]
+    expected = nulled(data).select("y", "x", "z")
+
+    assert_frame_equal(model.frame(), expected)
+    assert_frame_equal(model.transform(data).frame(), expected)
+    assert model.is_valid().to_list() == [True, False, True]
 
 
 def test_is_valid_marks_rows_without_dropping_them():
@@ -142,19 +157,19 @@ def test_is_valid_marks_rows_without_dropping_them():
         models[0].children(formula.Role.Independent).is_valid()
 
 
-def test_model_indexing(data, nulled_data):
+def test_model_indexing(data):
     models = formula.parse(["y ~ x - 1", "y ~ z - 1"]).fit(data)
 
     by_formula = models["y ~ x - 1"]
     assert by_formula.formula == models[0].formula == "y ~ x - 1"
     assert models[" y~x -1 "].formula == by_formula.formula
     independent = by_formula.select(formula.Role.Independent).frame()
-    assert_frame_equal(independent, nulled_data.select("x"))
+    assert_frame_equal(independent, data.select("x"))
 
     first = models[-2].select(formula.Role.Independent).frame()
     last = models[-1].select(formula.Role.Independent).frame()
-    assert_frame_equal(first, nulled_data.select("x"))
-    assert_frame_equal(last, nulled_data.select("z"))
+    assert_frame_equal(first, data.select("x"))
+    assert_frame_equal(last, data.select("z"))
     for index in (2, -3):
         with pytest.raises(IndexError, match="model index out of range"):
             models[index]
@@ -188,14 +203,14 @@ def test_expanded_models_can_be_looked_up_by_their_formula(source, data):
         assert_frame_equal(actual, expected)
 
 
-def test_model_owns_its_data_and_returns_independent_frames(data, nulled_data):
+def test_model_owns_its_data_and_returns_independent_frames(data):
     model = formula.parse("y ~ x - 1").fit(data)[0]
     frame = model.frame()
     frame.replace_column(1, polars.Series("x", [99.0, 99.0, 99.0]))
 
-    assert_frame_equal(model.frame(), nulled_data.select("y", "x"))
+    assert_frame_equal(model.frame(), data.select("y", "x"))
     original = model.select(formula.Role.Independent).frame()
-    assert_frame_equal(original, nulled_data.select("x"))
+    assert_frame_equal(original, data.select("x"))
 
 
 @pytest.mark.parametrize(
@@ -235,7 +250,7 @@ def test_model_transform_reuses_fitted_categories(data, as_child):
     )
 
 
-def test_children_preserve_role_attachment_order_and_navigation(data, nulled_data):
+def test_children_preserve_role_attachment_order_and_navigation(data):
     models = formula.parse(
         "[z ~ x - 1] ~ x + [x ~ z + [z ~ x - 1] - 1] + [z ~ x - 1] - 1"
     ).fit(data)
@@ -243,13 +258,13 @@ def test_children_preserve_role_attachment_order_and_navigation(data, nulled_dat
     children = model.children(formula.Role.Independent)
     assert len(children) == 2
     assert_frame_equal(
-        children[0].select(formula.Role.Dependent).frame(), nulled_data.select("x")
+        children[0].select(formula.Role.Dependent).frame(), data.select("x")
     )
     assert_frame_equal(
-        children[1].select(formula.Role.Dependent).frame(), nulled_data.select("z")
+        children[1].select(formula.Role.Dependent).frame(), data.select("z")
     )
     grandchild = children[0].children(formula.Role.Independent)[0]
-    assert_frame_equal(grandchild.frame(), nulled_data.select("z", "x"))
+    assert_frame_equal(grandchild.frame(), data.select("z", "x"))
     empty = children[1].children(formula.Role.Independent)
     assert len(empty) == 0
     with pytest.raises(IndexError):
@@ -270,8 +285,7 @@ def test_children_preserve_role_attachment_order_and_navigation(data, nulled_dat
     dependent = model.select(formula.Role.Dependent)
     assert dependent.frame().width == 0
     assert_frame_equal(
-        dependent.children(formula.Role.Dependent)[0].frame(),
-        nulled_data.select("z", "x"),
+        dependent.children(formula.Role.Dependent)[0].frame(), data.select("z", "x")
     )
     for target, missing in [
         (model, formula.Role.FixedEffect),
@@ -281,7 +295,7 @@ def test_children_preserve_role_attachment_order_and_navigation(data, nulled_dat
         with pytest.raises(KeyError, match="does not contain role"):
             target.children(missing)
     # Transforming either entry point yields children backed by the new data.
-    prediction = data.slice(2, 1)
+    prediction = data.slice(1, 1)
     for transformed in (model.transform(prediction), models.transform(prediction)[0]):
         output = transformed.children(formula.Role.Independent)
         assert_frame_equal(
@@ -295,7 +309,7 @@ def test_children_preserve_role_attachment_order_and_navigation(data, nulled_dat
     selected = children.select(formula.Role.Dependent)
     applied_children = children.transform(prediction)
     for index, column in enumerate(["x", "z"]):
-        assert_frame_equal(selected[index].frame(), nulled_data.select(column))
+        assert_frame_equal(selected[index].frame(), data.select(column))
         assert_frame_equal(
             applied_children[index].select(formula.Role.Dependent).frame(),
             prediction.select(column),
@@ -362,16 +376,14 @@ def test_rust_errors_become_python_exceptions(data):
 
 
 @pytest.mark.parametrize("keyword_role", [False, True])
-def test_select_terms_returns_an_independent_fitted_formula(
-    data, nulled_data, keyword_role
-):
+def test_select_terms_returns_an_independent_fitted_formula(data, keyword_role):
     model = formula.parse("y ~ x + z").fit(data)[0]
     if keyword_role:
         selected = model.select_terms("z", role=formula.Role.Independent)
     else:
         selected = model.select_terms("z", formula.Role.Independent)
     del model
-    assert_frame_equal(selected.frame(), nulled_data.select("z"))
+    assert_frame_equal(selected.frame(), data.select("z"))
     prediction = polars.DataFrame({"z": [10.0, 20.0]})
     assert_frame_equal(selected.transform(prediction).frame(), prediction)
 
@@ -404,9 +416,7 @@ def test_select_terms_requires_a_valid_role(data, roles):
 
 
 def test_varying_slope_selection_exports_typed_prediction_columns(data):
-    # A complete `x`, so that fitting keeps the only row of firm `b`
     training = data.with_columns(
-        polars.col("x").fill_null(5.0),
         polars.Series("time", [1, 2, 3], dtype=polars.Int32),
         polars.Series("exposure", [0.5, 1.0, 1.5]),
     )
