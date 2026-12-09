@@ -3,8 +3,8 @@ use super::input::{argument_column_name, output_column_name};
 use super::{ArgumentCount, FactorData, TransformDefinition, TransformError};
 use crate::fit::{Definition, Fit, FitError};
 use polars::prelude::{
-    DataFrame, DataType, Expr, IntoColumn, IntoLazy, NULL, PlSmallStr, PolarsResult, UInt32Chunked,
-    col, lit, when,
+    Column, DataFrame, DataType, Expr, IntoColumn, IntoLazy, PlSmallStr, PolarsResult,
+    UInt32Chunked, col, lit, when,
 };
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::bitmap::Bitmap;
@@ -59,39 +59,71 @@ impl InteractionState {
         let [left_columns, right_columns] =
             [left, right].map(|argument| argument.frame().columns());
         let height = left.frame().height();
+        // Get faster multiplication by removing validity mask (before re-applying it at the end)
+        let validities = left_columns
+            .iter()
+            .chain(right_columns)
+            .map(Column::rechunk_validity)
+            .collect::<Vec<_>>();
         let inputs = left_columns
             .iter()
             .chain(right_columns)
+            .zip(&validities)
             .enumerate()
-            .map(|(index, column)| column.clone().with_name(argument_column_name(index)))
+            .map(|(index, (column, validity))| {
+                let column = match validity {
+                    Some(_) => column
+                        .as_materialized_series()
+                        .with_validity(None)
+                        .into_column(),
+                    None => column.clone(),
+                };
+                column.with_name(argument_column_name(index))
+            })
             .collect();
         // The columns of an argument with codes are indicator columns
         let [left_indicates, right_indicates] =
             [left, right].map(|argument| argument.codes().is_some());
-        let products = self
+        let (products, factors): (Vec<_>, Vec<_>) = self
             .argument_columns()
             .enumerate()
             .filter(|&(position, _)| columns[position])
             .map(|(position, (left, right))| {
-                let [left, right] = [left, left_columns.len() + right]
-                    .map(|index| col(argument_column_name(index)));
+                let indices = [left, left_columns.len() + right];
+                let [left, right] = indices.map(|index| col(argument_column_name(index)));
                 let product = match (left_indicates, right_indicates) {
                     (true, false) => indicator_product(left, right),
                     (false, true) => indicator_product(right, left),
                     _ => left.cast(DataType::Float64) * right.cast(DataType::Float64),
                 };
-                product.alias(output_column_name(position))
+                (product.alias(output_column_name(position)), indices)
             })
-            .collect::<Vec<_>>();
+            .unzip();
         // A selection without expressions has no rows
         if products.is_empty() {
             return Ok(DataFrame::empty_with_height(height));
         }
         // Polars evaluates the expressions of one selection in parallel
-        Ok(DataFrame::new(height, inputs)?
+        let frame = DataFrame::new(height, inputs)?
             .lazy()
             .select(products)
-            .collect()?)
+            .collect()?;
+        let products = frame
+            .columns()
+            .iter()
+            .zip(factors)
+            .map(|(product, [left, right])| {
+                match combine_validities_and(validities[left].as_ref(), validities[right].as_ref())
+                {
+                    Some(validity) => product
+                        .as_materialized_series()
+                        .with_validity(Some(validity))
+                        .into_column(),
+                    None => product.clone(),
+                }
+            })
+            .collect();
+        Ok(DataFrame::new(height, products)?)
     }
 }
 
@@ -176,9 +208,7 @@ fn decode_joint_code(joint: u64, right_count: u64) -> (u64, u64) {
 
 fn indicator_product(indicator: Expr, values: Expr) -> Expr {
     let values = values.cast(DataType::Float64);
-    when(indicator.clone().is_null())
-        .then(lit(NULL).cast(DataType::Float64))
-        .when(indicator)
+    when(indicator)
         .then(values.clone())
         .otherwise(values * lit(0.0))
 }
@@ -302,7 +332,6 @@ mod tests {
     use super::*;
     use crate::fit::Fit;
     use crate::transform::{CategoricalDefinition, Transform};
-    use polars::prelude::Column;
 
     /// The data of a categorical factor with the given codes, numbers of kept and of all codes,
     /// and no columns
