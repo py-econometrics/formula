@@ -115,10 +115,10 @@ impl Definition<VariableState> for VariableDefinition {
 }
 
 #[derive(Clone, Debug)]
-struct FixedEffect {
-    group: Vec<Arc<Factor>>,
-    loadings: Vec<Arc<Factor>>,
-    intercept: bool,
+pub(crate) struct FixedEffect {
+    pub(crate) group: Vec<Arc<Factor>>,
+    pub(crate) loadings: Vec<Arc<Factor>>,
+    pub(crate) intercept: bool,
 }
 
 impl FixedEffect {
@@ -854,6 +854,13 @@ impl Formula {
         data: &DataFrame,
         selection: &ColumnSelection,
     ) -> Result<FittedFormula, ModelError> {
+        let fixed_effects = self
+            .expressions
+            .get(&Role::FixedEffect)
+            .into_iter()
+            .flat_map(|expression| &expression.terms)
+            .filter_map(Term::as_fixed_effect)
+            .collect::<Vec<_>>();
         let expressions = self
             .expressions
             .iter()
@@ -866,7 +873,7 @@ impl Formula {
                     };
                     metadata.iter().map(move |column| (term, column))
                 });
-                let kept = selection.select(columns);
+                let kept = selection.select(columns, &fixed_effects);
                 let fitted = expression
                     .terms
                     .iter()

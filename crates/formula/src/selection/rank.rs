@@ -10,6 +10,10 @@
 //! before it, by Gaussian elimination. This is the greedy algorithm for the matroid of linear
 //! independence (Edmonds 1971; Oxley, *Matroid Theory*, section 1.8).
 //!
+//! [`Absorbed`] describes the basis elements that are in the span of a fixed effect.
+//! [`greedy_basis`] removes them from every function before the elimination, so that it keeps
+//! only functions that are also linearly independent of the absorbed basis elements.
+//!
 //! The arithmetic is modulo the prime p = 2⁶¹ − 1, so that the coefficients do not grow during
 //! elimination (von zur Gathen and Gerhard, *Modern Computer Algebra*, section 5.5). A set of
 //! functions that is linearly independent modulo p is linearly independent over the rationals. The
@@ -17,7 +21,7 @@
 //! Hadamard's bound, an n × n minor of entries in {−1, 0, 1} is at most n^(n/2) in absolute value,
 //! which is less than p for n ≤ 25.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Mul;
 
 /// The prime that the arithmetic is modulo
@@ -47,14 +51,19 @@ impl BasisElement {
     }
 }
 
-/// A linear combination of basis elements, with nonzero coefficients modulo [`PRIME`]
+/// A linear combination of basis elements
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Function(BTreeMap<BasisElement, u64>);
+pub(super) struct Function {
+    /// The nonzero coefficient of each basis element, modulo [`PRIME`]
+    coefficients: BTreeMap<BasisElement, u64>,
+}
 
 impl Function {
     /// The constant function 1
     pub(super) fn one() -> Self {
-        Self(BTreeMap::from([(BasisElement::default(), 1)]))
+        Self {
+            coefficients: BTreeMap::from([(BasisElement::default(), 1)]),
+        }
     }
 
     /// The function of `variable`, which has `count` levels, that is 1 at the distinct levels
@@ -88,25 +97,25 @@ impl Function {
 
     /// The function that is the unknown `unknown`
     pub(super) fn unknown(unknown: usize) -> Self {
-        Self(BTreeMap::from([(
-            BasisElement {
-                levels: BTreeMap::new(),
-                unknowns: vec![unknown],
-            },
-            1,
-        )]))
+        let element = BasisElement {
+            levels: BTreeMap::new(),
+            unknowns: vec![unknown],
+        };
+        Self {
+            coefficients: BTreeMap::from([(element, 1)]),
+        }
     }
 
     /// Adds `coefficient` times `element`, and removes the element if its coefficient becomes zero
     fn add(&mut self, element: &BasisElement, coefficient: u64) {
-        let sum = match self.0.get(element) {
+        let sum = match self.coefficients.get(element) {
             Some(&existing) => (existing + coefficient) % PRIME,
             None => coefficient,
         };
         if sum == 0 {
-            self.0.remove(element);
+            self.coefficients.remove(element);
         } else {
-            self.0.insert(element.clone(), sum);
+            self.coefficients.insert(element.clone(), sum);
         }
     }
 }
@@ -116,8 +125,8 @@ impl Mul for &Function {
 
     fn mul(self, other: Self) -> Function {
         let mut product = Function::default();
-        for (left, &a) in &self.0 {
-            for (right, &b) in &other.0 {
+        for (left, &a) in &self.coefficients {
+            for (right, &b) in &other.coefficients {
                 if let Some(element) = left.product(right) {
                     product.add(&element, multiply(a, b));
                 }
@@ -127,28 +136,69 @@ impl Mul for &Function {
     }
 }
 
-/// The indices of the functions that are linearly independent of the kept functions before them
+/// The basis elements that a fixed effect absorbs
 ///
-/// The kept functions span the same space as `functions`. Of all subsets of `functions` that are
-/// bases of this space, the kept functions are the one that is first in the order of `functions`.
-pub(super) fn greedy_basis(functions: &[Function]) -> Vec<usize> {
+/// A fixed effect with an intercept absorbs every function of its group. A fixed effect with
+/// loadings absorbs the product of each loading and every function of its group.
+#[derive(Debug)]
+pub(super) struct Absorbed {
+    /// The variables in the group
+    pub(super) variables: BTreeSet<usize>,
+    /// The unknowns in the group
+    pub(super) unknowns: BTreeSet<usize>,
+    /// Whether the fixed effect has an intercept
+    pub(super) intercept: bool,
+    /// The unknowns that are loadings
+    pub(super) loadings: BTreeSet<usize>,
+}
+
+impl Absorbed {
+    fn contains(&self, element: &BasisElement) -> bool {
+        // The unknowns of `element` that are not in the group
+        let mut others = element
+            .unknowns
+            .iter()
+            .filter(|unknown| !self.unknowns.contains(unknown));
+        let absorbs_unknowns = match (others.next(), others.next()) {
+            (None, _) => self.intercept,
+            (Some(unknown), None) => self.loadings.contains(unknown),
+            (Some(_), Some(_)) => false,
+        };
+        absorbs_unknowns
+            && element
+                .levels
+                .keys()
+                .all(|variable| self.variables.contains(variable))
+    }
+}
+
+/// The indices of the functions that are linearly independent of the kept functions before them
+/// and of the basis elements in `absorbed`
+///
+/// The kept functions and the absorbed basis elements span the same space as `functions` and the
+/// absorbed basis elements. Of all smallest subsets of `functions` with this property, the kept
+/// functions are the one that is first in the order of `functions`.
+pub(super) fn greedy_basis(functions: &[Function], absorbed: &[Absorbed]) -> Vec<usize> {
     // Each kept function, reduced by the kept functions before it, under the smallest basis element
     // with a nonzero coefficient in it. That coefficient is 1.
     let mut reduced: BTreeMap<BasisElement, Function> = BTreeMap::new();
     let mut kept = Vec::new();
     for (index, function) in functions.iter().enumerate() {
         let mut remainder = function.clone();
-        while let Some((smallest, &coefficient)) = remainder.0.first_key_value() {
+        remainder
+            .coefficients
+            .retain(|element, _| !absorbed.iter().any(|effect| effect.contains(element)));
+        while let Some((smallest, &coefficient)) = remainder.coefficients.first_key_value() {
             let Some(row) = reduced.get(smallest) else {
                 let (smallest, inverse) = (smallest.clone(), invert(coefficient));
-                for value in remainder.0.values_mut() {
+                for value in remainder.coefficients.values_mut() {
                     *value = multiply(*value, inverse);
                 }
                 reduced.insert(smallest, remainder);
                 kept.push(index);
                 break;
             };
-            for (element, &value) in &row.0 {
+            for (element, &value) in &row.coefficients {
                 remainder.add(element, subtract(0, multiply(coefficient, value)));
             }
         }
@@ -196,7 +246,7 @@ mod tests {
             indicator(0, 1, 3),
             indicator(0, 2, 3),
         ];
-        assert_eq!(greedy_basis(&functions), vec![0, 1, 2]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
     }
 
     #[test]
@@ -207,13 +257,13 @@ mod tests {
             indicator(0, 2, 3),
             indicator(0, 0, 3),
         ];
-        assert_eq!(greedy_basis(&functions), vec![0, 1, 2]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
     }
 
     #[test]
     fn categorical_without_intercept() {
         let functions = [indicator(0, 0, 3), indicator(0, 1, 3), indicator(0, 2, 3)];
-        assert_eq!(greedy_basis(&functions), vec![0, 1, 2]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
     }
 
     #[test]
@@ -225,7 +275,7 @@ mod tests {
             indicator(1, 0, 2),
             indicator(1, 1, 2),
         ];
-        assert_eq!(greedy_basis(&functions), vec![0, 1, 3]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 3]);
     }
 
     #[test]
@@ -236,7 +286,7 @@ mod tests {
         );
         let mut functions = vec![Function::one(), a[1].clone(), b[1].clone()];
         functions.extend(a.iter().flat_map(|a| b.iter().map(move |b| a * b)));
-        assert_eq!(greedy_basis(&functions), vec![0, 1, 2, 3]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -247,21 +297,21 @@ mod tests {
             &x * &indicator(0, 0, 2),
             &x * &indicator(0, 1, 2),
         ];
-        assert_eq!(greedy_basis(&functions), vec![0, 1]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1]);
     }
 
     #[test]
     fn powers_of_an_unknown() {
         let x = Function::unknown(0);
         let functions = [Function::one(), x.clone(), &x * &x, Function::unknown(1)];
-        assert_eq!(greedy_basis(&functions), vec![0, 1, 2, 3]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2, 3]);
     }
 
     #[test]
     fn products_of_one_variable() {
         let (first, second) = (indicator(0, 1, 3), indicator(0, 2, 3));
         let functions = [&first * &second, first.clone(), &first * &first];
-        assert_eq!(greedy_basis(&functions), vec![1]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![1]);
     }
 
     #[test]
@@ -273,6 +323,39 @@ mod tests {
             // 1 minus the function held at levels 0 and 1
             Function::levels(0, 3, &[2]),
         ];
-        assert_eq!(greedy_basis(&functions), vec![0, 1, 2]);
+        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn absorbed_basis_elements() {
+        let (a, b) = (indicator(0, 1, 2), indicator(1, 1, 2));
+        let [x, z, g] = [0, 1, 2].map(Function::unknown);
+        // Variable 0 and unknown 2 are in the group, and unknown 0 is a loading
+        let effect = |intercept| {
+            [Absorbed {
+                variables: BTreeSet::from([0]),
+                unknowns: BTreeSet::from([2]),
+                intercept,
+                loadings: BTreeSet::from([0]),
+            }]
+        };
+        for (function, with_intercept, without_intercept) in [
+            (Function::one(), true, false),
+            (a.clone(), true, false),
+            (&a * &g, true, false),
+            (x.clone(), true, true),
+            (&(&a * &g) * &x, true, true),
+            (b.clone(), false, false),
+            (&a * &b, false, false),
+            (&b * &x, false, false),
+            (z.clone(), false, false),
+            (&x * &x, false, false),
+            (&x * &z, false, false),
+        ] {
+            for (intercept, is_absorbed) in [(true, with_intercept), (false, without_intercept)] {
+                let kept = greedy_basis(std::slice::from_ref(&function), &effect(intercept));
+                assert_eq!(kept.is_empty(), is_absorbed, "{function:?}");
+            }
+        }
     }
 }
