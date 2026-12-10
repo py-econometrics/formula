@@ -1,13 +1,13 @@
 use crate::fit::FitError;
 use crate::formula::{
     FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, parse_one,
-    transform_term_factors,
+    transform_term_factors, valid_rows,
 };
 use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
 use crate::{Formula, FormulaColumn};
 use polars::error::{PolarsError, PolarsResult};
-use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal, lit};
+use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -241,19 +241,24 @@ fn validity<'a>(
         .into_iter()
         .flat_map(FittedFormula::with_children)
         .flat_map(|formula| formula.expressions.values())
-        .flat_map(|expression| expression.frame().columns())
+        .flat_map(|expression| expression.columns())
         // Columns of the same name have the same values
-        .filter(|column| seen.insert(column.name()))
+        .filter(|column| seen.insert(column.data().name()))
         .map(|column| {
-            let selected = Expr::Column(column.name().clone());
-            let check = if column.dtype().is_float() {
-                let finite = selected
-                    .clone()
-                    .lt(lit(f64::INFINITY))
-                    .and(selected.gt(lit(f64::NEG_INFINITY)));
-                finite.fill_null(lit(false))
+            let factor = column.term().as_factor();
+            let is_variable = factor.is_some_and(|factor| factor.column().is_some());
+            let column = column.data();
+            let name = column.name().clone();
+            let check = if is_variable {
+                // A variable's non-null values are guaranteed to be finite
+                debug_assert!(
+                    !column.dtype().is_float()
+                        || column.is_finite().is_ok_and(|finite| finite.all()),
+                    "the variable `{name}` has a non-null value that isn't finite"
+                );
+                Expr::Column(name).is_not_null()
             } else {
-                selected.is_not_null()
+                valid_rows(name)
             };
             (column.clone(), check)
         })

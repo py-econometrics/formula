@@ -11,9 +11,11 @@ use crate::transform::{
 };
 use crate::{SelectionError, TransformState};
 use polars::prelude::{
-    AnyValue, Column, DataFrame, DataType, Field, IntoColumn, PlSmallStr, PolarsResult, Scalar,
+    AnyValue, BooleanChunked, Column, DataFrame, DataType, Expr, Field, IntoColumn, IntoLazy,
+    PlSmallStr, PolarsResult, Scalar,
 };
 use polars_arrow::bitmap::Bitmap;
+use polars_arrow::compute::utils::combine_validities_and;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
@@ -1644,36 +1646,61 @@ fn valid_variable_rows(
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
     let variables = data.select(names)?;
-    let validity_mask = variables
+    // Parallelize finiteness checks across columns using Polars
+    let checks = variables
         .columns()
         .iter()
-        .map(valid_rows)
+        .map(|column| valid_rows(column.name().clone()))
+        .collect::<Vec<_>>();
+    let validity_mask = variables
+        .clone()
+        .lazy()
+        .select(checks)
+        .collect()?
+        .columns()
+        .iter()
+        .map(|column| {
+            Ok(column
+                .bool()?
+                .rechunk()
+                .downcast_as_array()
+                .values()
+                .clone())
+        })
         .collect::<PolarsResult<Vec<_>>>()?
         .into_iter()
-        .flatten()
         .reduce(|left, right| &left & &right)
         .filter(|valid| valid.unset_bits() > 0);
 
     Ok((variables, validity_mask))
 }
 
-/// The rows in which `column` is non-null and, if a float, finite. `None` if that is every row.
-fn valid_rows(column: &Column) -> PolarsResult<Option<Bitmap>> {
-    let validity = column.rechunk_validity();
-    if !column.dtype().is_float() {
-        return Ok(validity);
-    }
-    let values = column.cast(&DataType::Float64)?;
-    let values = values.as_materialized_series().f64()?.rechunk();
-    let values = values.downcast_as_array().values();
-    if values.iter().all(|value| value.is_finite()) {
-        return Ok(validity);
-    }
-    let finite = Bitmap::from_trusted_len_iter(values.iter().map(|value| value.is_finite()));
-    Ok(Some(match validity {
-        Some(validity) => &validity & &finite,
-        None => finite,
-    }))
+/// Whether each value of the column `name` is non-null and, if a float, finite
+pub(crate) fn valid_rows(name: PlSmallStr) -> Expr {
+    Expr::Column(name).map(
+        |column| {
+            let finite = if column.dtype().is_float() {
+                let values = column
+                    .cast(&DataType::Float64)?
+                    .as_materialized_series()
+                    .f64()?
+                    .rechunk()
+                    .downcast_as_array()
+                    .values()
+                    .clone();
+                // TODO: Use Polars' `is_finite` once a release includes pola-rs/polars#31168.
+                let is_finite = values.iter().map(|value| value.is_finite());
+                (!is_finite.clone().all(|finite| finite))
+                    .then(|| Bitmap::from_trusted_len_iter(is_finite))
+            } else {
+                None
+            };
+            let valid = combine_validities_and(column.rechunk_validity().as_ref(), finite.as_ref())
+                .unwrap_or_else(|| Bitmap::new_with_value(true, column.len()));
+            Ok(BooleanChunked::from_bitmap(column.name().clone(), valid).into_column())
+        },
+        |_, field| Ok(Field::new(field.name().clone(), DataType::Boolean)),
+    )
 }
 
 fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFactor>, ModelError> {
