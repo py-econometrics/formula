@@ -2505,6 +2505,7 @@ mod tests {
             "y ~ C(`group name`, omit='a') + poly(x, degree=2)",
             "y ~ C(g, keep='a') + C(h, keep=[1, 2])",
             "y ~ C(g, bin={'ab': ['a', 'b'], 'c': 'c'}, keep='ab')",
+            "y ~ C(g, bin={'ab': ['a', 'b']}, ref='ab') + C(h, ref=1)",
             "`outcome value` ~ log(`1`) + add(x, 2.0)",
             "y ~ x | firm:year",
             "y ~ sw(x, z) | `firm name`",

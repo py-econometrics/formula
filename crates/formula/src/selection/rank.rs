@@ -2,9 +2,14 @@
 //!
 //! A column is a product of factors. A categorical factor is a function of one variable's levels,
 //! and a numeric factor is an unknown. [`Function`] writes such a product as a linear combination
-//! of basis elements. A basis element is a product of the indicators of levels other than the
-//! first, at most one per variable, and of unknowns. These products are a basis because the
-//! indicator of a variable's first level is 1 minus the indicators of its other levels.
+//! of basis elements. Each variable has a reference level. A basis element is a product of the
+//! indicators of levels other than the reference, at most one per variable, and of unknowns. These
+//! products are a basis because the indicator of a variable's reference level is 1 minus the
+//! indicators of its other levels.
+//!
+//! The reference levels do not affect which functions are linearly independent. The elimination is
+//! fastest if the function of a variable's reference level comes after those of its other levels,
+//! because it is the only one of them that has more than one basis element.
 //!
 //! [`greedy_basis`] keeps each function that is linearly independent of the functions it kept
 //! before it, by Gaussian elimination. This is the greedy algorithm for the matroid of linear
@@ -69,22 +74,22 @@ impl Function {
     /// The function of `variable`, which has `count` levels, that is 1 at the distinct levels
     /// `held` and 0 at its other levels
     ///
-    /// Level 0 is the first level. If `held` doesn't contain level 0, the function is the sum of
-    /// the indicators of the levels in `held`. Otherwise, it is 1 minus the sum of the indicators
-    /// of the levels other than level 0 that `held` doesn't contain.
-    pub(super) fn levels(variable: usize, count: usize, held: &[usize]) -> Self {
+    /// If `held` doesn't contain the level `reference`, the function is the sum of the indicators
+    /// of the levels in `held`. Otherwise, it is 1 minus the sum of the indicators of the levels
+    /// that `held` doesn't contain. Every function of `variable` must have the same `reference`.
+    pub(super) fn levels(variable: usize, count: usize, reference: usize, held: &[usize]) -> Self {
         let indicator = |level| BasisElement {
             levels: BTreeMap::from([(variable, level)]),
             unknowns: Vec::new(),
         };
         let mut function = Self::default();
-        if held.contains(&0) {
+        if held.contains(&reference) {
             let mut is_held = vec![false; count];
             for &level in held {
                 is_held[level] = true;
             }
             function.add(&BasisElement::default(), 1);
-            for level in (1..count).filter(|&level| !is_held[level]) {
+            for level in (0..count).filter(|&level| !is_held[level]) {
                 function.add(&indicator(level), subtract(0, 1));
             }
         } else {
@@ -235,7 +240,7 @@ mod tests {
 
     /// The indicator of `level` of `variable`, which has `count` levels
     fn indicator(variable: usize, level: usize, count: usize) -> Function {
-        Function::levels(variable, count, &[level])
+        Function::levels(variable, count, 0, &[level])
     }
 
     #[test]
@@ -318,12 +323,26 @@ mod tests {
     fn functions_held_at_several_levels() {
         let functions = [
             Function::one(),
-            Function::levels(0, 3, &[1, 2]),
-            Function::levels(0, 3, &[0, 1]),
+            Function::levels(0, 3, 0, &[1, 2]),
+            Function::levels(0, 3, 0, &[0, 1]),
             // 1 minus the function held at levels 0 and 1
-            Function::levels(0, 3, &[2]),
+            Function::levels(0, 3, 0, &[2]),
         ];
         assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn only_the_reference_level_has_several_basis_elements() {
+        for reference in 0..3 {
+            let levels = [0, 1, 2].map(|level| Function::levels(0, 3, reference, &[level]));
+            for (level, function) in levels.iter().enumerate() {
+                let expected = if level == reference { 3 } else { 1 };
+                assert_eq!(function.coefficients.len(), expected);
+            }
+            // The reference doesn't affect which functions are kept
+            let functions = [&[Function::one()], levels.as_slice()].concat();
+            assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
+        }
     }
 
     #[test]

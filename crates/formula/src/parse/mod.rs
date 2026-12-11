@@ -843,14 +843,15 @@ impl TryFrom<TransformCall> for Factor {
                 let omit = keywords.remove(CategoricalDefinition::OMIT_PARAMETER);
                 let keep = keywords.remove(CategoricalDefinition::KEEP_PARAMETER);
                 let bins = keywords.remove(CategoricalDefinition::BIN_PARAMETER);
+                let reference = keywords.remove(CategoricalDefinition::REFERENCE_PARAMETER);
                 keywords.reject_unexpected("C")?;
-                let definition =
-                    CategoricalDefinition::from_parameters(omit, keep, bins).map_err(|error| {
-                        TransformCallError::InvalidParameter {
-                            transform: "C",
-                            message: error.to_string(),
-                        }
-                    })?;
+                let definition = CategoricalDefinition::from_parameters(
+                    omit, keep, bins, reference,
+                )
+                .map_err(|error| TransformCallError::InvalidParameter {
+                    transform: "C",
+                    message: error.to_string(),
+                })?;
 
                 Transform::C(Fit::Unfitted(definition))
             }
@@ -1236,14 +1237,17 @@ mod tests {
     }
 
     #[test]
-    fn categorical_omit_and_keep_are_mutually_exclusive() {
+    fn categorical_omit_keep_and_ref_are_mutually_exclusive() {
         for source in [
             "y ~ C(x, omit='a', keep=['b'])",
             "y ~ C(x, keep=['b'], omit='a')",
+            "y ~ C(x, omit='a', ref='b')",
+            "y ~ C(x, keep=['a', 'b'], ref='b')",
+            "y ~ i(C(x, omit='a'), ref='b')",
         ] {
             let error = parse(source).unwrap_err().to_string();
             assert!(
-                error.contains("`omit` and `keep` are mutually exclusive"),
+                error.contains("`omit`, `keep` and `ref` are mutually exclusive"),
                 "{source}: {error}"
             );
         }
@@ -1255,6 +1259,7 @@ mod tests {
             ("y ~ C(x, omit=[])", "y ~ 1 + C(x)"),
             ("y ~ C(x, omit=[], keep=['b'])", "y ~ 1 + C(x, keep=['b'])"),
             ("y ~ C(x, keep=['b'], omit=[])", "y ~ 1 + C(x, keep=['b'])"),
+            ("y ~ C(x, omit=[], ref='b')", "y ~ 1 + C(x, ref='b')"),
         ] {
             let formulas = parse(source).unwrap();
             assert_eq!(formulas, parse(expected).unwrap(), "{source}");
@@ -1288,6 +1293,10 @@ mod tests {
             ("y ~ i(f, x, omit='a')", "y ~ C(f, omit='a'):x"),
             ("y ~ i(f, g, keep2=['b'])", "y ~ C(f):C(g, keep=['b'])"),
             ("y ~ i(f, C(g), omit2='b')", "y ~ C(f):C(g, omit='b')"),
+            (
+                "y ~ i(f, g, ref='a', ref2='b')",
+                "y ~ C(f, ref='a'):C(g, ref='b')",
+            ),
             (
                 "y ~ i(C(f, bin={'ab': ['a', 'b']}), x, omit='ab')",
                 "y ~ C(f, bin={'ab': ['a', 'b']}, omit='ab'):x",
@@ -1343,6 +1352,12 @@ mod tests {
             let error = parse(source).unwrap_err().to_string();
             assert!(error.contains(message), "{source}: {error}");
         }
+    }
+
+    #[test]
+    fn categorical_rejects_several_reference_levels() {
+        let error = parse("y ~ C(x, ref=['a', 'b'])").unwrap_err().to_string();
+        assert!(error.contains("`ref` must be a scalar"), "{error}");
     }
 
     #[test]

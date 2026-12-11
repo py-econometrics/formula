@@ -53,13 +53,18 @@ impl From<Levels> for ParameterValue {
 pub(crate) enum LevelSelection {
     Omit(Levels),
     Keep(Levels),
+    Reference(Scalar),
 }
 
 impl LevelSelection {
-    fn parameter(&self) -> (&'static str, &Levels) {
+    fn parameter(&self) -> (&'static str, Levels) {
         match self {
-            Self::Omit(levels) => (CategoricalDefinition::OMIT_PARAMETER, levels),
-            Self::Keep(levels) => (CategoricalDefinition::KEEP_PARAMETER, levels),
+            Self::Omit(levels) => (CategoricalDefinition::OMIT_PARAMETER, levels.clone()),
+            Self::Keep(levels) => (CategoricalDefinition::KEEP_PARAMETER, levels.clone()),
+            Self::Reference(level) => (
+                CategoricalDefinition::REFERENCE_PARAMETER,
+                Levels::Scalar(level.clone()),
+            ),
         }
     }
 }
@@ -74,6 +79,7 @@ impl CategoricalDefinition {
     pub(crate) const OMIT_PARAMETER: &str = "omit";
     pub(crate) const KEEP_PARAMETER: &str = "keep";
     pub(crate) const BIN_PARAMETER: &str = "bin";
+    pub(crate) const REFERENCE_PARAMETER: &str = "ref";
 
     pub(crate) fn new(
         selection: Option<LevelSelection>,
@@ -88,6 +94,7 @@ impl CategoricalDefinition {
         omit: Option<ParameterValue>,
         keep: Option<ParameterValue>,
         bins: Option<ParameterValue>,
+        reference: Option<ParameterValue>,
     ) -> Result<Self, TransformError> {
         // `omit=[]` omits nothing, so it is normalised away; we do this here to support
         // a non-empty `keep` with an `empty` omit
@@ -117,14 +124,9 @@ impl CategoricalDefinition {
                 ));
             }
         };
-        let selection = match (omit, keep) {
-            (None, None) => None,
-            (Some(_), Some(_)) => {
-                return Err(TransformError::InvalidParameter(
-                    "`omit` and `keep` are mutually exclusive".into(),
-                ));
-            }
-            (Some(omit), None) => match Levels::try_from(omit) {
+        let selection = match (omit, keep, reference) {
+            (None, None, None) => None,
+            (Some(omit), None, None) => match Levels::try_from(omit) {
                 Ok(omit) => Some(LevelSelection::Omit(omit)),
                 Err(_) => {
                     return Err(TransformError::InvalidParameter(
@@ -132,7 +134,7 @@ impl CategoricalDefinition {
                     ));
                 }
             },
-            (None, Some(keep)) => match Levels::try_from(keep) {
+            (None, Some(keep), None) => match Levels::try_from(keep) {
                 // Keeping no levels would leave a term without columns
                 Ok(Levels::List(levels)) if levels.is_empty() => {
                     return Err(TransformError::InvalidParameter(
@@ -146,6 +148,19 @@ impl CategoricalDefinition {
                     ));
                 }
             },
+            (None, None, Some(reference)) => match reference {
+                ParameterValue::Scalar(level) => Some(LevelSelection::Reference(level)),
+                _ => {
+                    return Err(TransformError::InvalidParameter(
+                        "`ref` must be a scalar".into(),
+                    ));
+                }
+            },
+            _ => {
+                return Err(TransformError::InvalidParameter(
+                    "`omit`, `keep` and `ref` are mutually exclusive".into(),
+                ));
+            }
         };
         Ok(Self::new(selection, bins))
     }
@@ -345,7 +360,7 @@ impl TransformDefinition for CategoricalDefinition {
             .iter()
             .map(|selection| {
                 let (name, levels) = selection.parameter();
-                (name, levels.clone().into())
+                (name, levels.into())
             })
             .chain(self.bins.iter().map(|bins| {
                 let bins = bins
@@ -358,7 +373,7 @@ impl TransformDefinition for CategoricalDefinition {
     }
 
     fn call_name(&self, arguments: &[&str]) -> PlSmallStr {
-        // `bin` is applied before `omit` or `keep`, so it is shown first
+        // `bin` is applied before `omit`, `keep` or `ref`, so it is shown first
         let bin_argument = self.bins.as_ref().map(|bins| {
             let bins = bins
                 .iter()
@@ -368,7 +383,7 @@ impl TransformDefinition for CategoricalDefinition {
         });
         let selection_argument = self.selection.as_ref().map(|selection| {
             let (name, levels) = selection.parameter();
-            format!("{name}={}", Self::levels_name(levels))
+            format!("{name}={}", Self::levels_name(&levels))
         });
 
         call_name(
@@ -436,7 +451,7 @@ impl Definition<CategoricalState> for CategoricalDefinition {
         };
 
         let Some(selection) = &self.selection else {
-            return Ok(CategoricalState::new(levels, columns, Vec::new())?);
+            return Ok(CategoricalState::new(levels, columns, Vec::new(), 0)?);
         };
         let (parameter, selected) = selection.parameter();
         let mut selected_columns = vec![false; columns.len()];
@@ -463,17 +478,21 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             selected_columns[column] = true;
         }
 
-        let keep_selected = matches!(selection, LevelSelection::Keep(_));
-        let (mut kept, mut omitted) = (Vec::new(), Vec::new());
+        let (mut kept, mut omitted, mut reference) = (Vec::new(), Vec::new(), 0);
         for (column, selected) in columns.into_iter().zip(selected_columns) {
-            if selected == keep_selected {
-                kept.push(column);
-            } else {
-                omitted.push(column);
+            match (selection, selected) {
+                (LevelSelection::Omit(_), true) | (LevelSelection::Keep(_), false) => {
+                    omitted.push(column);
+                }
+                (LevelSelection::Reference(_), true) => {
+                    reference = column.levels()[0];
+                    kept.push(column);
+                }
+                _ => kept.push(column),
             }
         }
 
-        Ok(CategoricalState::new(levels, kept, omitted)?)
+        Ok(CategoricalState::new(levels, kept, omitted, reference)?)
     }
 
     fn transform(
@@ -592,6 +611,8 @@ pub(crate) struct CategoricalState {
     kept: Vec<(Scalar, EncodedColumn)>,
     /// The omitted columns
     omitted: Vec<EncodedColumn>,
+    /// The position in `levels` of the reference level
+    reference: usize,
 }
 
 impl CategoricalState {
@@ -599,6 +620,7 @@ impl CategoricalState {
         levels: Series,
         kept: Vec<EncodedColumn>,
         omitted: Vec<EncodedColumn>,
+        reference: usize,
     ) -> PolarsResult<Self> {
         let fitted_levels = fitted_levels(&levels)?;
         let kept = kept
@@ -609,6 +631,7 @@ impl CategoricalState {
             levels,
             kept,
             omitted,
+            reference,
         })
     }
 
@@ -623,6 +646,10 @@ impl CategoricalState {
 
     pub(crate) fn level_count(&self) -> usize {
         self.levels.len()
+    }
+
+    pub(crate) fn reference(&self) -> usize {
+        self.reference
     }
 
     /// The levels that the kept column at `position` holds
@@ -1665,6 +1692,34 @@ mod tests {
                 .fit(&input)
                 .unwrap_err();
             assert_eq!(error.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn categorical_reference_is_an_unbinned_level_or_bin() {
+        let input = prepare(&[Column::new("group".into(), ["a", "b", "c", "d"])]);
+        let bins = vec![(
+            PlSmallStr::from_static("bc"),
+            Levels::List(vec![text("c"), text("b")]),
+        )];
+        let fit = |reference| {
+            let selection = LevelSelection::Reference(text(reference));
+            CategoricalDefinition::new(Some(selection), Some(bins.clone())).fit(&input)
+        };
+
+        for (reference, expected) in [("a", 0), ("bc", 1), ("d", 3)] {
+            let state = fit(reference).unwrap();
+            assert_eq!(state.reference(), expected);
+            assert_eq!(state.components().len(), 3);
+        }
+        for (reference, message) in [
+            (
+                "missing",
+                "`ref` value 'missing' is not among the fitted levels",
+            ),
+            ("b", "`ref` value 'b' is merged into bin 'bc'"),
+        ] {
+            assert_eq!(fit(reference).unwrap_err().to_string(), message);
         }
     }
 }
