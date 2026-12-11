@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 
 use polars::prelude::PlSmallStr;
 
-use crate::formula::{ColumnMetadata, ComponentKey, Factor, Term};
-use crate::selection::rank::{Function, greedy_basis};
+use crate::formula::{ColumnMetadata, ComponentKey, Factor, FixedEffect, Term};
+use crate::selection::rank::{Absorbed, Function, greedy_basis};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnSelection {
@@ -19,16 +19,18 @@ impl ColumnSelection {
     pub(crate) fn select<'a>(
         &self,
         columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
+        fixed_effects: &[FixedEffect],
     ) -> BTreeSet<PlSmallStr> {
         match self {
             Self::All => columns.map(|(_, metadata)| metadata.name.clone()).collect(),
-            Self::FullRank => full_rank(columns),
+            Self::FullRank => full_rank(columns, fixed_effects),
         }
     }
 }
 
 fn full_rank<'a>(
     columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
+    fixed_effects: &[FixedEffect],
 ) -> BTreeSet<PlSmallStr> {
     let mut variables = Variables::default();
     let mut candidates = columns
@@ -40,11 +42,15 @@ fn full_rank<'a>(
         })
         .collect::<Vec<_>>();
     candidates.sort_unstable_by(|(left, ..), (right, ..)| left.cmp(right));
+    let absorbed = fixed_effects
+        .iter()
+        .map(|effect| variables.absorbed(effect))
+        .collect::<Vec<_>>();
     let (names, functions): (Vec<_>, Vec<_>) = candidates
         .into_iter()
         .map(|(_, name, function)| (name, function))
         .unzip();
-    greedy_basis(&functions)
+    greedy_basis(&functions, &absorbed)
         .into_iter()
         .map(|index| names[index].clone())
         .collect()
@@ -74,6 +80,35 @@ impl<'a> Variables<'a> {
         }
         (function, first_levels)
     }
+
+    /// The basis elements that `effect` absorbs
+    fn absorbed(&self, effect: &FixedEffect) -> Absorbed {
+        Absorbed {
+            variables: positions(&self.categorical, |input| {
+                input.is_determined_by(&effect.group)
+            }),
+            unknowns: positions(&self.opaque, |(factor, _)| {
+                factor.is_determined_by(&effect.group)
+            }),
+            intercept: effect.intercept,
+            loadings: positions(&self.opaque, |(factor, _)| {
+                effect
+                    .loadings
+                    .iter()
+                    .any(|loading| loading.as_ref() == *factor)
+            }),
+        }
+    }
+}
+
+/// The positions of the items in `items` for which `predicate` is true
+fn positions<T>(items: &[T], predicate: impl Fn(&T) -> bool) -> BTreeSet<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| predicate(item))
+        .map(|(position, _)| position)
+        .collect()
 }
 
 /// The position of `item` in `items`, after appending it if it isn't there
@@ -99,6 +134,7 @@ mod tests {
             "a" => ["p", "p", "q", "q", "r", "r"],
             "b" => ["u", "v", "u", "v", "u", "v"],
             "x" => [1.0, 4.0, 2.0, 8.0, 5.0, 7.0],
+            "t" => [1, 2, 3, 1, 2, 3],
         )
         .unwrap();
         let names = |model: &FittedFormula| {
@@ -170,5 +206,99 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[test]
+    fn full_rank_drops_columns_absorbed_by_fixed_effects() {
+        for (source, expected) in [
+            ("y ~ C(a) + x | a", &["x"][..]),
+            ("y ~ a + x | a", &["x"]),
+            ("y ~ C(a, bin={'pq': ['p', 'q']}) | a", &[]),
+            // Every fixed effect with an intercept absorbs the constant, which is the sum of the
+            // columns of `C(a)`
+            ("y ~ C(a) | b", &["C(a)[`q`]", "C(a)[`r`]"]),
+            ("y ~ C(a) - 1 | b", &["C(a)[`q`]", "C(a)[`r`]"]),
+            (
+                "y ~ C(a):C(b) | a",
+                &[
+                    "C(a)[`p`]:C(b)[`v`]",
+                    "C(a)[`q`]:C(b)[`v`]",
+                    "C(a)[`r`]:C(b)[`v`]",
+                ],
+            ),
+            (
+                "y ~ C(a):C(b) | a + b",
+                &["C(a)[`q`]:C(b)[`v`]", "C(a)[`r`]:C(b)[`v`]"],
+            ),
+            ("y ~ C(a)*C(b) | a:b", &[]),
+            // `a[x]` absorbs the functions of `a` and their products with `x`, `a[[x]]` only the
+            // products
+            ("y ~ x*C(a) | a[x]", &[]),
+            ("y ~ x*C(a) | a[[x]]", &["1", "C(a)[`q`]", "C(a)[`r`]"]),
+            // `t` is both a numeric column and the group of a fixed effect
+            ("y ~ t + C(t) | t", &[]),
+            ("y ~ x:t + mul(x, t) | t", &["t:x", "mul(x, t)"]),
+            ("y ~ C(a):t | a:t", &[]),
+            ("y ~ C(a):t | a + t", &["C(a)[`q`]:t", "C(a)[`r`]:t"]),
+            // Transforms of only the group's factors are functions of the group
+            ("y ~ log(t) + poly(t, 2) + C(mul(t, 2)) | t", &[]),
+            ("y ~ C(a):log(t) | a:t", &[]),
+            ("y ~ mul(x, t) | x:t", &[]),
+        ] {
+            assert_eq!(
+                columns(source, ColumnSelection::FullRank),
+                expected,
+                "{source}"
+            );
+        }
+        assert_eq!(
+            columns("y ~ C(a) | a", ColumnSelection::All),
+            ["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]
+        );
+    }
+
+    #[test]
+    fn fixed_effects_do_not_affect_dependent_columns() {
+        let data = polars::df!(
+            "x" => [1.0, 4.0, 2.0, 8.0],
+            "a" => ["p", "q", "p", "q"],
+            "b" => ["u", "u", "v", "v"],
+            "t" => [1, 2, 1, 2],
+        )
+        .unwrap();
+        for (source, expected) in [
+            ("C(a) ~ x | b", &["C(a)[`p`]", "C(a)[`q`]"][..]),
+            ("C(a) ~ x | a", &["C(a)[`p`]", "C(a)[`q`]"]),
+            ("t ~ x | t", &["t"]),
+        ] {
+            let models = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .unwrap();
+            let model = models.iter().next().unwrap();
+            for model in [model, &model.transform(&data).unwrap()] {
+                let dependent = model.expression(Role::Dependent).unwrap().frame();
+                assert_eq!(dependent.get_column_names(), expected, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn fixed_effects_do_not_affect_child_formulas() {
+        let data = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0],
+            "z" => [1.0, 4.0, 2.0, 8.0],
+            "a" => ["p", "q", "p", "q"],
+        )
+        .unwrap();
+        let models = crate::parse("y ~ z + [y ~ C(a)] | a")
+            .unwrap()
+            .fit(&data, ColumnSelection::FullRank)
+            .unwrap();
+        let model = models.iter().next().unwrap();
+        let children = model.children(Role::Independent).unwrap();
+        let child = children.iter().next().unwrap();
+        let independent = child.expression(Role::Independent).unwrap().frame();
+        assert_eq!(independent.get_column_names(), ["1", "C(a)[`q`]"]);
     }
 }

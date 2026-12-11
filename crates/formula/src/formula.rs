@@ -115,10 +115,10 @@ impl Definition<VariableState> for VariableDefinition {
 }
 
 #[derive(Clone, Debug)]
-struct FixedEffect {
-    group: Vec<Arc<Factor>>,
-    loadings: Vec<Arc<Factor>>,
-    intercept: bool,
+pub(crate) struct FixedEffect {
+    pub(crate) group: Vec<Arc<Factor>>,
+    pub(crate) loadings: Vec<Arc<Factor>>,
+    pub(crate) intercept: bool,
 }
 
 impl FixedEffect {
@@ -252,6 +252,17 @@ impl Factor {
             return None;
         };
         Some((arguments.first()?, categorical.state()?))
+    }
+
+    pub(crate) fn is_determined_by(&self, factors: &[Arc<Factor>]) -> bool {
+        factors.iter().any(|factor| factor.as_ref() == self)
+            || match &self.kind {
+                FactorKind::Literal(_) => true,
+                FactorKind::Variable(_) => false,
+                FactorKind::Call { arguments, .. } => arguments
+                    .iter()
+                    .all(|argument| argument.is_determined_by(factors)),
+            }
     }
 
     fn column_metadata(
@@ -854,6 +865,13 @@ impl Formula {
         data: &DataFrame,
         selection: &ColumnSelection,
     ) -> Result<FittedFormula, ModelError> {
+        let fixed_effects = self
+            .expressions
+            .get(&Role::FixedEffect)
+            .into_iter()
+            .flat_map(|expression| &expression.terms)
+            .filter_map(Term::as_fixed_effect)
+            .collect::<Vec<_>>();
         let expressions = self
             .expressions
             .iter()
@@ -866,7 +884,10 @@ impl Formula {
                     };
                     metadata.iter().map(move |column| (term, column))
                 });
-                let kept = selection.select(columns);
+                let kept = match role {
+                    Role::Independent => selection.select(columns, &fixed_effects),
+                    Role::Dependent | Role::FixedEffect => selection.select(columns, &[]),
+                };
                 let fitted = expression
                     .terms
                     .iter()
