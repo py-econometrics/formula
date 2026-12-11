@@ -254,6 +254,17 @@ impl Factor {
         Some((arguments.first()?, categorical.state()?))
     }
 
+    pub(crate) fn is_determined_by(&self, factors: &[Arc<Factor>]) -> bool {
+        factors.iter().any(|factor| factor.as_ref() == self)
+            || match &self.kind {
+                FactorKind::Literal(_) => true,
+                FactorKind::Variable(_) => false,
+                FactorKind::Call { arguments, .. } => arguments
+                    .iter()
+                    .all(|argument| argument.is_determined_by(factors)),
+            }
+    }
+
     fn column_metadata(
         self: &Arc<Self>,
         arguments: &[&FittedFactor],
@@ -873,7 +884,10 @@ impl Formula {
                     };
                     metadata.iter().map(move |column| (term, column))
                 });
-                let kept = selection.select(columns, &fixed_effects);
+                let kept = match role {
+                    Role::Independent => selection.select(columns, &fixed_effects),
+                    Role::Dependent | Role::FixedEffect => selection.select(columns, &[]),
+                };
                 let fitted = expression
                     .terms
                     .iter()

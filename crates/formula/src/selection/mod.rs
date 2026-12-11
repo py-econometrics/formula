@@ -1,7 +1,6 @@
 mod rank;
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
 use polars::prelude::PlSmallStr;
 
@@ -84,15 +83,19 @@ impl<'a> Variables<'a> {
 
     /// The basis elements that `effect` absorbs
     fn absorbed(&self, effect: &FixedEffect) -> Absorbed {
-        let contains = |factors: &[Arc<Factor>], factor: &Factor| {
-            factors.iter().any(|other| other.as_ref() == factor)
-        };
         Absorbed {
-            variables: positions(&self.categorical, |input| contains(&effect.group, input)),
-            unknowns: positions(&self.opaque, |(factor, _)| contains(&effect.group, factor)),
+            variables: positions(&self.categorical, |input| {
+                input.is_determined_by(&effect.group)
+            }),
+            unknowns: positions(&self.opaque, |(factor, _)| {
+                factor.is_determined_by(&effect.group)
+            }),
             intercept: effect.intercept,
             loadings: positions(&self.opaque, |(factor, _)| {
-                contains(&effect.loadings, factor)
+                effect
+                    .loadings
+                    .iter()
+                    .any(|loading| loading.as_ref() == *factor)
             }),
         }
     }
@@ -237,6 +240,10 @@ mod tests {
             ("y ~ x:t + mul(x, t) | t", &["t:x", "mul(x, t)"]),
             ("y ~ C(a):t | a:t", &[]),
             ("y ~ C(a):t | a + t", &["C(a)[`q`]:t", "C(a)[`r`]:t"]),
+            // Transforms of only the group's factors are functions of the group
+            ("y ~ log(t) + poly(t, 2) + C(mul(t, 2)) | t", &[]),
+            ("y ~ C(a):log(t) | a:t", &[]),
+            ("y ~ mul(x, t) | x:t", &[]),
         ] {
             assert_eq!(
                 columns(source, ColumnSelection::FullRank),
@@ -251,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn fixed_effects_absorb_dependent_columns() {
+    fn fixed_effects_do_not_affect_dependent_columns() {
         let data = polars::df!(
             "x" => [1.0, 4.0, 2.0, 8.0],
             "a" => ["p", "q", "p", "q"],
@@ -260,11 +267,9 @@ mod tests {
         )
         .unwrap();
         for (source, expected) in [
-            ("C(a) ~ x", &["C(a)[`p`]", "C(a)[`q`]"][..]),
-            ("C(a) ~ x | b", &["C(a)[`q`]"]),
-            ("C(a) ~ x | a", &[]),
-            ("t ~ x | b", &["t"]),
-            ("t ~ x | t", &[]),
+            ("C(a) ~ x | b", &["C(a)[`p`]", "C(a)[`q`]"][..]),
+            ("C(a) ~ x | a", &["C(a)[`p`]", "C(a)[`q`]"]),
+            ("t ~ x | t", &["t"]),
         ] {
             let models = crate::parse(source)
                 .unwrap()
