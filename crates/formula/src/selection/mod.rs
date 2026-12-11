@@ -36,8 +36,13 @@ fn full_rank<'a>(
     let mut candidates = columns
         .enumerate()
         .map(|(position, (term, metadata))| {
-            let (function, first_levels) = variables.function(metadata);
-            let priority = (term.factors().len(), term.render(), first_levels, position);
+            let (function, reference_levels) = variables.function(metadata);
+            let priority = (
+                term.factors().len(),
+                term.render(),
+                reference_levels,
+                position,
+            );
             (priority, &metadata.name, function)
         })
         .collect::<Vec<_>>();
@@ -56,36 +61,55 @@ fn full_rank<'a>(
         .collect()
 }
 
+struct CategoricalVariable<'a> {
+    input: &'a Factor,
+    reference: usize,
+}
+
 #[derive(Default)]
 struct Variables<'a> {
-    categorical: Vec<&'a Factor>,
+    categorical: Vec<CategoricalVariable<'a>>,
     opaque: Vec<(&'a Factor, &'a ComponentKey)>,
 }
 
 impl<'a> Variables<'a> {
     fn function(&mut self, metadata: &'a ColumnMetadata) -> (Function, usize) {
         let mut function = Function::one();
-        let mut first_levels = 0;
+        let mut reference_levels = 0;
         for (factor, key, column_position) in metadata.contributions_with_positions() {
             let factor_function = match factor.as_categorical() {
                 Some((input, state)) => {
                     let levels = state.column_levels(column_position);
-                    first_levels += usize::from(levels.contains(&0));
-                    let variable = position(&mut self.categorical, input);
-                    Function::levels(variable, state.level_count(), levels)
+                    reference_levels += usize::from(levels.contains(&state.reference()));
+                    let (variable, reference) = self.categorical_variable(input, state.reference());
+                    Function::levels(variable, state.level_count(), reference, levels)
                 }
-                None => Function::unknown(position(&mut self.opaque, (factor, key))),
+                None => Function::unknown(position(&mut self.opaque, (factor, key), |opaque| {
+                    *opaque == (factor, key)
+                })),
             };
             function = &function * &factor_function;
         }
-        (function, first_levels)
+        (function, reference_levels)
+    }
+
+    /// The position and the reference level of the variable with `input`
+    ///
+    /// The variable's first factor sets its reference level. Later factors get that level, even if
+    /// their own `reference` is different.
+    fn categorical_variable(&mut self, input: &'a Factor, reference: usize) -> (usize, usize) {
+        let variable = CategoricalVariable { input, reference };
+        let index = position(&mut self.categorical, variable, |other| {
+            other.input == input
+        });
+        (index, self.categorical[index].reference)
     }
 
     /// The basis elements that `effect` absorbs
     fn absorbed(&self, effect: &FixedEffect) -> Absorbed {
         Absorbed {
-            variables: positions(&self.categorical, |input| {
-                input.is_determined_by(&effect.group)
+            variables: positions(&self.categorical, |variable| {
+                variable.input.is_determined_by(&effect.group)
             }),
             unknowns: positions(&self.opaque, |(factor, _)| {
                 factor.is_determined_by(&effect.group)
@@ -111,15 +135,11 @@ fn positions<T>(items: &[T], predicate: impl Fn(&T) -> bool) -> BTreeSet<usize> 
         .collect()
 }
 
-/// The position of `item` in `items`, after appending it if it isn't there
-fn position<T: PartialEq>(items: &mut Vec<T>, item: T) -> usize {
-    items
-        .iter()
-        .position(|existing| *existing == item)
-        .unwrap_or_else(|| {
-            items.push(item);
-            items.len() - 1
-        })
+fn position<T>(items: &mut Vec<T>, item: T, predicate: impl Fn(&T) -> bool) -> usize {
+    items.iter().position(predicate).unwrap_or_else(|| {
+        items.push(item);
+        items.len() - 1
+    })
 }
 
 #[cfg(test)]
@@ -198,6 +218,67 @@ mod tests {
                     "C(a)[`r`]",
                     "C(b)[`v`]",
                 ],
+            ),
+        ] {
+            assert_eq!(
+                columns(source, ColumnSelection::FullRank),
+                expected,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn full_rank_drops_the_reference_level_if_it_is_redundant() {
+        for (source, expected) in [
+            (
+                "y ~ C(a, ref='q')",
+                &["1", "C(a, ref='q')[`p`]", "C(a, ref='q')[`r`]"][..],
+            ),
+            // Without an intercept or a fixed effect, no level is redundant
+            (
+                "y ~ C(a, ref='q') - 1",
+                &[
+                    "C(a, ref='q')[`p`]",
+                    "C(a, ref='q')[`q`]",
+                    "C(a, ref='q')[`r`]",
+                ],
+            ),
+            (
+                "y ~ C(a, ref='q') - 1 | b",
+                &["C(a, ref='q')[`p`]", "C(a, ref='q')[`r`]"],
+            ),
+            (
+                "y ~ C(a, ref='r')*C(b, ref='v')",
+                &[
+                    "1",
+                    "C(a, ref='r')[`p`]",
+                    "C(a, ref='r')[`q`]",
+                    "C(b, ref='v')[`u`]",
+                    "C(a, ref='r')[`p`]:C(b, ref='v')[`u`]",
+                    "C(a, ref='r')[`q`]:C(b, ref='v')[`u`]",
+                ],
+            ),
+            (
+                "y ~ C(a, bin={'pq': ['p', 'q']}, ref='pq')",
+                &["1", "C(a, bin={'pq': ['p', 'q']}, ref='pq')[`r`]"],
+            ),
+            // Each term drops its own reference
+            (
+                "y ~ C(a, ref='q') + x + x:C(a, ref='r')",
+                &[
+                    "1",
+                    "C(a, ref='q')[`p`]",
+                    "C(a, ref='q')[`r`]",
+                    "x",
+                    "C(a, ref='r')[`p`]:x",
+                    "C(a, ref='r')[`q`]:x",
+                ],
+            ),
+            // The columns of the first term span those of the second
+            (
+                "y ~ C(a, ref='p') + C(a, ref='q')",
+                &["1", "C(a, ref='p')[`q`]", "C(a, ref='p')[`r`]"],
             ),
         ] {
             assert_eq!(
