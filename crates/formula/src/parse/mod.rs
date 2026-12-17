@@ -1003,7 +1003,7 @@ fn lower_i_call(arguments: Vec<TransformCallArgument>) -> Result<Term, Transform
     }
 }
 
-/// Builds a categorically encoded factor `C(f, ...)` and adds its keywords
+/// Builds a categorically encoded factor `C(f, ...)` and adds the keywords of `i`
 fn categorical(
     factor: Arc<Factor>,
     keywords: BTreeMap<String, ParameterValue>,
@@ -1026,11 +1026,16 @@ fn categorical(
                     value,
                 }),
         )
-        .chain(
-            keywords
-                .into_iter()
-                .map(|(name, value)| TransformCallArgument::Keyword { name, value }),
-        )
+        .chain(keywords.into_iter().map(|(name, value)| {
+            // As in fixest, the `ref` of `i` always leaves its levels out
+            let name = match name.as_str() {
+                CategoricalDefinition::REFERENCE_PARAMETER => {
+                    CategoricalDefinition::OMIT_PARAMETER.to_owned()
+                }
+                _ => name,
+            };
+            TransformCallArgument::Keyword { name, value }
+        }))
         .collect();
 
     Factor::try_from(TransformCall {
@@ -1243,7 +1248,7 @@ mod tests {
             "y ~ C(x, keep=['b'], omit='a')",
             "y ~ C(x, omit='a', ref='b')",
             "y ~ C(x, keep=['a', 'b'], ref='b')",
-            "y ~ i(C(x, omit='a'), ref='b')",
+            "y ~ i(x, keep=['a', 'b'], ref='b')",
         ] {
             let error = parse(source).unwrap_err().to_string();
             assert!(
@@ -1295,8 +1300,9 @@ mod tests {
             ("y ~ i(f, C(g), omit2='b')", "y ~ C(f):C(g, omit='b')"),
             (
                 "y ~ i(f, g, ref='a', ref2='b')",
-                "y ~ C(f, ref='a'):C(g, ref='b')",
+                "y ~ C(f, omit='a'):C(g, omit='b')",
             ),
+            ("y ~ i(f, ref=['a', 'b'])", "y ~ C(f, omit=['a', 'b'])"),
             (
                 "y ~ i(C(f, bin={'ab': ['a', 'b']}), x, omit='ab')",
                 "y ~ C(f, bin={'ab': ['a', 'b']}, omit='ab'):x",
@@ -1328,6 +1334,8 @@ mod tests {
                 "y ~ i(C(f, omit='a'), x, omit='b')",
                 "duplicate keyword `omit`",
             ),
+            ("y ~ i(f, omit='a', ref='b')", "duplicate keyword `omit`"),
+            ("y ~ i(C(f, omit='a'), ref='b')", "duplicate keyword `omit`"),
             ("y ~ log(i(f))", "`i` can only be used as a term"),
         ] {
             let error = parse(source).unwrap_err().to_string();
