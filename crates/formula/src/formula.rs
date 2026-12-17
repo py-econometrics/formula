@@ -1642,7 +1642,9 @@ pub(crate) fn transform_term_factors(
     data: &DataFrame,
 ) -> Result<Vec<FittedFactor>, ModelError> {
     let mut factors = transform_factors(&schedule_factors(terms, false), data)?;
-    let (_, valid_inputs) = valid_variable_rows(terms, data).map_err(TransformError::from)?;
+    // Nothing is learned here, so infinity passes through as it does in arithmetic
+    let (_, valid_inputs) =
+        valid_variable_rows(terms, data, present_rows).map_err(TransformError::from)?;
     let valid_codes = factors
         .iter()
         .filter_map(|factor| factor.output.codes())
@@ -1670,7 +1672,8 @@ pub(crate) fn nullify_invalid_variable_rows<'a>(
     terms: &[&Term],
     data: &'a DataFrame,
 ) -> Result<Cow<'a, DataFrame>, TransformError> {
-    let (variables, validity_mask) = valid_variable_rows(terms, data)?;
+    let (variables, validity_mask) =
+        valid_variable_rows(terms, data, |column| valid_rows(column.name().clone()))?;
     let Some(valid) = validity_mask else {
         return Ok(Cow::Borrowed(data));
     };
@@ -1689,18 +1692,15 @@ pub(crate) fn nullify_invalid_variable_rows<'a>(
 fn valid_variable_rows(
     terms: &[&Term],
     data: &DataFrame,
+    check: impl Fn(&Column) -> Expr,
 ) -> PolarsResult<(DataFrame, Option<Bitmap>)> {
     let names = schedule_factors(terms, false)
         .iter()
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
     let variables = data.select(names)?;
-    // Parallelize finiteness checks across columns using Polars
-    let checks = variables
-        .columns()
-        .iter()
-        .map(|column| valid_rows(column.name().clone()))
-        .collect::<Vec<_>>();
+    // Parallelize checks across columns using Polars
+    let checks = variables.columns().iter().map(check).collect::<Vec<_>>();
     let validity_mask = variables
         .clone()
         .lazy()
@@ -1722,6 +1722,17 @@ fn valid_variable_rows(
         .filter(|valid| valid.unset_bits() > 0);
 
     Ok((variables, validity_mask))
+}
+
+/// Whether each value of `column` is non-null and, if a float, not NaN
+fn present_rows(column: &Column) -> Expr {
+    let variable = Expr::Column(column.name().clone());
+    let present = variable.clone().is_not_null();
+    if column.dtype().is_float() {
+        present.and(variable.is_not_nan())
+    } else {
+        present
+    }
 }
 
 /// Whether each value of the column `name` is non-null and, if a float, finite

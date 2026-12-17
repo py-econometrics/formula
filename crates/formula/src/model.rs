@@ -7,7 +7,7 @@ use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
 use crate::{Formula, FormulaColumn};
 use polars::error::{PolarsError, PolarsResult};
-use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal};
+use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, IntoLazy, all_horizontal};
 use std::collections::{BTreeMap, HashSet};
 
 #[derive(Clone, Debug)]
@@ -247,22 +247,8 @@ fn validity<'a>(
         // Columns of the same name have the same values
         .filter(|column| seen.insert(column.data().name()))
         .map(|column| {
-            let factor = column.term().as_factor();
-            let is_variable = factor.is_some_and(|factor| factor.column().is_some());
             let column = column.data();
-            let name = column.name().clone();
-            let check = if is_variable {
-                // A variable's non-null values are guaranteed to be finite
-                debug_assert!(
-                    !column.dtype().is_float()
-                        || column.is_finite().is_ok_and(|finite| finite.all()),
-                    "the variable `{name}` has a non-null value that isn't finite"
-                );
-                Expr::Column(name).is_not_null()
-            } else {
-                valid_rows(name)
-            };
-            (column.clone(), check)
+            (column.clone(), valid_rows(column.name().clone()))
         })
         .unzip();
     if checks.is_empty() {
@@ -1727,6 +1713,37 @@ mod tests {
             let prediction = data.slice(2, 2);
             let transformed = model.transform(&prediction).unwrap();
             assert_eq!(mask(transformed.is_valid().unwrap()), [Some(false); 2]);
+        }
+
+        #[test]
+        fn infinite_inputs_pass_through_transform() {
+            let training =
+                polars::df!("y" => [1.0, 2.0, 4.0], "x" => [1.0, 2.0, f64::INFINITY]).unwrap();
+            let prediction =
+                polars::df!("y" => [1.0; 3], "x" => [f64::INFINITY, f64::NEG_INFINITY, f64::NAN])
+                    .unwrap();
+            for (source, name, expected) in [
+                ("y ~ x", "x", [Some(f64::INFINITY), Some(f64::NEG_INFINITY)]),
+                ("y ~ exp(x)", "exp(x)", [Some(f64::INFINITY), Some(0.0)]),
+                // A transform that learns from its argument leaves out what it cannot learn from
+                ("y ~ center(x)", "center(x)", [None, None]),
+            ] {
+                let models = crate::parse(source)
+                    .unwrap()
+                    .fit(&training, ColumnSelection::FullRank)
+                    .unwrap();
+                let model = models.iter().next().unwrap();
+                // Fitting still empties the row with the infinite value
+                let fitted = model.frame().unwrap();
+                assert_eq!(fitted.column(name).unwrap().f64().unwrap().get(2), None);
+
+                let transformed = model.transform(&prediction).unwrap();
+                let frame = transformed.frame().unwrap();
+                let values = frame.column(name).unwrap().f64().unwrap();
+                assert_eq!(values.iter().collect::<Vec<_>>()[..2], expected, "{source}");
+                assert_eq!(values.get(2), None, "{source}");
+                assert_eq!(transformed.is_valid().unwrap().get(0), Some(false));
+            }
         }
 
         #[test]
