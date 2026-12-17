@@ -676,7 +676,8 @@ fn postfix<'i, L: ParseLayer>(
             node.annotation(cursor)
         }))
     } else {
-        '^'.value(Postfix(
+        let pow = alt(("^", "**"));
+        pow.value(Postfix(
             POWER_PRECEDENCE,
             |cursor, base: ast::ExpressionAst<L>| {
                 let exponent = cut_err(preceded(multispace0, parse_exponent)).parse_next(cursor)?;
@@ -688,7 +689,7 @@ fn postfix<'i, L: ParseLayer>(
     }
 }
 
-/// A positive integer exponent of `^`.
+/// A positive integer exponent of `^` or `**`.
 fn parse_exponent(cursor: &mut &str) -> ModalResult<u32> {
     take_while(1.., |c: char| c.is_ascii_digit())
         .try_map(str::parse::<u32>)
@@ -1178,6 +1179,8 @@ mod tests {
             ("y ~ (a + b)^4294967295", "y ~ a + b + a:b"),
             ("y ~ (a + b) ^ 2 + x", "y ~ a + b + a:b + x"),
             ("y ~ a^2", "y ~ a"),
+            ("y ~ (a + b)**2", "y ~ a + b + a:b"),
+            ("y ~ c*a:(a + b) ** 2", "y ~ c*a:(a + b)^2"),
             // `^` binds more tightly than `:` and `*`.
             ("y ~ x:(a + b)^2", "y ~ x:a + x:b + x:a:b"),
             ("y ~ x*(a + b)^2", "y ~ x*(a + b + a:b)"),
@@ -1193,6 +1196,7 @@ mod tests {
             "y ~ (a + b)^-1",
             "y ~ (a + b)^2.5",
             "y ~ (a + b)^",
+            "y ~ a** b",
             "y ~ x | (f + g)^2",
             "y ~ (x + [z ~ w])^2",
         ] {
