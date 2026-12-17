@@ -14,11 +14,11 @@ use crate::transform::{
 use polars::prelude::{PlSmallStr, Scalar};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use winnow::ascii::{Caseless, multispace0};
+use winnow::ascii::{Caseless, float, multispace0};
 use winnow::combinator::Infix::{Left, Right};
 use winnow::combinator::{
-    Postfix, Prefix, alt, cut_err, delimited, eof, expression, fail, opt, peek, preceded, repeat,
-    separated, terminated,
+    Postfix, Prefix, alt, cut_err, delimited, eof, expression, fail, not, opt, peek, preceded,
+    repeat, separated, terminated,
 };
 use winnow::error::{
     ContextError, ErrMode, FromExternalError, ParseError, StrContext, StrContextValue,
@@ -111,10 +111,6 @@ pub(crate) fn is_identifier_character(c: char) -> bool {
 
 fn is_argument_boundary(c: char) -> bool {
     c.is_whitespace() || matches!(c, ',' | ')' | ']' | '}')
-}
-
-fn parse_bare_token<'i>(cursor: &mut &'i str) -> ModalResult<&'i str> {
-    take_while(1.., |c: char| !is_argument_boundary(c)).parse_next(cursor)
 }
 
 pub(crate) fn parse_scalar(cursor: &mut &str) -> ModalResult<Scalar> {
@@ -236,17 +232,18 @@ fn has_float_marker(token: &str) -> bool {
 }
 
 fn parse_literal_number(cursor: &mut &str) -> ModalResult<Scalar> {
-    alt((
-        parse_bare_token
-            .verify(|token: &str| !has_float_marker(token))
-            .try_map(str::parse::<i64>)
-            .map(Scalar::from),
-        parse_bare_token
-            .verify(|token: &str| has_float_marker(token))
-            .try_map(str::parse::<f64>)
-            .verify(|value: &f64| value.is_finite())
-            .map(Scalar::from),
-    ))
+    terminated(
+        float::<_, f64, ErrMode<ContextError>>.with_taken(),
+        // `2nd` is a name
+        not(one_of(is_identifier_character)),
+    )
+    .verify_map(|(value, token): (f64, &str)| {
+        if has_float_marker(token) {
+            value.is_finite().then(|| Scalar::from(value))
+        } else {
+            token.parse::<i64>().ok().map(Scalar::from)
+        }
+    })
     .parse_next(cursor)
 }
 
