@@ -1289,6 +1289,7 @@ mod tests {
     fn i_calls_lower_to_categorical_interactions() {
         for (source, expected) in [
             ("y ~ i(f)", "y ~ C(f)"),
+            ("y ~ i(f, ref=[])", "y ~ C(f, ref=[])"),
             ("y ~ i(f, x)", "y ~ C(f):x"),
             ("y ~ i(f, x, omit='a')", "y ~ C(f, omit='a'):x"),
             ("y ~ i(f, g, keep2=['b'])", "y ~ C(f):C(g, keep=['b'])"),

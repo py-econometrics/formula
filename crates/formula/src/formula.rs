@@ -571,6 +571,24 @@ impl Term {
         }
     }
 
+    /// Whether the term has one categorical variable and that has no reference level
+    pub(crate) fn lacks_reference(&self) -> bool {
+        let mut definitions = self
+            .factors()
+            .iter()
+            .filter_map(|factor| match &factor.kind {
+                FactorKind::Call {
+                    transform: Transform::C(categorical),
+                    ..
+                } => Some(categorical.definition()),
+                _ => None,
+            });
+        match (definitions.next(), definitions.next()) {
+            (Some(definition), None) => !definition.has_reference(),
+            _ => false,
+        }
+    }
+
     /// The source factor for a term's columns
     fn source(&self) -> Option<&Arc<Factor>> {
         match &self.kind {
@@ -2352,6 +2370,7 @@ mod tests {
             "add(x, 1.00001e18)",
             "C(`group name`, omit='a')",
             "C(`group name`, keep=['a', 'b'])",
+            "C(x, ref=[])",
         ] {
             let original = parse_expression.parse(source).unwrap();
             let label = original

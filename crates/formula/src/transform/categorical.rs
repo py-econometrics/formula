@@ -54,6 +54,8 @@ pub(crate) enum LevelSelection {
     Omit(Levels),
     Keep(Levels),
     Reference(Scalar),
+    /// No level is the reference, written `ref=[]`
+    NoReference,
 }
 
 impl LevelSelection {
@@ -64,6 +66,10 @@ impl LevelSelection {
             Self::Reference(level) => (
                 CategoricalDefinition::REFERENCE_PARAMETER,
                 Levels::Scalar(level.clone()),
+            ),
+            Self::NoReference => (
+                CategoricalDefinition::REFERENCE_PARAMETER,
+                Levels::List(Vec::new()),
             ),
         }
     }
@@ -150,9 +156,12 @@ impl CategoricalDefinition {
             },
             (None, None, Some(reference)) => match reference {
                 ParameterValue::Scalar(level) => Some(LevelSelection::Reference(level)),
+                ParameterValue::List(levels) if levels.is_empty() => {
+                    Some(LevelSelection::NoReference)
+                }
                 _ => {
                     return Err(TransformError::InvalidParameter(
-                        "`ref` must be a scalar".into(),
+                        "`ref` must be a scalar or an empty list".into(),
                     ));
                 }
             },
@@ -163,6 +172,10 @@ impl CategoricalDefinition {
             }
         };
         Ok(Self::new(selection, bins))
+    }
+
+    pub(crate) fn has_reference(&self) -> bool {
+        self.selection != Some(LevelSelection::NoReference)
     }
 
     fn levels_name(levels: &Levels) -> String {
