@@ -2352,6 +2352,7 @@ mod tests {
             "add(x, 1.00001e18)",
             "C(`group name`, omit='a')",
             "C(`group name`, keep=['a', 'b'])",
+            "C(x, omit=\"it's\", bin={\"b's\": [\"a\", 'say \"a\"']})",
         ] {
             let original = parse_expression.parse(source).unwrap();
             let label = original
