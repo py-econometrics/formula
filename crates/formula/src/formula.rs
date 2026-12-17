@@ -2437,6 +2437,14 @@ mod tests {
                 ],
             ),
             (
+                "y ~ bs(x, df=1, degree=1) + bs(x, df=2, degree=1, include_intercept=true) - 1",
+                &[
+                    "bs(x, df=1, degree=1, include_intercept=false)[1]",
+                    "bs(x, df=2, degree=1, include_intercept=true)[0]",
+                    "bs(x, df=2, degree=1, include_intercept=true)[1]",
+                ],
+            ),
+            (
                 "y ~ C(x) - 1",
                 &["C(x)[`1.0`]", "C(x)[`2.0`]", "C(x)[`3.0`]"],
             ),
