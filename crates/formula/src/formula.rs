@@ -1690,16 +1690,27 @@ fn valid_variable_rows(
     terms: &[&Term],
     data: &DataFrame,
 ) -> PolarsResult<(DataFrame, Option<Bitmap>)> {
-    let names = schedule_factors(terms, false)
+    let scheduled = schedule_factors(terms, false);
+    let names = scheduled
         .iter()
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
     let variables = data.select(names)?;
+    let numeric = numeric_variables(terms, &scheduled);
     // Parallelize finiteness checks across columns using Polars
     let checks = variables
         .columns()
         .iter()
-        .map(|column| valid_rows(column.name().clone()))
+        .map(|column| {
+            let name = column.name().clone();
+            if column.dtype().is_float() && !numeric.contains(name.as_str()) {
+                // Infinity is a level like any other
+                let variable = Expr::Column(name);
+                variable.clone().is_not_null().and(variable.is_not_nan())
+            } else {
+                valid_rows(name)
+            }
+        })
         .collect::<Vec<_>>();
     let validity_mask = variables
         .clone()
@@ -1722,6 +1733,20 @@ fn valid_variable_rows(
         .filter(|valid| valid.unset_bits() > 0);
 
     Ok((variables, validity_mask))
+}
+
+/// The variables that a term or a transform uses as numbers, not only as the levels of `C` or `F`
+fn numeric_variables<'a>(terms: &[&'a Term], scheduled: &'a [Arc<Factor>]) -> BTreeSet<&'a str> {
+    let arguments = scheduled
+        .iter()
+        .filter_map(|factor| factor.call())
+        .filter(|call| !matches!(call.transform, Transform::C(_) | Transform::F(_)))
+        .flat_map(|call| call.inputs);
+    let sources = terms.iter().filter_map(|term| term.source());
+    sources
+        .chain(arguments)
+        .filter_map(|factor| factor.column())
+        .collect()
 }
 
 /// Whether each value of the column `name` is non-null and, if a float, finite
