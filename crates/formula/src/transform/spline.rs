@@ -11,20 +11,31 @@ use polars::prelude::{
 };
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
+enum Knots {
+    /// This many quantiles of the training data
+    Quantiles(usize),
+    /// These values, in ascending order
+    Values(Vec<f64>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SplineDefinition {
-    df: usize,
+    /// The knots between the smallest and the largest value
+    knots: Knots,
     degree: usize,
     include_intercept: bool,
 }
 
 impl SplineDefinition {
     pub(crate) const DF_PARAMETER: &str = "df";
+    pub(crate) const KNOTS_PARAMETER: &str = "knots";
     pub(crate) const DEGREE_PARAMETER: &str = "degree";
     pub(crate) const INTERCEPT_PARAMETER: &str = "include_intercept";
 
     pub(crate) fn from_parameters(
         df: Option<ParameterValue>,
+        knots: Option<ParameterValue>,
         degree: Option<ParameterValue>,
         include_intercept: Option<ParameterValue>,
     ) -> Result<Self, TransformError> {
@@ -42,29 +53,71 @@ impl SplineDefinition {
         };
 
         let minimum = degree + usize::from(include_intercept);
-        let df = count(Self::DF_PARAMETER, df)?.unwrap_or(minimum);
-        if df < minimum {
-            return Err(TransformError::InvalidParameter(format!(
-                "`df` must be at least {minimum}"
-            )));
-        }
+        let knots = match (count(Self::DF_PARAMETER, df)?, knots) {
+            (None, None) => Knots::Quantiles(0),
+            (Some(df), None) if df >= minimum => Knots::Quantiles(df - minimum),
+            (Some(_), None) => {
+                return Err(TransformError::InvalidParameter(format!(
+                    "`df` must be at least {minimum}"
+                )));
+            }
+            (None, Some(ParameterValue::List(knots))) => {
+                let mut values = knots
+                    .into_iter()
+                    .map(|knot| number(Self::KNOTS_PARAMETER, &ParameterValue::Scalar(knot)))
+                    .collect::<Result<Vec<_>, _>>()?;
+                values.sort_by(f64::total_cmp);
+                Knots::Values(values)
+            }
+            (None, Some(_)) => {
+                return Err(TransformError::InvalidParameter(
+                    "`knots` must be a list".into(),
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(TransformError::InvalidParameter(
+                    "`df` and `knots` are mutually exclusive".into(),
+                ));
+            }
+        };
         Ok(Self {
-            df,
+            knots,
             degree,
             include_intercept,
         })
     }
 
     /// The keyword arguments in the order in which they are printed
-    fn keywords(&self) -> Vec<(&'static str, Scalar)> {
+    fn keywords(&self) -> Vec<(&'static str, ParameterValue)> {
+        let knots = match &self.knots {
+            Knots::Quantiles(_) => {
+                let df = Scalar::from(self.df() as i64);
+                (Self::DF_PARAMETER, ParameterValue::Scalar(df))
+            }
+            Knots::Values(knots) => {
+                let knots = knots.iter().copied().map(Scalar::from).collect();
+                (Self::KNOTS_PARAMETER, ParameterValue::List(knots))
+            }
+        };
+        let degree = Scalar::from(self.degree as i64);
+        let include_intercept = Scalar::from(self.include_intercept);
         vec![
-            (Self::DF_PARAMETER, Scalar::from(self.df as i64)),
-            (Self::DEGREE_PARAMETER, Scalar::from(self.degree as i64)),
+            knots,
+            (Self::DEGREE_PARAMETER, ParameterValue::Scalar(degree)),
             (
                 Self::INTERCEPT_PARAMETER,
-                Scalar::from(self.include_intercept),
+                ParameterValue::Scalar(include_intercept),
             ),
         ]
+    }
+
+    /// The number of columns
+    fn df(&self) -> usize {
+        let knots = match &self.knots {
+            Knots::Quantiles(count) => *count,
+            Knots::Values(knots) => knots.len(),
+        };
+        knots + self.degree + usize::from(self.include_intercept)
     }
 
     /// The position of the first basis function that is a column
@@ -73,7 +126,7 @@ impl SplineDefinition {
     }
 
     pub(super) fn components(&self) -> Vec<ComponentKey> {
-        (self.first()..self.first() + self.df)
+        (self.first()..self.first() + self.df())
             .map(|position| ComponentKey::Scalar(Scalar::from(position as i64)))
             .collect()
     }
@@ -98,6 +151,24 @@ fn count(name: &str, value: Option<ParameterValue>) -> Result<Option<usize>, Tra
     }
 }
 
+fn number(name: &str, value: &ParameterValue) -> Result<f64, TransformError> {
+    match scalar(value) {
+        Some(AnyValue::Int64(value)) => Ok(value as f64),
+        Some(AnyValue::Float64(value)) => Ok(value),
+        _ => Err(TransformError::InvalidParameter(format!(
+            "`{name}` must be a number"
+        ))),
+    }
+}
+
+/// Prints every digit of a float, so that different values have different names
+fn render_scalar(value: &Scalar) -> String {
+    match value.as_any_value() {
+        AnyValue::Float64(value) => format!("{value:?}"),
+        value => value.to_string(),
+    }
+}
+
 impl TransformDefinition for SplineDefinition {
     fn name(&self) -> &'static str {
         "bs"
@@ -112,17 +183,21 @@ impl TransformDefinition for SplineDefinition {
     }
 
     fn parameters(&self) -> BTreeMap<&'static str, ParameterValue> {
-        let keywords = self.keywords().into_iter();
-        keywords
-            .map(|(name, value)| (name, ParameterValue::Scalar(value)))
-            .collect()
+        self.keywords().into_iter().collect()
     }
 
     fn call_name(&self, arguments: &[&str]) -> PlSmallStr {
         let keywords = self
             .keywords()
             .iter()
-            .map(|(name, value)| format!("{name}={}", value.as_any_value()))
+            .map(|(name, value)| match value {
+                ParameterValue::Scalar(value) => format!("{name}={}", render_scalar(value)),
+                ParameterValue::List(values) => {
+                    let values = values.iter().map(render_scalar).collect::<Vec<_>>();
+                    format!("{name}=[{}]", values.join(", "))
+                }
+                ParameterValue::Map(_) => unreachable!("no parameter is a map"),
+            })
             .collect::<Vec<_>>();
         let keywords = keywords.iter().map(String::as_str);
         call_name(self.name(), arguments.iter().copied().chain(keywords))
@@ -209,15 +284,26 @@ impl Definition<SplineState> for SplineDefinition {
             ));
         }
 
-        let interior = self.first() + self.df - self.degree - 1;
         let mut knots = vec![lower; self.degree + 1];
-        // R and Formulaic round the probabilities like this. Among tied values, the last digit can
-        // decide whether a knot equals them or lies just above
-        let step = 1.0 / (interior + 1) as f64;
-        for index in 1..=interior {
-            let probability = index as f64 * step;
-            let knot = values.quantile_reduce(probability, QuantileMethod::Linear)?;
-            knots.push(knot.as_any_value().try_extract::<f64>()?);
+        match &self.knots {
+            Knots::Quantiles(count) => {
+                // R and Formulaic round the probabilities like this. Among tied values, the last
+                // digit can decide whether a knot equals them or lies just above
+                let step = 1.0 / (count + 1) as f64;
+                for index in 1..=*count {
+                    let probability = index as f64 * step;
+                    let knot = values.quantile_reduce(probability, QuantileMethod::Linear)?;
+                    knots.push(knot.as_any_value().try_extract::<f64>()?);
+                }
+            }
+            Knots::Values(values) => {
+                if let Some(knot) = values.iter().find(|&&knot| knot < lower || knot > upper) {
+                    return Err(TransformError::InvalidParameter(format!(
+                        "the knot {knot} is outside of the bounds {lower} and {upper}"
+                    )));
+                }
+                knots.extend(values);
+            }
         }
         knots.resize(knots.len() + self.degree + 1, upper);
         Ok(SplineState {
@@ -235,7 +321,7 @@ impl Definition<SplineState> for SplineDefinition {
         let (lower, upper) = (state.knots[0], state.knots[state.knots.len() - 1]);
         let height = input.len();
         // Non-finite values become missing
-        let mut columns = vec![vec![None; height]; self.first() + self.df];
+        let mut columns = vec![vec![None; height]; self.first() + self.df()];
         let mut values = vec![0.0; self.degree + 1];
         for (row, x) in input.cast(&DataType::Float64)?.f64()?.iter().enumerate() {
             let Some(x) = x.filter(|x| x.is_finite()) else {
@@ -281,7 +367,7 @@ mod tests {
         values: &[f64],
     ) -> Result<Fitted<SplineDefinition, SplineState>, TransformError> {
         let definition = SplineDefinition {
-            df,
+            knots: Knots::Quantiles(df - degree - usize::from(include_intercept)),
             degree,
             include_intercept,
         };
@@ -310,6 +396,31 @@ mod tests {
         let output = fit((4, 2, true), &x)?.transform(&input)?;
         assert_row(&output, 0, &[1.0, 0.0, 0.0, 0.0]);
         assert_row(&output, 1, &[0.25, 0.6875, 0.0625, 0.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn given_knots_replace_the_quantiles() -> Result<(), TransformError> {
+        let input = prepare(&[0.0, 1.0, 2.0, 8.0].map(Some));
+        let mut definition = SplineDefinition {
+            knots: Knots::Values(vec![4.0]),
+            degree: 1,
+            include_intercept: false,
+        };
+        let output = Fitted::fit(definition.clone(), &input)?.transform(&input)?;
+        assert_row(&output, 1, &[0.25, 0.0]);
+        assert_row(&output, 3, &[0.0, 1.0]);
+
+        // As in R, knots on the upper bound move the largest value to another column
+        definition.knots = Knots::Values(vec![8.0, 8.0]);
+        let output = Fitted::fit(definition.clone(), &input)?.transform(&input)?;
+        assert_row(&output, 3, &[0.0, 1.0, 0.0]);
+
+        for knot in [-1.0, 9.0] {
+            definition.knots = Knots::Values(vec![knot]);
+            let error = definition.fit(&input).unwrap_err().to_string();
+            assert!(error.contains(&format!("the knot {knot} is outside of the bounds 0 and 8")));
+        }
         Ok(())
     }
 

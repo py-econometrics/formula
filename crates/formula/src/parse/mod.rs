@@ -918,15 +918,14 @@ impl TryFrom<TransformCall> for Factor {
                     }
                 }
                 let df = keywords.remove(SplineDefinition::DF_PARAMETER);
+                let knots = keywords.remove(SplineDefinition::KNOTS_PARAMETER);
                 let degree = keywords.remove(SplineDefinition::DEGREE_PARAMETER);
                 let intercept = keywords.remove(SplineDefinition::INTERCEPT_PARAMETER);
                 keywords.reject_unexpected("bs")?;
-                let definition =
-                    SplineDefinition::from_parameters(df, degree, intercept).map_err(|error| {
-                        TransformCallError::InvalidParameter {
-                            transform: "bs",
-                            message: error.to_string(),
-                        }
+                let definition = SplineDefinition::from_parameters(df, knots, degree, intercept)
+                    .map_err(|error| TransformCallError::InvalidParameter {
+                        transform: "bs",
+                        message: error.to_string(),
                     })?;
 
                 Transform::Bs(Fit::Unfitted(definition))
@@ -2082,6 +2081,10 @@ mod tests {
             parse("y ~ bs(x, 5)").unwrap(),
             parse("y ~ bs(x, df=5)").unwrap(),
         );
+        assert_eq!(
+            parse("y ~ bs(x, knots=[5, 2])").unwrap(),
+            parse("y ~ bs(x, knots=[2.0, 5.0])").unwrap(),
+        );
         for (source, message) in [
             ("y ~ bs(x, 5, df=5)", "duplicate keyword `df`"),
             ("y ~ bs(x, 5, 3)", "expected one input and an optional `df`"),
@@ -2099,7 +2102,13 @@ mod tests {
                 "y ~ bs(x, df=5, include_intercept=1)",
                 "`include_intercept` must be a boolean",
             ),
-            ("y ~ bs(x, df=5, knots=[1])", "unexpected keywords"),
+            (
+                "y ~ bs(x, df=5, knots=[1])",
+                "`df` and `knots` are mutually exclusive",
+            ),
+            ("y ~ bs(x, knots=1)", "`knots` must be a list"),
+            ("y ~ bs(x, knots=['a'])", "`knots` must be a number"),
+            ("y ~ bs(x, df=5, knot=1)", "unexpected keywords"),
         ] {
             let error = parse(source).unwrap_err().to_string();
             assert!(error.contains(message), "{source}: {error}");
