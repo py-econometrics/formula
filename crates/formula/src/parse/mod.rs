@@ -277,7 +277,17 @@ fn parse_loadings(cursor: &mut &str) -> ModalResult<(Arc<Factor>, Vec<Arc<Factor
 }
 
 fn parse_factor(cursor: &mut &str) -> ModalResult<Factor> {
-    alt((parse_transform_call, parse_column)).parse_next(cursor)
+    // A number alone is not a factor
+    let arithmetic =
+        || parse_transform_argument_positional.verify(|factor| factor.literal().is_none());
+    alt((
+        // `I(x + z)` and `{x + z}` mark arithmetic outside of an argument
+        delimited("I(", cut_err(arithmetic()), cut_err(')')),
+        delimited('{', cut_err(arithmetic()), cut_err('}')),
+        parse_transform_call,
+        parse_column,
+    ))
+    .parse_next(cursor)
 }
 
 fn parse_column(cursor: &mut &str) -> ModalResult<Factor> {
@@ -1267,6 +1277,8 @@ mod tests {
                 "y ~ i(f, x + 1) | g[x^2]",
                 "y ~ i(f, add(x, 1)) | g[pow(x, 2)]",
             ),
+            ("I(y - x) ~ I(x**2)*w", "sub(y, x) ~ pow(x, 2)*w"),
+            ("y ~ {x + z}:w + I(x)", "y ~ add(x, z):w + x"),
         ] {
             assert_eq!(parse(source).unwrap(), parse(expected).unwrap(), "{source}");
         }
@@ -1276,6 +1288,11 @@ mod tests {
             "y ~ log((x)",
             "y ~ log(x z)",
             "y ~ log(x:z)",
+            "y ~ I()",
+            "y ~ I(x, z)",
+            "y ~ I(2)*x",
+            "y ~ {0}",
+            "y ~ {x + z",
         ] {
             assert!(parse(source).is_err(), "{source}");
         }
