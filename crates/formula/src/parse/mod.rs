@@ -995,9 +995,17 @@ fn lower_i_call(arguments: Vec<TransformCallArgument>) -> Result<Term, Transform
             } else {
                 Arc::new(categorical(Arc::clone(var), second)?)
             };
-            Ok([Arc::new(categorical(Arc::clone(factor), first)?), var]
-                .into_iter()
-                .collect())
+            let mut factor = categorical(Arc::clone(factor), first)?;
+            // As in fixest, the slopes `i(f, x)` have no reference level by default
+            if let FactorKind::Call {
+                transform: Transform::C(Fit::Unfitted(definition)),
+                ..
+            } = &mut factor.kind
+                && !var.is_categorical()
+            {
+                definition.remove_default_reference();
+            }
+            Ok([Arc::new(factor), var].into_iter().collect())
         }
         _ => Err(invalid("expected one or two arguments".into())),
     }
@@ -1290,7 +1298,9 @@ mod tests {
         for (source, expected) in [
             ("y ~ i(f)", "y ~ C(f)"),
             ("y ~ i(f, ref=[])", "y ~ C(f, ref=[])"),
-            ("y ~ i(f, x)", "y ~ C(f):x"),
+            ("y ~ i(f, x)", "y ~ C(f, ref=[]):x"),
+            ("y ~ i(C(f, ref='a'), x)", "y ~ C(f, ref='a'):x"),
+            ("y ~ i(f, C(g))", "y ~ C(f):C(g)"),
             ("y ~ i(f, x, omit='a')", "y ~ C(f, omit='a'):x"),
             ("y ~ i(f, g, keep2=['b'])", "y ~ C(f):C(g, keep=['b'])"),
             ("y ~ i(f, C(g), omit2='b')", "y ~ C(f):C(g, omit='b')"),
@@ -1308,7 +1318,7 @@ mod tests {
             ),
             (
                 "y ~ i(f, x):z + sw(i(f, x), w)",
-                "y ~ C(f):x:z + sw(C(f):x, w)",
+                "y ~ C(f, ref=[]):x:z + sw(C(f, ref=[]):x, w)",
             ),
         ] {
             assert_eq!(parse(source).unwrap(), parse(expected).unwrap(), "{source}");

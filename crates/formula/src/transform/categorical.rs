@@ -178,6 +178,11 @@ impl CategoricalDefinition {
         self.selection != Some(LevelSelection::NoReference)
     }
 
+    /// Removes the reference level unless `omit`, `keep` or `ref` selects levels
+    pub(crate) fn remove_default_reference(&mut self) {
+        self.selection.get_or_insert(LevelSelection::NoReference);
+    }
+
     fn levels_name(levels: &Levels) -> String {
         match levels {
             Levels::Scalar(level) => Self::value_name(level),
