@@ -336,6 +336,13 @@ impl CategoricalDefinition {
                 }),
             }
         }
+        // Strings and categoricals are sorted by label, and so are their bins
+        if matches!(
+            levels.dtype(),
+            DataType::String | DataType::Categorical(_, _)
+        ) {
+            columns.sort_by_cached_key(|column| Self::level_name(&column.key(&fitted_levels)));
+        }
         // Construct the mapping of a level to the column of the one-hot encoding
         let level_columns = level_columns(columns.iter().map(EncodedColumn::levels), levels.len());
         Ok((columns, level_columns))
@@ -450,8 +457,15 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             Some(bins) => Self::bin_levels(bins, &levels)?,
         };
 
+        // The first column holds the reference, unless `ref` names another column
+        let mut reference = columns.first().map_or(0, |column| column.levels()[0]);
         let Some(selection) = &self.selection else {
-            return Ok(CategoricalState::new(levels, columns, Vec::new(), 0)?);
+            return Ok(CategoricalState::new(
+                levels,
+                columns,
+                Vec::new(),
+                reference,
+            )?);
         };
         let (parameter, selected) = selection.parameter();
         let mut selected_columns = vec![false; columns.len()];
@@ -478,7 +492,7 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             selected_columns[column] = true;
         }
 
-        let (mut kept, mut omitted, mut reference) = (Vec::new(), Vec::new(), 0);
+        let (mut kept, mut omitted) = (Vec::new(), Vec::new());
         for (column, selected) in columns.into_iter().zip(selected_columns) {
             match (selection, selected) {
                 (LevelSelection::Omit(_), true) | (LevelSelection::Keep(_), false) => {
@@ -1543,7 +1557,7 @@ mod tests {
     }
 
     #[test]
-    fn categorical_bins_merge_levels_at_their_smallest_member() -> Result<(), TransformError> {
+    fn categorical_bins_merge_levels() -> Result<(), TransformError> {
         let training = prepare(&[Column::new("group".into(), ["a", "b", "c", "d"])]);
         let input = [Column::new(
             "group".into(),
@@ -1591,6 +1605,24 @@ mod tests {
                 ],
             ],
         );
+        Ok(())
+    }
+
+    #[test]
+    fn categorical_bins_are_sorted_like_the_levels() -> Result<(), TransformError> {
+        // A categorical sorts by label. An enum has its own order, in which a bin takes the place
+        // of its first member
+        let expected = [["c", "d", "z"], ["z", "c", "d"]];
+        for (dtype, expected) in native_dtypes().into_iter().zip(expected) {
+            let input = Column::new("group".into(), ["a", "b", "c", "d"]).cast(&dtype)?;
+            let bins = vec![(
+                PlSmallStr::from_static("z"),
+                Levels::List(vec![text("a"), text("b")]),
+            )];
+            let definition = CategoricalDefinition::new(None, Some(bins));
+            let fitted = Fitted::fit(definition, &prepare(&[input]))?;
+            assert_eq!(labels(&fitted), expected);
+        }
         Ok(())
     }
 
