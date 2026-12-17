@@ -844,14 +844,14 @@ impl TryFrom<TransformCall> for Factor {
                 let keep = keywords.remove(CategoricalDefinition::KEEP_PARAMETER);
                 let bins = keywords.remove(CategoricalDefinition::BIN_PARAMETER);
                 let reference = keywords.remove(CategoricalDefinition::REFERENCE_PARAMETER);
+                let levels = keywords.remove(CategoricalDefinition::LEVELS_PARAMETER);
                 keywords.reject_unexpected("C")?;
-                let definition = CategoricalDefinition::from_parameters(
-                    omit, keep, bins, reference,
-                )
-                .map_err(|error| TransformCallError::InvalidParameter {
-                    transform: "C",
-                    message: error.to_string(),
-                })?;
+                let definition =
+                    CategoricalDefinition::from_parameters(omit, keep, bins, reference, levels)
+                        .map_err(|error| TransformCallError::InvalidParameter {
+                            transform: "C",
+                            message: error.to_string(),
+                        })?;
 
                 Transform::C(Fit::Unfitted(definition))
             }
@@ -1237,17 +1237,18 @@ mod tests {
     }
 
     #[test]
-    fn categorical_omit_keep_and_ref_are_mutually_exclusive() {
+    fn categorical_level_selections_are_mutually_exclusive() {
         for source in [
             "y ~ C(x, omit='a', keep=['b'])",
             "y ~ C(x, keep=['b'], omit='a')",
             "y ~ C(x, omit='a', ref='b')",
             "y ~ C(x, keep=['a', 'b'], ref='b')",
+            "y ~ C(x, levels=['a', 'b'], ref='b')",
             "y ~ i(C(x, omit='a'), ref='b')",
         ] {
             let error = parse(source).unwrap_err().to_string();
             assert!(
-                error.contains("`omit`, `keep` and `ref` are mutually exclusive"),
+                error.contains("`omit`, `keep`, `ref` and `levels` are mutually exclusive"),
                 "{source}: {error}"
             );
         }

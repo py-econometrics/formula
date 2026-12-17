@@ -263,6 +263,14 @@ mod tests {
                 "y ~ C(a, bin={'pq': ['p', 'q']}, ref='pq')",
                 &["1", "C(a, bin={'pq': ['p', 'q']}, ref='pq')[`r`]"],
             ),
+            (
+                "y ~ C(a, levels=['r', 'p', 'q'])",
+                &[
+                    "1",
+                    "C(a, levels=['r', 'p', 'q'])[`p`]",
+                    "C(a, levels=['r', 'p', 'q'])[`q`]",
+                ],
+            ),
             // Each term drops its own reference
             (
                 "y ~ C(a, ref='q') + x + x:C(a, ref='r')",

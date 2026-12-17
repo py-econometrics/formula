@@ -54,6 +54,8 @@ pub(crate) enum LevelSelection {
     Omit(Levels),
     Keep(Levels),
     Reference(Scalar),
+    /// The order of the levels, the first of which is the reference
+    Order(Vec<Scalar>),
 }
 
 impl LevelSelection {
@@ -64,6 +66,10 @@ impl LevelSelection {
             Self::Reference(level) => (
                 CategoricalDefinition::REFERENCE_PARAMETER,
                 Levels::Scalar(level.clone()),
+            ),
+            Self::Order(levels) => (
+                CategoricalDefinition::LEVELS_PARAMETER,
+                Levels::List(levels.clone()),
             ),
         }
     }
@@ -80,6 +86,7 @@ impl CategoricalDefinition {
     pub(crate) const KEEP_PARAMETER: &str = "keep";
     pub(crate) const BIN_PARAMETER: &str = "bin";
     pub(crate) const REFERENCE_PARAMETER: &str = "ref";
+    pub(crate) const LEVELS_PARAMETER: &str = "levels";
 
     pub(crate) fn new(
         selection: Option<LevelSelection>,
@@ -95,6 +102,7 @@ impl CategoricalDefinition {
         keep: Option<ParameterValue>,
         bins: Option<ParameterValue>,
         reference: Option<ParameterValue>,
+        levels: Option<ParameterValue>,
     ) -> Result<Self, TransformError> {
         // `omit=[]` omits nothing, so it is normalised away; we do this here to support
         // a non-empty `keep` with an `empty` omit
@@ -124,9 +132,9 @@ impl CategoricalDefinition {
                 ));
             }
         };
-        let selection = match (omit, keep, reference) {
-            (None, None, None) => None,
-            (Some(omit), None, None) => match Levels::try_from(omit) {
+        let selection = match (omit, keep, reference, levels) {
+            (None, None, None, None) => None,
+            (Some(omit), None, None, None) => match Levels::try_from(omit) {
                 Ok(omit) => Some(LevelSelection::Omit(omit)),
                 Err(_) => {
                     return Err(TransformError::InvalidParameter(
@@ -134,7 +142,7 @@ impl CategoricalDefinition {
                     ));
                 }
             },
-            (None, Some(keep), None) => match Levels::try_from(keep) {
+            (None, Some(keep), None, None) => match Levels::try_from(keep) {
                 // Keeping no levels would leave a term without columns
                 Ok(Levels::List(levels)) if levels.is_empty() => {
                     return Err(TransformError::InvalidParameter(
@@ -148,7 +156,7 @@ impl CategoricalDefinition {
                     ));
                 }
             },
-            (None, None, Some(reference)) => match reference {
+            (None, None, Some(reference), None) => match reference {
                 ParameterValue::Scalar(level) => Some(LevelSelection::Reference(level)),
                 _ => {
                     return Err(TransformError::InvalidParameter(
@@ -156,9 +164,17 @@ impl CategoricalDefinition {
                     ));
                 }
             },
+            (None, None, None, Some(levels)) => match levels {
+                ParameterValue::List(levels) => Some(LevelSelection::Order(levels)),
+                _ => {
+                    return Err(TransformError::InvalidParameter(
+                        "`levels` must be a list".into(),
+                    ));
+                }
+            },
             _ => {
                 return Err(TransformError::InvalidParameter(
-                    "`omit`, `keep` and `ref` are mutually exclusive".into(),
+                    "`omit`, `keep`, `ref` and `levels` are mutually exclusive".into(),
                 ));
             }
         };
@@ -268,6 +284,13 @@ impl CategoricalDefinition {
         value: &Scalar,
         levels: &Series,
     ) -> Result<Option<usize>, TransformError> {
+        // A categorical or enum input may lack the label altogether
+        if let DataType::Categorical(_, mapping) | DataType::Enum(_, mapping) = levels.dtype()
+            && value.dtype() == &DataType::String
+            && mapping.get_cat(&value.as_any_value().str_value()).is_none()
+        {
+            return Ok(None);
+        }
         let converted = Self::convert_level(parameter, value, levels.dtype())?;
         Ok((0..levels.len())
             .find_map(|index| match levels.get(index) {
@@ -381,7 +404,7 @@ impl TransformDefinition for CategoricalDefinition {
     }
 
     fn call_name(&self, arguments: &[&str]) -> PlSmallStr {
-        // `bin` is applied before `omit`, `keep` or `ref`, so it is shown first
+        // `bin` is applied before the other parameters, so it is shown first
         let bin_argument = self.bins.as_ref().map(|bins| {
             let bins = bins
                 .iter()
@@ -462,6 +485,12 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             return Ok(CategoricalState::new(levels, columns, Vec::new(), 0)?);
         };
         let (parameter, selected) = selection.parameter();
+        let listed_twice = |value: &Scalar| {
+            TransformError::InvalidParameter(format!(
+                "`{parameter}` lists {} twice",
+                Self::value_name(value),
+            ))
+        };
         // The position in `selected` of each column
         let mut positions = vec![None; columns.len()];
         for (position, value) in selected.as_slice().iter().enumerate() {
@@ -472,6 +501,16 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             });
             let column = match named_bin {
                 Some(column) => column,
+                // A sample may lack some of the listed levels
+                None if matches!(selection, LevelSelection::Order(_))
+                    && Self::find_level(parameter, value, &levels)?.is_none() =>
+                {
+                    // No column records such a level, so the list itself shows a repeat
+                    if selected.as_slice()[..position].contains(value) {
+                        return Err(listed_twice(value));
+                    }
+                    continue;
+                }
                 None => {
                     let column = level_columns[Self::level_index(parameter, value, &levels)?];
                     if let EncodedColumn::Bin { name, .. } = &columns[column] {
@@ -484,14 +523,31 @@ impl Definition<CategoricalState> for CategoricalDefinition {
                 }
             };
 
+            if positions[column].is_some() && matches!(selection, LevelSelection::Order(_)) {
+                return Err(listed_twice(value));
+            }
             positions[column] = Some(position);
         }
 
-        let (mut kept, mut omitted, mut reference) = (Vec::new(), Vec::new(), 0);
-        for (column, position) in columns.into_iter().zip(positions) {
+        let mut columns = columns.into_iter().zip(positions).collect::<Vec<_>>();
+        let mut reference = 0;
+        if let LevelSelection::Order(_) = selection {
+            columns.sort_by_key(|(_, position)| *position);
+            reference = columns.first().map_or(0, |(column, _)| column.levels()[0]);
+        }
+
+        let (mut kept, mut omitted) = (Vec::new(), Vec::new());
+        for (column, position) in columns {
             match (selection, position) {
                 (LevelSelection::Omit(_), Some(_)) | (LevelSelection::Keep(_), None) => {
                     omitted.push(column);
+                }
+                (LevelSelection::Order(_), None) => {
+                    let level = column.key(&fitted_levels(&levels)?);
+                    return Err(TransformError::InvalidParameter(format!(
+                        "`{parameter}` does not list {}",
+                        Self::value_name(&level),
+                    )));
                 }
                 (LevelSelection::Reference(_), Some(_)) => {
                     reference = column.levels()[0];
@@ -1702,6 +1758,41 @@ mod tests {
                 .unwrap_err();
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    #[test]
+    fn categorical_levels_set_the_order_and_the_reference() {
+        let input = prepare(&[Column::new("group".into(), [3, 1, 2])]);
+        let fit = |levels: &[i64]| {
+            let levels = levels.iter().copied().map(Scalar::from).collect();
+            CategoricalDefinition::new(Some(LevelSelection::Order(levels)), None).fit(&input)
+        };
+
+        // The input has no level 4
+        let state = fit(&[4, 2, 3, 1]).unwrap();
+        assert_eq!(state.reference(), 1);
+        let expected = [2, 3, 1].map(|level: i32| ComponentKey::Scalar(Scalar::from(level)));
+        assert_eq!(state.components(), expected);
+
+        let error = fit(&[2, 3]).unwrap_err().to_string();
+        assert_eq!(error, "`levels` does not list 1");
+        let error = fit(&[2, 3, 1, 2]).unwrap_err().to_string();
+        assert_eq!(error, "`levels` lists 2 twice");
+        let error = fit(&[4, 4, 2, 3, 1]).unwrap_err().to_string();
+        assert_eq!(error, "`levels` lists 4 twice");
+
+        // An enum has no label 'c'
+        let enumeration =
+            DataType::from_frozen_categories(FrozenCategories::new(["a", "b"]).unwrap());
+        let strings = Column::new("group".into(), ["a", "b"]);
+        let input = prepare(&[strings.cast(&enumeration).unwrap()]);
+        let fit = |levels: &[&'static str]| {
+            let levels = levels.iter().copied().map(text).collect();
+            CategoricalDefinition::new(Some(LevelSelection::Order(levels)), None).fit(&input)
+        };
+        assert_eq!(fit(&["c", "b", "a"]).unwrap().reference(), 1);
+        let error = fit(&["c", "c", "b", "a"]).unwrap_err().to_string();
+        assert_eq!(error, "`levels` lists 'c' twice");
     }
 
     #[test]
