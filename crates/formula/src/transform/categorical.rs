@@ -262,26 +262,34 @@ impl CategoricalDefinition {
         Ok(converted)
     }
 
+    /// Return `value`'s position in `levels`, if it is one of them
+    fn find_level(
+        parameter: &str,
+        value: &Scalar,
+        levels: &Series,
+    ) -> Result<Option<usize>, TransformError> {
+        let converted = Self::convert_level(parameter, value, levels.dtype())?;
+        Ok((0..levels.len())
+            .find_map(|index| match levels.get(index) {
+                Ok(level) if level == converted.as_any_value() => Some(Ok(index)),
+                Ok(_) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .transpose()?)
+    }
+
     /// Return `value`'s position in `levels`
     fn level_index(
         parameter: &str,
         value: &Scalar,
         levels: &Series,
     ) -> Result<usize, TransformError> {
-        let converted = Self::convert_level(parameter, value, levels.dtype())?;
-        (0..levels.len())
-            .find_map(|index| match levels.get(index) {
-                Ok(level) if level == converted.as_any_value() => Some(Ok(index)),
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-            .transpose()?
-            .ok_or_else(|| {
-                TransformError::InvalidParameter(format!(
-                    "`{parameter}` value {} is not among the fitted levels",
-                    Self::value_name(value),
-                ))
-            })
+        Self::find_level(parameter, value, levels)?.ok_or_else(|| {
+            TransformError::InvalidParameter(format!(
+                "`{parameter}` value {} is not among the fitted levels",
+                Self::value_name(value),
+            ))
+        })
     }
 
     /// Builds the one-hot encoding: one column per unbinned level or bin
@@ -454,8 +462,9 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             return Ok(CategoricalState::new(levels, columns, Vec::new(), 0)?);
         };
         let (parameter, selected) = selection.parameter();
-        let mut selected_columns = vec![false; columns.len()];
-        for value in selected.as_slice() {
+        // The position in `selected` of each column
+        let mut positions = vec![None; columns.len()];
+        for (position, value) in selected.as_slice().iter().enumerate() {
             let named_bin = columns.iter().position(|column| {
                 matches!(column, EncodedColumn::Bin { name, .. }
                     if value.dtype() == &DataType::String
@@ -475,16 +484,16 @@ impl Definition<CategoricalState> for CategoricalDefinition {
                 }
             };
 
-            selected_columns[column] = true;
+            positions[column] = Some(position);
         }
 
         let (mut kept, mut omitted, mut reference) = (Vec::new(), Vec::new(), 0);
-        for (column, selected) in columns.into_iter().zip(selected_columns) {
-            match (selection, selected) {
-                (LevelSelection::Omit(_), true) | (LevelSelection::Keep(_), false) => {
+        for (column, position) in columns.into_iter().zip(positions) {
+            match (selection, position) {
+                (LevelSelection::Omit(_), Some(_)) | (LevelSelection::Keep(_), None) => {
                     omitted.push(column);
                 }
-                (LevelSelection::Reference(_), true) => {
+                (LevelSelection::Reference(_), Some(_)) => {
                     reference = column.levels()[0];
                     kept.push(column);
                 }
