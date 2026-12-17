@@ -902,6 +902,21 @@ impl TryFrom<TransformCall> for Factor {
                 Transform::Poly(Fit::Unfitted(definition))
             }
             "bs" => {
+                match arguments.as_slice() {
+                    [_] => {}
+                    // As in R, the second argument is `df`
+                    [_, second] if let Some(df) = second.literal().cloned() => {
+                        arguments.pop();
+                        let name = SplineDefinition::DF_PARAMETER.to_owned();
+                        keywords.insert(name, ParameterValue::Scalar(df))?;
+                    }
+                    _ => {
+                        return Err(TransformCallError::InvalidParameter {
+                            transform: "bs",
+                            message: "expected one input and an optional `df`".into(),
+                        });
+                    }
+                }
                 let df = keywords.remove(SplineDefinition::DF_PARAMETER);
                 let degree = keywords.remove(SplineDefinition::DEGREE_PARAMETER);
                 let intercept = keywords.remove(SplineDefinition::INTERCEPT_PARAMETER);
@@ -2063,7 +2078,13 @@ mod tests {
             parse("y ~ bs(x)").unwrap(),
             parse("y ~ bs(x, df=3)").unwrap(),
         );
+        assert_eq!(
+            parse("y ~ bs(x, 5)").unwrap(),
+            parse("y ~ bs(x, df=5)").unwrap(),
+        );
         for (source, message) in [
+            ("y ~ bs(x, 5, df=5)", "duplicate keyword `df`"),
+            ("y ~ bs(x, 5, 3)", "expected one input and an optional `df`"),
             ("y ~ bs(x, df=2)", "`df` must be at least 3"),
             (
                 "y ~ bs(x, df=3, include_intercept=true)",
