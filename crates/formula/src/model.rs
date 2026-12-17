@@ -472,7 +472,7 @@ mod tests {
                 ],
             );
             let repeated = selected
-                .select_terms("firm[[time, exposure]]", Role::FixedEffect)
+                .select_terms("firm[[time]] + firm[[exposure]]", Role::FixedEffect)
                 .unwrap();
             assert_eq!(repeated.frame().unwrap().shape(), (3, 3));
             assert_eq!(
