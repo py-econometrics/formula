@@ -21,10 +21,14 @@ enum Knots {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SplineDefinition {
-    /// The knots between the smallest and the largest value
+    /// The knots between the bounds
     knots: Knots,
     degree: usize,
     include_intercept: bool,
+    /// The smallest value of the training data unless given
+    lower_bound: Option<f64>,
+    /// The largest value of the training data unless given
+    upper_bound: Option<f64>,
 }
 
 impl SplineDefinition {
@@ -32,12 +36,16 @@ impl SplineDefinition {
     pub(crate) const KNOTS_PARAMETER: &str = "knots";
     pub(crate) const DEGREE_PARAMETER: &str = "degree";
     pub(crate) const INTERCEPT_PARAMETER: &str = "include_intercept";
+    pub(crate) const LOWER_PARAMETER: &str = "lower_bound";
+    pub(crate) const UPPER_PARAMETER: &str = "upper_bound";
 
     pub(crate) fn from_parameters(
         df: Option<ParameterValue>,
         knots: Option<ParameterValue>,
         degree: Option<ParameterValue>,
         include_intercept: Option<ParameterValue>,
+        lower_bound: Option<ParameterValue>,
+        upper_bound: Option<ParameterValue>,
     ) -> Result<Self, TransformError> {
         let degree = count(Self::DEGREE_PARAMETER, degree)?.unwrap_or(3);
         let include_intercept = match include_intercept {
@@ -84,6 +92,12 @@ impl SplineDefinition {
             knots,
             degree,
             include_intercept,
+            lower_bound: lower_bound
+                .map(|bound| number(Self::LOWER_PARAMETER, &bound))
+                .transpose()?,
+            upper_bound: upper_bound
+                .map(|bound| number(Self::UPPER_PARAMETER, &bound))
+                .transpose()?,
         })
     }
 
@@ -101,14 +115,16 @@ impl SplineDefinition {
         };
         let degree = Scalar::from(self.degree as i64);
         let include_intercept = Scalar::from(self.include_intercept);
-        vec![
-            knots,
-            (Self::DEGREE_PARAMETER, ParameterValue::Scalar(degree)),
-            (
-                Self::INTERCEPT_PARAMETER,
-                ParameterValue::Scalar(include_intercept),
-            ),
-        ]
+        let scalars = [
+            (Self::DEGREE_PARAMETER, Some(degree)),
+            (Self::INTERCEPT_PARAMETER, Some(include_intercept)),
+            (Self::LOWER_PARAMETER, self.lower_bound.map(Scalar::from)),
+            (Self::UPPER_PARAMETER, self.upper_bound.map(Scalar::from)),
+        ];
+        let scalars = scalars
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, ParameterValue::Scalar(value?))));
+        std::iter::once(knots).chain(scalars).collect()
     }
 
     /// The number of columns
@@ -273,15 +289,14 @@ impl Definition<SplineState> for SplineDefinition {
         validate_numeric_field(field)?;
         let input = input.as_materialized_series().cast(&DataType::Float64)?;
         let values = input.filter(&input.is_finite()?)?;
-        let (Some(lower), Some(upper)) = (values.min::<f64>()?, values.max::<f64>()?) else {
-            return Err(TransformError::NumericalError(
-                "no finite values to place the knots at".into(),
-            ));
-        };
-        if lower == upper {
-            return Err(TransformError::NumericalError(
-                "the input is constant".into(),
-            ));
+        let no_values =
+            || TransformError::NumericalError("no finite values to place the knots at".into());
+        let lower = self.lower_bound.or(values.min()?).ok_or_else(no_values)?;
+        let upper = self.upper_bound.or(values.max()?).ok_or_else(no_values)?;
+        if lower >= upper {
+            return Err(TransformError::NumericalError(format!(
+                "the input has no range between {lower} and {upper}"
+            )));
         }
 
         let mut knots = vec![lower; self.degree + 1];
@@ -293,7 +308,7 @@ impl Definition<SplineState> for SplineDefinition {
                 for index in 1..=*count {
                     let probability = index as f64 * step;
                     let knot = values.quantile_reduce(probability, QuantileMethod::Linear)?;
-                    knots.push(knot.as_any_value().try_extract::<f64>()?);
+                    knots.push(knot.as_any_value().extract().ok_or_else(no_values)?);
                 }
             }
             Knots::Values(values) => {
@@ -370,6 +385,8 @@ mod tests {
             knots: Knots::Quantiles(df - degree - usize::from(include_intercept)),
             degree,
             include_intercept,
+            lower_bound: None,
+            upper_bound: None,
         };
         let values = values.iter().copied().map(Some).collect::<Vec<_>>();
         Fitted::fit(definition, &prepare(&values))
@@ -406,6 +423,8 @@ mod tests {
             knots: Knots::Values(vec![4.0]),
             degree: 1,
             include_intercept: false,
+            lower_bound: None,
+            upper_bound: None,
         };
         let output = Fitted::fit(definition.clone(), &input)?.transform(&input)?;
         assert_row(&output, 1, &[0.25, 0.0]);
@@ -421,6 +440,23 @@ mod tests {
             let error = definition.fit(&input).unwrap_err().to_string();
             assert!(error.contains(&format!("the knot {knot} is outside of the bounds 0 and 8")));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn bounds_replace_the_range_of_the_data() -> Result<(), TransformError> {
+        // The knots are 0, 3 and 8
+        let definition = SplineDefinition {
+            knots: Knots::Quantiles(1),
+            degree: 1,
+            include_intercept: false,
+            lower_bound: Some(0.0),
+            upper_bound: Some(8.0),
+        };
+        let fitted = Fitted::fit(definition, &prepare(&[2.0, 3.0, 4.0].map(Some)))?;
+        let output = fitted.transform(&prepare(&[Some(1.5), Some(8.0)]))?;
+        assert_row(&output, 0, &[0.5, 0.0]);
+        assert_row(&output, 1, &[0.0, 1.0]);
         Ok(())
     }
 
@@ -465,12 +501,18 @@ mod tests {
     #[test]
     fn fit_rejects_inputs_without_a_range() {
         for (values, message) in [
-            (&[2.0, 2.0][..], "the input is constant"),
+            (&[2.0, 2.0][..], "the input has no range between 2 and 2"),
             (&[][..], "no finite values"),
             (&[f64::INFINITY][..], "no finite values"),
         ] {
             let error = fit((3, 3, false), values).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
         }
+
+        let bound = |value: f64| Some(ParameterValue::Scalar(Scalar::from(value)));
+        let definition =
+            SplineDefinition::from_parameters(None, None, None, None, bound(5.0), bound(2.0));
+        let error = definition.unwrap().fit(&prepare(&[Some(2.0)])).unwrap_err();
+        assert!(error.to_string().contains("no range between 5 and 2"));
     }
 }

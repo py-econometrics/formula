@@ -2445,6 +2445,12 @@ mod tests {
                 ],
             ),
             (
+                "y ~ bs(x, df=1, degree=1, lower_bound=0, upper_bound=5) - 1",
+                &[
+                    "bs(x, df=1, degree=1, include_intercept=false, lower_bound=0.0, upper_bound=5.0)[1]",
+                ],
+            ),
+            (
                 "y ~ bs(x, knots=[2.123456789], degree=1) - 1",
                 &[
                     "bs(x, knots=[2.123456789], degree=1, include_intercept=false)[1]",
