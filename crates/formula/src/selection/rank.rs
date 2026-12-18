@@ -111,6 +111,15 @@ impl Function {
         }
     }
 
+    /// Multiplies every coefficient by the nonzero `factor`
+    fn scale(&mut self, factor: u64) {
+        if factor != 1 {
+            for value in self.coefficients.values_mut() {
+                *value = multiply(*value, factor);
+            }
+        }
+    }
+
     /// Adds `coefficient` times `element`, and removes the element if its coefficient becomes zero
     fn add(&mut self, element: &BasisElement, coefficient: u64) {
         let sum = match self.coefficients.get(element) {
@@ -184,9 +193,18 @@ impl Absorbed {
 /// absorbed basis elements. Of all smallest subsets of `functions` with this property, the kept
 /// functions are the one that is first in the order of `functions`.
 pub(super) fn greedy_basis(functions: &[Function], absorbed: &[Absorbed]) -> Vec<usize> {
-    // Each kept function, reduced by the kept functions before it, under the smallest basis element
-    // with a nonzero coefficient in it. That coefficient is 1.
-    let mut reduced: BTreeMap<BasisElement, Function> = BTreeMap::new();
+    eliminate(functions, absorbed).0
+}
+
+/// The indices that [`greedy_basis`] keeps, and the rows of the elimination
+///
+/// The rows span the kept functions. Each row is under the smallest basis element with a nonzero
+/// coefficient in it, and that coefficient is 1.
+fn eliminate(
+    functions: &[Function],
+    absorbed: &[Absorbed],
+) -> (Vec<usize>, BTreeMap<BasisElement, Function>) {
+    let mut rows: BTreeMap<BasisElement, Function> = BTreeMap::new();
     let mut kept = Vec::new();
     for (index, function) in functions.iter().enumerate() {
         let mut remainder = function.clone();
@@ -194,21 +212,30 @@ pub(super) fn greedy_basis(functions: &[Function], absorbed: &[Absorbed]) -> Vec
             .coefficients
             .retain(|element, _| !absorbed.iter().any(|effect| effect.contains(element)));
         while let Some((smallest, &coefficient)) = remainder.coefficients.first_key_value() {
-            let Some(row) = reduced.get(smallest) else {
-                let (smallest, inverse) = (smallest.clone(), invert(coefficient));
-                for value in remainder.coefficients.values_mut() {
-                    *value = multiply(*value, inverse);
-                }
-                reduced.insert(smallest, remainder);
+            let Some(row) = rows.get_mut(smallest) else {
+                let smallest = smallest.clone();
+                remainder.scale(invert(coefficient));
+                rows.insert(smallest, remainder);
                 kept.push(index);
                 break;
             };
+            // Either of the two can be the row: both have `smallest`, and the other one is reduced
+            // by it. The one with fewer basis elements becomes the row, because a row gives its
+            // basis elements to every later remainder that it reduces. Otherwise the function of a
+            // reference level that comes before those of the other levels would leave a row with
+            // most of the levels for each of them.
+            let mut coefficient = coefficient;
+            if row.coefficients.len() > remainder.coefficients.len() {
+                remainder.scale(invert(coefficient));
+                std::mem::swap(row, &mut remainder);
+                coefficient = 1;
+            }
             for (element, &value) in &row.coefficients {
                 remainder.add(element, subtract(0, multiply(coefficient, value)));
             }
         }
     }
-    kept
+    (kept, rows)
 }
 
 /// `a - b` modulo [`PRIME`], for `a` and `b` less than [`PRIME`]
@@ -343,6 +370,27 @@ mod tests {
             let functions = [&[Function::one()], levels.as_slice()].concat();
             assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
         }
+    }
+
+    #[test]
+    fn a_function_with_many_basis_elements_does_not_fill_the_rows() {
+        // Level 0 is the reference, so its product with `x` has a basis element for every level
+        let (x, count) = (Function::unknown(0), 6);
+        let mut functions = vec![x.clone()];
+        functions.extend((0..count).map(|level| &x * &indicator(0, level, count)));
+        assert_eq!(functions[1].coefficients.len(), count);
+
+        let (kept, rows) = eliminate(&functions, &[]);
+        assert_eq!(kept, (0..count).collect::<Vec<_>>());
+        assert!(rows.values().all(|row| row.coefficients.len() == 1));
+    }
+
+    #[test]
+    fn a_remainder_with_another_leading_coefficient_becomes_the_row() {
+        let mut two = Function::one();
+        two.scale(2);
+        // `two` has fewer basis elements than the row of the reference level and replaces it
+        assert_eq!(greedy_basis(&[indicator(0, 0, 3), two], &[]), [0, 1]);
     }
 
     #[test]
