@@ -2445,9 +2445,9 @@ mod tests {
                 ],
             ),
             (
-                "y ~ bs(x, df=1, degree=1, lower_bound=0, upper_bound=5) - 1",
+                "y ~ bs(x, df=1, degree=1, lower_bound=0, upper_bound=5, extrapolation='na') - 1",
                 &[
-                    "bs(x, df=1, degree=1, include_intercept=false, lower_bound=0.0, upper_bound=5.0)[1]",
+                    "bs(x, df=1, degree=1, include_intercept=false, lower_bound=0.0, upper_bound=5.0, extrapolation='na')[1]",
                 ],
             ),
             (
@@ -2593,6 +2593,7 @@ mod tests {
             "y ~ C(g, bin={'ab': ['a', 'b'], 'c': 'c'}, keep='ab')",
             "y ~ C(g, bin={'ab': ['a', 'b']}, ref='ab') + C(h, ref=1)",
             "y ~ bs(x, knots=[5, 2.123456789])",
+            "y ~ bs(x, df=4, lower_bound=-1.5, upper_bound=5, extrapolation='clip')",
             "`outcome value` ~ log(`1`) + add(x, 2.0)",
             "y ~ x | firm:year",
             "y ~ sw(x, z) | `firm name`",

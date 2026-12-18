@@ -6,8 +6,8 @@ use super::{ArgumentCount, ParameterValue, TransformDefinition, TransformError, 
 use crate::fit::Definition;
 use crate::formula::ComponentKey;
 use polars::prelude::{
-    AnyValue, Column, DataFrame, DataType, Field, Float64Chunked, IntoColumn, PlSmallStr,
-    QuantileMethod, Scalar,
+    AnyValue, ChunkCompareIneq, Column, DataFrame, DataType, Field, Float64Chunked, IntoColumn,
+    PlSmallStr, QuantileMethod, Scalar,
 };
 use std::collections::BTreeMap;
 
@@ -17,6 +17,31 @@ enum Knots {
     Quantiles(usize),
     /// These values, in ascending order
     Values(Vec<f64>),
+}
+
+/// The treatment of values outside of the bounds
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Extrapolation {
+    /// They are an error
+    Raise,
+    /// They count as the nearest bound
+    Clip,
+    /// They are missing
+    Na,
+    /// Every function of the basis is zero
+    Zero,
+    /// The polynomials next to the bounds continue
+    Extend,
+}
+
+impl Extrapolation {
+    const ALL: [(&str, Self); 5] = [
+        ("raise", Self::Raise),
+        ("clip", Self::Clip),
+        ("na", Self::Na),
+        ("zero", Self::Zero),
+        ("extend", Self::Extend),
+    ];
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +54,7 @@ pub(crate) struct SplineDefinition {
     lower_bound: Option<f64>,
     /// The largest value of the training data unless given
     upper_bound: Option<f64>,
+    extrapolation: Extrapolation,
 }
 
 impl SplineDefinition {
@@ -38,6 +64,7 @@ impl SplineDefinition {
     pub(crate) const INTERCEPT_PARAMETER: &str = "include_intercept";
     pub(crate) const LOWER_PARAMETER: &str = "lower_bound";
     pub(crate) const UPPER_PARAMETER: &str = "upper_bound";
+    pub(crate) const EXTRAPOLATION_PARAMETER: &str = "extrapolation";
 
     pub(crate) fn from_parameters(
         df: Option<ParameterValue>,
@@ -46,6 +73,7 @@ impl SplineDefinition {
         include_intercept: Option<ParameterValue>,
         lower_bound: Option<ParameterValue>,
         upper_bound: Option<ParameterValue>,
+        extrapolation: Option<ParameterValue>,
     ) -> Result<Self, TransformError> {
         let degree = count(Self::DEGREE_PARAMETER, degree)?.unwrap_or(3);
         let include_intercept = match include_intercept {
@@ -58,6 +86,21 @@ impl SplineDefinition {
                     ));
                 }
             },
+        };
+
+        let extrapolation = match &extrapolation {
+            None => Extrapolation::Raise,
+            Some(value) => Extrapolation::ALL
+                .into_iter()
+                .find(|(name, _)| scalar(value) == Some(AnyValue::String(name)))
+                .map(|(_, extrapolation)| extrapolation)
+                .ok_or_else(|| {
+                    let names = Extrapolation::ALL.map(|(name, _)| format!("'{name}'"));
+                    TransformError::InvalidParameter(format!(
+                        "`extrapolation` must be one of {}",
+                        names.join(", "),
+                    ))
+                })?,
         };
 
         let minimum = degree + usize::from(include_intercept);
@@ -98,6 +141,7 @@ impl SplineDefinition {
             upper_bound: upper_bound
                 .map(|bound| number(Self::UPPER_PARAMETER, &bound))
                 .transpose()?,
+            extrapolation,
         })
     }
 
@@ -115,11 +159,16 @@ impl SplineDefinition {
         };
         let degree = Scalar::from(self.degree as i64);
         let include_intercept = Scalar::from(self.include_intercept);
+        let extrapolation = Extrapolation::ALL
+            .into_iter()
+            .find(|(_, value)| *value == self.extrapolation && *value != Extrapolation::Raise)
+            .map(|(name, _)| Scalar::from(PlSmallStr::from_static(name)));
         let scalars = [
             (Self::DEGREE_PARAMETER, Some(degree)),
             (Self::INTERCEPT_PARAMETER, Some(include_intercept)),
             (Self::LOWER_PARAMETER, self.lower_bound.map(Scalar::from)),
             (Self::UPPER_PARAMETER, self.upper_bound.map(Scalar::from)),
+            (Self::EXTRAPOLATION_PARAMETER, extrapolation),
         ];
         let scalars = scalars
             .into_iter()
@@ -181,6 +230,8 @@ fn number(name: &str, value: &ParameterValue) -> Result<f64, TransformError> {
 fn render_scalar(value: &Scalar) -> String {
     match value.as_any_value() {
         AnyValue::Float64(value) => format!("{value:?}"),
+        AnyValue::StringOwned(value) => format!("'{value}'"),
+        AnyValue::String(value) => format!("'{value}'"),
         value => value.to_string(),
     }
 }
@@ -233,10 +284,11 @@ impl SplineState {
     fn evaluate(&self, x: f64, values: &mut [f64]) -> usize {
         let knots = &self.knots;
         let degree = values.len() - 1;
-        // The interval between two knots that holds `x`. The last one is closed, so that it holds the
-        // upper bound even if it has no width because an inner knot lies there too
+        // The interval between two knots that holds `x` or is the nearest to it. The last one is
+        // closed, so that it holds the upper bound even if it has no width because an inner knot
+        // lies there too
         let next = knots
-            .partition_point(|&knot| knot <= x)
+            .partition_point(|&knot| knot <= x.max(knots[0]))
             .min(knots.len() - values.len());
 
         // Cox-de Boor: the functions of each degree are weighted sums of those one degree lower
@@ -288,7 +340,7 @@ impl Definition<SplineState> for SplineDefinition {
         let (field, input) = inputs.single()?;
         validate_numeric_field(field)?;
         let input = input.as_materialized_series().cast(&DataType::Float64)?;
-        let values = input.filter(&input.is_finite()?)?;
+        let mut values = input.filter(&input.is_finite()?)?;
         let no_values =
             || TransformError::NumericalError("no finite values to place the knots at".into());
         let lower = self.lower_bound.or(values.min()?).ok_or_else(no_values)?;
@@ -297,6 +349,13 @@ impl Definition<SplineState> for SplineDefinition {
             return Err(TransformError::NumericalError(format!(
                 "the input has no range between {lower} and {upper}"
             )));
+        }
+        // Values outside of the bounds do not move the quantiles
+        if let Some(bound) = self.lower_bound {
+            values = values.filter(&values.gt_eq(bound)?)?;
+        }
+        if let Some(bound) = self.upper_bound {
+            values = values.filter(&values.lt_eq(bound)?)?;
         }
 
         let mut knots = vec![lower; self.degree + 1];
@@ -335,21 +394,34 @@ impl Definition<SplineState> for SplineDefinition {
         let (_, input) = inputs.single()?;
         let (lower, upper) = (state.knots[0], state.knots[state.knots.len() - 1]);
         let height = input.len();
-        // Non-finite values become missing
+        // Missing values stay missing. Infinity is a value outside of the bounds
         let mut columns = vec![vec![None; height]; self.first() + self.df()];
         let mut values = vec![0.0; self.degree + 1];
         for (row, x) in input.cast(&DataType::Float64)?.f64()?.iter().enumerate() {
-            let Some(x) = x.filter(|x| x.is_finite()) else {
+            let Some(x) = x.filter(|x| !x.is_nan()) else {
                 continue;
             };
-            if x < lower || x > upper {
-                return Err(TransformError::NumericalError(format!(
-                    "{x} is outside of the bounds {lower} and {upper}"
-                )));
-            }
+            let x = match self.extrapolation {
+                _ if (lower..=upper).contains(&x) => Some(x),
+                // Infinity stays missing where it has no value, so that a fit leaves the row out,
+                // as it does for `log(0)`
+                Extrapolation::Raise | Extrapolation::Extend if x.is_infinite() => continue,
+                Extrapolation::Raise => {
+                    return Err(TransformError::NumericalError(format!(
+                        "{x} is outside of the bounds {lower} and {upper}"
+                    )));
+                }
+                Extrapolation::Clip => Some(x.clamp(lower, upper)),
+                Extrapolation::Na => continue,
+                Extrapolation::Zero => None,
+                Extrapolation::Extend => Some(x),
+            };
             columns
                 .iter_mut()
                 .for_each(|column| column[row] = Some(0.0));
+            let Some(x) = x else {
+                continue;
+            };
             let first = state.evaluate(x, &mut values);
             for (column, &value) in columns[first..].iter_mut().zip(&values) {
                 column[row] = Some(value);
@@ -387,6 +459,7 @@ mod tests {
             include_intercept,
             lower_bound: None,
             upper_bound: None,
+            extrapolation: Extrapolation::Raise,
         };
         let values = values.iter().copied().map(Some).collect::<Vec<_>>();
         Fitted::fit(definition, &prepare(&values))
@@ -425,6 +498,7 @@ mod tests {
             include_intercept: false,
             lower_bound: None,
             upper_bound: None,
+            extrapolation: Extrapolation::Raise,
         };
         let output = Fitted::fit(definition.clone(), &input)?.transform(&input)?;
         assert_row(&output, 1, &[0.25, 0.0]);
@@ -445,15 +519,16 @@ mod tests {
 
     #[test]
     fn bounds_replace_the_range_of_the_data() -> Result<(), TransformError> {
-        // The knots are 0, 3 and 8
+        // The knots are 0, 3 and 8; the median is taken within the bounds
         let definition = SplineDefinition {
             knots: Knots::Quantiles(1),
             degree: 1,
             include_intercept: false,
             lower_bound: Some(0.0),
             upper_bound: Some(8.0),
+            extrapolation: Extrapolation::Clip,
         };
-        let fitted = Fitted::fit(definition, &prepare(&[2.0, 3.0, 4.0].map(Some)))?;
+        let fitted = Fitted::fit(definition, &prepare(&[2.0, 3.0, 4.0, 9.0].map(Some)))?;
         let output = fitted.transform(&prepare(&[Some(1.5), Some(8.0)]))?;
         assert_row(&output, 0, &[0.5, 0.0]);
         assert_row(&output, 1, &[0.0, 1.0]);
@@ -484,6 +559,50 @@ mod tests {
     }
 
     #[test]
+    fn extrapolation_sets_the_values_outside_of_the_bounds() -> Result<(), TransformError> {
+        // One line from 0 at the lower bound 0 to 1 at the upper bound 4
+        let mut definition = SplineDefinition {
+            knots: Knots::Quantiles(0),
+            degree: 1,
+            include_intercept: false,
+            lower_bound: None,
+            upper_bound: None,
+            extrapolation: Extrapolation::Raise,
+        };
+        let training = prepare(&[Some(0.0), Some(4.0)]);
+        let new = [-2.0, 5.0, f64::NEG_INFINITY, f64::INFINITY].map(Some);
+        for (extrapolation, expected) in [
+            (
+                Extrapolation::Clip,
+                [Some(0.0), Some(1.0), Some(0.0), Some(1.0)],
+            ),
+            (Extrapolation::Na, [None; 4]),
+            (Extrapolation::Zero, [Some(0.0); 4]),
+            // The line has no value at infinity
+            (Extrapolation::Extend, [Some(-0.5), Some(1.25), None, None]),
+        ] {
+            definition.extrapolation = extrapolation;
+            let output = Fitted::fit(definition.clone(), &training)?.transform(&prepare(&new))?;
+            let actual = output.columns()[0].f64()?.iter().collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{extrapolation:?}");
+        }
+
+        // Without a rule for values outside of the bounds, only a finite one is an error
+        definition.extrapolation = Extrapolation::Raise;
+        let fitted = Fitted::fit(definition, &training)?;
+        for x in &new[..2] {
+            let error = fitted.transform(&prepare(&[*x])).unwrap_err().to_string();
+            assert!(
+                error.contains("is outside of the bounds 0 and 4"),
+                "{error}"
+            );
+        }
+        let output = fitted.transform(&prepare(&new[2..]))?;
+        assert_eq!(output.columns()[0].null_count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn repeated_knots_select_the_right_column() -> Result<(), TransformError> {
         // Two inner knots at the upper bound, then one; the values are those of R
         let x = [0.0, 1.0, 1.0, 1.0, 1.0];
@@ -510,9 +629,11 @@ mod tests {
         }
 
         let bound = |value: f64| Some(ParameterValue::Scalar(Scalar::from(value)));
-        let definition =
-            SplineDefinition::from_parameters(None, None, None, None, bound(5.0), bound(2.0));
-        let error = definition.unwrap().fit(&prepare(&[Some(2.0)])).unwrap_err();
-        assert!(error.to_string().contains("no range between 5 and 2"));
+        for upper in [bound(2.0), None] {
+            let definition =
+                SplineDefinition::from_parameters(None, None, None, None, bound(5.0), upper, None);
+            let error = definition.unwrap().fit(&prepare(&[Some(2.0)])).unwrap_err();
+            assert!(error.to_string().contains("no range between 5 and 2"));
+        }
     }
 }
