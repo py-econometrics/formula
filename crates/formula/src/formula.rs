@@ -639,8 +639,17 @@ impl Term {
         requested: &dyn Fn(&str) -> bool,
     ) -> Result<FittedTerm, ModelError> {
         let source = self.source();
+        let mut unselected = None;
         if let Some(source) = source {
-            build_factor(transformed, source, data, fitting, requested)?;
+            let fitted = lookup_factor(transformed, source, fitting);
+            // A term without columns still finds its invalid rows
+            if fitted.metadata.iter().any(|column| requested(&column.name)) {
+                build_factor(transformed, source, data, fitting, requested)?;
+            } else {
+                let factor = Arc::clone(&fitted.factor);
+                unselected = valid_factor_rows(transformed, &factor, data)?
+                    .map(|valid| BooleanChunked::from_bitmap("is_valid".into(), valid));
+            }
         }
         let fitted = |factor: &Arc<Factor>| lookup_factor(transformed, factor, fitting);
         let kind = match &self.kind {
@@ -674,6 +683,7 @@ impl Term {
         Ok(FittedTerm {
             term: Self { kind },
             columns,
+            unselected,
         })
     }
 }
@@ -1294,6 +1304,8 @@ impl FittedFactor {
 pub struct FittedTerm {
     term: Term,
     columns: MaterializedColumns<ColumnMetadata>,
+    /// The rows where every column of a term without selected columns is valid, `None` for all rows
+    unselected: Option<BooleanChunked>,
 }
 
 impl FittedTerm {
@@ -1325,6 +1337,7 @@ impl FittedTerm {
         Ok(Self {
             term: self.term.clone(),
             columns: MaterializedColumns::new(frame, metadata),
+            unselected: self.unselected.clone(),
         })
     }
 
@@ -1336,6 +1349,10 @@ impl FittedTerm {
                 term: &self.term,
                 metadata,
             })
+    }
+
+    pub(crate) fn unselected(&self) -> Option<&BooleanChunked> {
+        self.unselected.as_ref()
     }
 
     pub fn as_fixed_effect(&self) -> Option<FittedFixedEffect> {
@@ -1695,13 +1712,18 @@ fn valid_variable_rows(
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
     let variables = data.select(names)?;
+    let validity_mask = valid_in_every_column(&variables)?;
+    Ok((variables, validity_mask))
+}
+
+fn valid_in_every_column(frame: &DataFrame) -> PolarsResult<Option<Bitmap>> {
     // Parallelize finiteness checks across columns using Polars
-    let checks = variables
+    let checks = frame
         .columns()
         .iter()
         .map(|column| valid_rows(column.name().clone()))
         .collect::<Vec<_>>();
-    let validity_mask = variables
+    let validity_mask = frame
         .clone()
         .lazy()
         .select(checks)
@@ -1721,7 +1743,37 @@ fn valid_variable_rows(
         .reduce(|left, right| &left & &right)
         .filter(|valid| valid.unset_bits() > 0);
 
-    Ok((variables, validity_mask))
+    Ok(validity_mask)
+}
+
+/// The rows in which every column of the fitted `factor` is valid
+///
+/// A factor with codes has a level in these rows. A product with such a factor is valid where its
+/// two arguments are, whichever level a column is of, so it is not built. Any other factor builds
+/// its columns, because one of them can overflow where another does not.
+fn valid_factor_rows(
+    transformed: &mut [FittedFactor],
+    factor: &Arc<Factor>,
+    data: &DataFrame,
+) -> Result<Option<Bitmap>, ModelError> {
+    let codes = |factor| lookup_factor(transformed, factor, false).output.codes();
+    if let Some(codes) = codes(factor) {
+        return Ok(codes.codes().rechunk_validity());
+    }
+    if let FactorKind::Call {
+        transform: Transform::Interaction(_),
+        arguments,
+    } = &factor.kind
+        && let [left, right] = arguments.as_slice()
+        && (codes(left).is_some() || codes(right).is_some())
+    {
+        let left = valid_factor_rows(transformed, left, data)?;
+        let right = valid_factor_rows(transformed, right, data)?;
+        return Ok(combine_validities_and(left.as_ref(), right.as_ref()));
+    }
+    build_factor(transformed, factor, data, false, &|_| true)?;
+    let frame = lookup_factor(transformed, factor, false).output.frame();
+    Ok(valid_in_every_column(frame).map_err(TransformError::from)?)
 }
 
 /// Whether each value of the column `name` is non-null and, if a float, finite
@@ -4728,6 +4780,7 @@ mod tests {
                 kept.map(|index| candidates.columns.metadata[index].clone())
                     .to_vec(),
             ),
+            unselected: None,
         };
         let expression = FittedExpression::new(
             training.height(),

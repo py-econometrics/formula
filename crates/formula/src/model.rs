@@ -233,16 +233,19 @@ impl FittedFormulas {
     }
 }
 
-/// Whether all columns of `formulas` have finite, non-null values in a given row
+/// Whether all terms of `formulas` have finite, non-null values in a given row
 fn validity<'a>(
     formulas: impl IntoIterator<Item = &'a FittedFormula>,
     height: usize,
 ) -> PolarsResult<BooleanChunked> {
-    let mut seen = HashSet::new();
-    let (columns, checks): (Vec<_>, Vec<_>) = formulas
+    let expressions = formulas
         .into_iter()
         .flat_map(FittedFormula::with_children)
         .flat_map(|formula| formula.expressions.values())
+        .collect::<Vec<_>>();
+    let mut seen = HashSet::new();
+    let (columns, checks): (Vec<_>, Vec<_>) = expressions
+        .iter()
         .flat_map(|expression| expression.columns())
         // Columns of the same name have the same values
         .filter(|column| seen.insert(column.data().name()))
@@ -265,14 +268,21 @@ fn validity<'a>(
             (column.clone(), check)
         })
         .unzip();
-    if checks.is_empty() {
-        return Ok(BooleanChunked::full("is_valid".into(), true, height));
-    }
-    let frame = DataFrame::new(height, columns)?
-        .lazy()
-        .select([all_horizontal(checks)?.alias("is_valid")])
-        .collect()?;
-    Ok(frame.column("is_valid")?.bool()?.clone())
+    let valid = if checks.is_empty() {
+        BooleanChunked::full("is_valid".into(), true, height)
+    } else {
+        let frame = DataFrame::new(height, columns)?
+            .lazy()
+            .select([all_horizontal(checks)?.alias("is_valid")])
+            .collect()?;
+        frame.column("is_valid")?.bool()?.clone()
+    };
+    // A term without selected columns has no column to check
+    let unselected = expressions
+        .iter()
+        .flat_map(|expression| expression.terms())
+        .filter_map(|term| term.unselected());
+    Ok(unselected.fold(valid, |valid, term| &valid & term))
 }
 
 impl<'a> IntoIterator for &'a FittedFormulas {
@@ -1878,6 +1888,44 @@ mod tests {
         }
 
         #[test]
+        fn terms_without_columns_invalidate_rows() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0, 4.0],
+                "x" => [1.0, 3.0, 2.0, 5.0],
+                "z" => [-2.0, 1.0, 2.0, 1.0],
+                "g" => ["a", "a", "b", "b"],
+                "u" => [f64::MAX, 1.0, 2.0, 1.0],
+                "s" => [1e-150, 1.0, 2.0, 1.0],
+                "v" => [1e200, 1.0, 2.0, 1.0],
+            )
+            .unwrap();
+            // The fixed effects absorb the last term, which is not finite in the first row. Of
+            // the polynomial, only the square is not.
+            for source in [
+                "y ~ x + log(z) | z",
+                "y ~ x + C(log(z)) | z",
+                "y ~ x + log(z):g | z:g",
+                "y ~ x + u:z | u:z",
+                "y ~ x + poly(u, 2, raw=true) | u",
+                // Only the first of the two products overflows, also times the indicators of `g`
+                "y ~ x + poly(s, 2, raw=true):u:v | s:u:v",
+                "y ~ x + poly(s, 2, raw=true):u:v:g | s:u:v:g",
+            ] {
+                let models = crate::parse(source)
+                    .unwrap()
+                    .fit(&data, ColumnSelection::FullRank)
+                    .unwrap();
+                let model = models.iter().next().unwrap();
+                assert_eq!(model.frame().unwrap().width(), 3, "{source}");
+                let expected = [false, true, true, true].map(Some);
+                assert_eq!(mask(model.is_valid().unwrap()), expected, "{source}");
+                let transformed = model.transform(&data.reverse()).unwrap();
+                let expected = [true, true, true, false].map(Some);
+                assert_eq!(mask(transformed.is_valid().unwrap()), expected, "{source}");
+            }
+        }
+
+        #[test]
         fn unobserved_levels_are_invalid_without_columns() {
             let training = polars::df!(
                 "y" => [1.0, 2.0, 3.0, 4.0],
@@ -1897,6 +1945,7 @@ mod tests {
             for (source, columns) in [
                 ("y ~ s", &["y", "1"][..]),
                 ("y ~ t + s:t", &["y", "1", "C(t)[`v`]"][..]),
+                ("y ~ C(s, omit='c'):log(2)", &["y", "1"][..]),
             ] {
                 let models = crate::parse(source)
                     .unwrap()
@@ -1906,8 +1955,10 @@ mod tests {
                 let names = model.frame().unwrap().get_column_names_owned();
                 assert_eq!(names, columns, "{source}");
                 let transformed = model.transform(&prediction).unwrap();
+                // `y` is null in the second row and would hide a term that does not invalidate it
+                let independent = transformed.select(&[Role::Independent]).unwrap();
                 let expected = [true, false].map(Some);
-                assert_eq!(mask(transformed.is_valid().unwrap()), expected, "{source}");
+                assert_eq!(mask(independent.is_valid().unwrap()), expected, "{source}");
             }
         }
     }
