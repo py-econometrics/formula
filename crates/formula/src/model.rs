@@ -634,17 +634,9 @@ mod tests {
                             &DataType::Float64
                         }
                     );
+                    assert_eq!(term.factors().iter().collect::<Vec<_>>(), vec![*factor]);
                     assert_eq!(
-                        term.factors().iter().map(AsRef::as_ref).collect::<Vec<_>>(),
-                        vec![*factor]
-                    );
-                    assert_eq!(
-                        column
-                            .term()
-                            .factors()
-                            .iter()
-                            .map(AsRef::as_ref)
-                            .collect::<Vec<_>>(),
+                        column.term().factors().iter().collect::<Vec<_>>(),
                         vec![*factor]
                     );
                 }
@@ -820,12 +812,7 @@ mod tests {
                 assert_eq!(key, &ComponentKey::None);
                 assert!(variable.call().is_none());
                 assert_eq!(
-                    column
-                        .term()
-                        .factors()
-                        .iter()
-                        .map(AsRef::as_ref)
-                        .collect::<Vec<_>>(),
+                    column.term().factors().iter().collect::<Vec<_>>(),
                     vec![categorical, variable],
                 );
                 assert_eq!(

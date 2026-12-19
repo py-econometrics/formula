@@ -429,8 +429,8 @@ impl<'a> TransformCall<'a> {
         self.transform.name()
     }
 
-    pub fn inputs(&self) -> impl Iterator<Item = &'a Factor> + 'a {
-        self.inputs.iter().map(Arc::as_ref)
+    pub fn inputs(&self) -> impl Iterator<Item = &'a Arc<Factor>> + 'a {
+        self.inputs.iter()
     }
 
     pub fn parameters(&self) -> BTreeMap<&'static str, ParameterValue> {
@@ -1125,10 +1125,10 @@ impl ColumnMetadata {
 
     pub(crate) fn contributions_with_positions(
         &self,
-    ) -> impl Iterator<Item = (&Factor, &ComponentKey, usize)> {
+    ) -> impl Iterator<Item = (&Arc<Factor>, &ComponentKey, usize)> {
         self.contributions
             .iter()
-            .map(|column| (column.factor.as_ref(), &column.key, column.position))
+            .map(|column| (&column.factor, &column.key, column.position))
     }
 }
 
@@ -1471,7 +1471,7 @@ impl<'a> FormulaColumn<'a> {
         self.term
     }
 
-    pub fn contributions(&self) -> impl Iterator<Item = (&'a Factor, &'a ComponentKey)> + 'a {
+    pub fn contributions(&self) -> impl Iterator<Item = (&'a Arc<Factor>, &'a ComponentKey)> + 'a {
         self.metadata
             .contributions_with_positions()
             .map(|(factor, key, _)| (factor, key))
