@@ -2445,6 +2445,13 @@ mod tests {
                 ],
             ),
             (
+                "y ~ bs(x, knots=[2.123456789], degree=1) - 1",
+                &[
+                    "bs(x, knots=[2.123456789], degree=1, include_intercept=false)[1]",
+                    "bs(x, knots=[2.123456789], degree=1, include_intercept=false)[2]",
+                ],
+            ),
+            (
                 "y ~ C(x) - 1",
                 &["C(x)[`1.0`]", "C(x)[`2.0`]", "C(x)[`3.0`]"],
             ),
@@ -2579,6 +2586,7 @@ mod tests {
             "y ~ C(g, keep='a') + C(h, keep=[1, 2])",
             "y ~ C(g, bin={'ab': ['a', 'b'], 'c': 'c'}, keep='ab')",
             "y ~ C(g, bin={'ab': ['a', 'b']}, ref='ab') + C(h, ref=1)",
+            "y ~ bs(x, knots=[5, 2.123456789])",
             "`outcome value` ~ log(`1`) + add(x, 2.0)",
             "y ~ x | firm:year",
             "y ~ sw(x, z) | `firm name`",
