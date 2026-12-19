@@ -45,6 +45,7 @@ def test_categorical_omit_scalar_and_list(argument, parameter, remaining, dtype)
         polars.DataFrame({"g": polars.Series(["a", "b", "c", None], dtype=dtype)})
     )
     columns = prediction.columns(formula.Role.Independent)
+    assert isinstance(columns, tuple)
     assert len(columns) == len(remaining)
     for column, level in zip(columns, remaining, strict=True):
         assert column.data.to_list() == [
@@ -79,7 +80,7 @@ def test_selected_term_and_columns_survive_prediction_and_owner_deletion(data):
         polars.DataFrame({"g": ["c", "b", "new"], "x": [10.0, 20.0, 30.0]})
     )
     terms = prediction.terms(role=formula.Role.Independent)
-    assert isinstance(terms, list)
+    assert isinstance(terms, tuple)
     (term,) = terms
     del model, selected, prediction, terms
 
@@ -226,14 +227,13 @@ def test_provenance_properties_are_read_only_and_containers_are_copies(data):
         (factor, "value", 10),
         (factor, "transform", None),
         (call, "name", "changed"),
-        (call, "inputs", []),
+        (call, "inputs", ()),
         (call, "parameters", {}),
     ]:
         with pytest.raises(AttributeError):
             setattr(target, attribute, value)
 
-    inputs = call.inputs
-    inputs.clear()
+    assert isinstance(call.inputs, tuple)
     parameters = call.parameters
     parameters["omit"] = "changed"
     assert len(call.inputs) == 1
