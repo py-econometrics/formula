@@ -177,10 +177,16 @@ impl CategoricalDefinition {
 
     fn value_name(value: &Scalar) -> String {
         match value.as_any_value() {
-            AnyValue::String(value) => format!("'{value}'"),
-            AnyValue::StringOwned(value) => format!("'{value}'"),
+            AnyValue::String(value) => Self::quoted(value),
+            AnyValue::StringOwned(value) => Self::quoted(&value),
             _ => Self::level_name(value),
         }
+    }
+
+    /// Quotes `text` with the quotes that it does not contain
+    fn quoted(text: &str) -> String {
+        let quote = if text.contains('\'') { '"' } else { '\'' };
+        format!("{quote}{text}{quote}")
     }
 
     fn level_name(level: &Scalar) -> String {
@@ -390,7 +396,9 @@ impl TransformDefinition for CategoricalDefinition {
         let bin_argument = self.bins.as_ref().map(|bins| {
             let bins = bins
                 .iter()
-                .map(|(name, levels)| format!("'{name}': {}", Self::levels_name(levels)))
+                .map(|(name, levels)| {
+                    format!("{}: {}", Self::quoted(name), Self::levels_name(levels))
+                })
                 .collect::<Vec<_>>();
             format!("{}={{{}}}", Self::BIN_PARAMETER, bins.join(", "))
         });
