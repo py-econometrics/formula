@@ -95,6 +95,46 @@ def test_empty_unfitted_formulas_are_an_empty_collection():
         formulas["y ~ x"]
 
 
+def test_unfitted_formula_exposes_terms_per_role():
+    unfitted = formula.parse("y ~ x")[0]
+    terms = unfitted.terms(formula.Role.Independent)
+    assert isinstance(terms, tuple)
+    intercept, x = terms
+    assert intercept.factors == ()
+    assert [factor.column for factor in x.factors] == ["x"]
+    (dependent,) = unfitted.terms(formula.Role.Dependent)
+    assert [factor.column for factor in dependent.factors] == ["y"]
+    assert unfitted.terms(formula.Role.FixedEffect) == ()
+
+
+def test_unfitted_formula_exposes_children():
+    unfitted = formula.parse("y ~ x + [x ~ z]")[0]
+    children = unfitted.children(formula.Role.Independent)
+    assert isinstance(children, formula.Formulas)
+    (child,) = children
+    (dependent,) = child.terms(formula.Role.Dependent)
+    assert [factor.column for factor in dependent.factors] == ["x"]
+
+
+def test_unfitted_formula_exposes_fixed_effects():
+    unfitted = formula.parse("y ~ x | firm + firm:year[[z]]")[0]
+    effects = unfitted.fixed_effects
+    assert isinstance(effects, tuple)
+    assert [repr(effect) for effect in effects] == ["firm", "firm:year[[z]]"]
+    (_, interacted) = effects
+    assert isinstance(interacted.group, tuple)
+    assert [factor.column for factor in interacted.group] == ["firm", "year"]
+    assert [factor.column for factor in interacted.loadings] == ["z"]
+    assert interacted.intercept is False
+
+    term = unfitted.terms(formula.Role.FixedEffect)[0]
+    assert repr(term.fixed_effect) == "firm"
+    assert repr(unfitted.fixed_effect("firm:year[[z]]")) == "firm:year[[z]]"
+    with pytest.raises(KeyError) as error:
+        unfitted.fixed_effect("missing")
+    assert error.value.args == ("missing",)
+
+
 def test_role_frames_preserve_rows_and_nulls(data):
     data = with_null_x(data)
     model = formula.parse("y ~ x | firm").fit(data)[0]
@@ -504,6 +544,13 @@ def test_fixed_effects_preserve_order_and_support_name_lookup(data):
         assert error.value.args == (key,)
     with pytest.raises(TypeError):
         model.fixed_effect(1.5)  # ty: ignore[invalid-argument-type]
+
+
+def test_fitted_fixed_effect_exposes_its_unfitted_structure(data):
+    data = data.with_columns(polars.Series("year", [2020, 2021, 2020]))
+    effects = formula.parse("y ~ x | firm + year[x]").fit(data)[0].fixed_effects
+    assert all(isinstance(effect.effect, formula.FixedEffect) for effect in effects)
+    assert [repr(effect.effect) for effect in effects] == ["firm", "year[x]"]
 
 
 def test_model_without_fixed_effects_returns_an_empty_collection(data):

@@ -115,14 +115,26 @@ impl Definition<VariableState> for VariableDefinition {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct FixedEffect {
+pub struct FixedEffect {
     pub(crate) group: Vec<Arc<Factor>>,
     pub(crate) loadings: Vec<Arc<Factor>>,
     pub(crate) intercept: bool,
 }
 
 impl FixedEffect {
-    fn render(&self) -> String {
+    pub fn group(&self) -> &[Arc<Factor>] {
+        &self.group
+    }
+
+    pub fn loadings(&self) -> &[Arc<Factor>] {
+        &self.loadings
+    }
+
+    pub fn intercept(&self) -> bool {
+        self.intercept
+    }
+
+    pub fn render(&self) -> String {
         let group = self
             .group
             .iter()
@@ -159,6 +171,10 @@ pub struct FittedFixedEffect {
 }
 
 impl FittedFixedEffect {
+    pub fn effect(&self) -> &FixedEffect {
+        &self.effect
+    }
+
     pub fn codes(&self) -> &Column {
         &self.codes
     }
@@ -520,7 +536,7 @@ impl Term {
         })
     }
 
-    fn as_fixed_effect(&self) -> Option<FixedEffect> {
+    pub fn as_fixed_effect(&self) -> Option<FixedEffect> {
         // A fixed-effect is defined by the composition of internal transforms G(F(...))
         let FactorKind::Call {
             transform: Transform::G(grouped),
@@ -820,6 +836,24 @@ pub struct Formula {
 }
 
 impl Formula {
+    pub fn terms(&self, role: Role) -> &[Term] {
+        self.expressions
+            .get(&role)
+            .map_or(&[], |expression| &expression.terms)
+    }
+
+    pub fn children(&self, role: Role) -> &[Formula] {
+        self.expressions
+            .get(&role)
+            .map_or(&[], |expression| &expression.children)
+    }
+
+    pub fn fixed_effects(&self) -> impl Iterator<Item = FixedEffect> {
+        self.terms(Role::FixedEffect)
+            .iter()
+            .filter_map(Term::as_fixed_effect)
+    }
+
     pub(crate) fn validate(&self) -> Result<(), ValidationError> {
         self.expressions
             .iter()
@@ -865,13 +899,7 @@ impl Formula {
         data: &DataFrame,
         selection: &ColumnSelection,
     ) -> Result<FittedFormula, ModelError> {
-        let fixed_effects = self
-            .expressions
-            .get(&Role::FixedEffect)
-            .into_iter()
-            .flat_map(|expression| &expression.terms)
-            .filter_map(Term::as_fixed_effect)
-            .collect::<Vec<_>>();
+        let fixed_effects = self.fixed_effects().collect::<Vec<_>>();
         let expressions = self
             .expressions
             .iter()
@@ -1863,6 +1891,58 @@ mod tests {
     };
     use polars::prelude::Scalar;
     use winnow::Parser;
+
+    #[test]
+    fn unfitted_formulas_expose_terms_and_children() {
+        let column = |name| Term::from(Factor::from(name));
+        let formulas = crate::parse("y ~ x + [x ~ z]").unwrap();
+        let formula = formulas.iter().next().unwrap();
+
+        assert_eq!(formula.terms(Role::Dependent), [column("y")]);
+        assert_eq!(
+            formula.terms(Role::Independent),
+            [Term::intercept(), column("x")]
+        );
+        assert!(formula.children(Role::Dependent).is_empty());
+        let [child] = formula.children(Role::Independent) else {
+            panic!("expected one child formula");
+        };
+        assert_eq!(child.terms(Role::Dependent), [column("x")]);
+        assert_eq!(
+            child.terms(Role::Independent),
+            [Term::intercept(), column("z")]
+        );
+        assert!(child.children(Role::Independent).is_empty());
+    }
+
+    #[test]
+    fn unfitted_fixed_effects_expose_group_loadings_and_intercept() {
+        let formulas = crate::parse("y ~ x | firm + firm:year[[x]]").unwrap();
+        let effects = formulas
+            .iter()
+            .next()
+            .unwrap()
+            .fixed_effects()
+            .collect::<Vec<_>>();
+        let [firm, interacted] = effects.as_slice() else {
+            panic!("expected two fixed effects");
+        };
+
+        assert_eq!(firm.render(), "firm");
+        let group = interacted
+            .group()
+            .iter()
+            .map(|factor| factor.column())
+            .collect::<Vec<_>>();
+        assert_eq!(group, [Some("firm"), Some("year")]);
+        let loadings = interacted
+            .loadings()
+            .iter()
+            .map(|factor| factor.column())
+            .collect::<Vec<_>>();
+        assert_eq!(loadings, [Some("x")]);
+        assert!(!interacted.intercept());
+    }
 
     #[test]
     fn grouped_output_keys_identify_group_and_loading_positions() {

@@ -5,14 +5,15 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 use pyo3_polars::{PyDataFrame, PySeries};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[pymodule]
 mod _formula {
     #[pymodule_export]
     use super::{
-        Factor, FactorContribution, FittedFormula, FittedFormulas, FittedTerm, FixedEffect,
-        FixedEffectEncoding, Formula, FormulaColumn, Formulas, Role, TransformCall, TransformState,
-        parse, parse_many,
+        Factor, FactorContribution, FittedFixedEffect, FittedFormula, FittedFormulas, FittedTerm,
+        FixedEffect, FixedEffectEncoding, Formula, FormulaColumn, Formulas, Role, Term,
+        TransformCall, TransformState, parse, parse_many,
     };
 
     /// Converts `data` to a Rust `DataFrame` and back to Python without evaluating any formula.
@@ -48,6 +49,35 @@ struct Formula {
 impl Formula {
     fn __str__(&self) -> String {
         self.inner.to_string()
+    }
+
+    fn terms<'py>(&self, py: Python<'py>, role: Role) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.inner.terms(role.into()).iter().map(Term::from))
+    }
+
+    fn children(&self, role: Role) -> Formulas {
+        Formulas {
+            inner: self.inner.children(role.into()).iter().cloned().collect(),
+        }
+    }
+
+    #[getter]
+    fn fixed_effects<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(
+            py,
+            self.inner
+                .fixed_effects()
+                .map(|inner| FixedEffect { inner })
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    fn fixed_effect(&self, name: &str) -> PyResult<FixedEffect> {
+        self.inner
+            .fixed_effects()
+            .find(|effect| effect.render() == name)
+            .map(|inner| FixedEffect { inner })
+            .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
     }
 }
 
@@ -266,7 +296,7 @@ impl FittedFormula {
         PyTuple::new(py, self.iter_fixed_effects().collect::<Vec<_>>())
     }
 
-    fn fixed_effect(&self, name: &str) -> PyResult<FixedEffect> {
+    fn fixed_effect(&self, name: &str) -> PyResult<FittedFixedEffect> {
         self.iter_fixed_effects()
             .find(|effect| effect.inner.render() == name)
             .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
@@ -274,12 +304,12 @@ impl FittedFormula {
 }
 
 impl FittedFormula {
-    fn iter_fixed_effects(&self) -> impl Iterator<Item = FixedEffect> {
+    fn iter_fixed_effects(&self) -> impl Iterator<Item = FittedFixedEffect> {
         self.inner
             .terms(formula::Role::FixedEffect)
             .iter()
             .filter_map(formula::FittedTerm::as_fixed_effect)
-            .map(|inner| FixedEffect { inner })
+            .map(|inner| FittedFixedEffect { inner })
     }
 }
 
@@ -455,6 +485,34 @@ impl Factor {
 }
 
 #[pyclass(frozen, module = "formula")]
+struct Term {
+    inner: formula::Term,
+}
+
+impl From<&formula::Term> for Term {
+    fn from(term: &formula::Term) -> Self {
+        Self {
+            inner: term.clone(),
+        }
+    }
+}
+
+#[pymethods]
+impl Term {
+    #[getter]
+    fn factors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        factors_to_python(py, self.inner.factors())
+    }
+
+    #[getter]
+    fn fixed_effect(&self) -> Option<FixedEffect> {
+        self.inner
+            .as_fixed_effect()
+            .map(|inner| FixedEffect { inner })
+    }
+}
+
+#[pyclass(frozen, module = "formula")]
 struct FittedTerm {
     inner: formula::FittedTerm,
 }
@@ -471,15 +529,7 @@ impl From<&formula::FittedTerm> for FittedTerm {
 impl FittedTerm {
     #[getter]
     fn factors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let factors = self
-            .inner
-            .factors()
-            .iter()
-            .map(|factor| Factor::from(factor.as_ref()))
-            .map(|factor| Py::new(py, factor))
-            .collect::<PyResult<Vec<_>>>()?;
-
-        PyTuple::new(py, factors)
+        factors_to_python(py, self.inner.factors())
     }
 
     #[getter]
@@ -495,10 +545,10 @@ impl FittedTerm {
     }
 
     #[getter]
-    fn fixed_effect(&self) -> Option<FixedEffect> {
+    fn fixed_effect(&self) -> Option<FittedFixedEffect> {
         self.inner
             .as_fixed_effect()
-            .map(|inner| FixedEffect { inner })
+            .map(|inner| FittedFixedEffect { inner })
     }
 }
 
@@ -533,7 +583,7 @@ impl From<formula::FormulaColumn<'_>> for FormulaColumn {
 #[pyclass(frozen, skip_from_py_object, module = "formula")]
 #[derive(Clone, Debug)]
 struct FixedEffect {
-    inner: formula::FittedFixedEffect,
+    inner: formula::FixedEffect,
 }
 
 #[pymethods]
@@ -541,6 +591,42 @@ impl FixedEffect {
     fn __repr__(&self) -> String {
         self.inner.render()
     }
+
+    #[getter]
+    fn group<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        factors_to_python(py, self.inner.group())
+    }
+
+    #[getter]
+    fn loadings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        factors_to_python(py, self.inner.loadings())
+    }
+
+    #[getter]
+    fn intercept(&self) -> bool {
+        self.inner.intercept()
+    }
+}
+
+#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[derive(Clone, Debug)]
+struct FittedFixedEffect {
+    inner: formula::FittedFixedEffect,
+}
+
+#[pymethods]
+impl FittedFixedEffect {
+    fn __repr__(&self) -> String {
+        self.inner.render()
+    }
+
+    #[getter]
+    fn effect(&self) -> FixedEffect {
+        FixedEffect {
+            inner: self.inner.effect().clone(),
+        }
+    }
+
     #[getter]
     fn codes(&self) -> PySeries {
         PySeries(self.inner.codes().as_materialized_series().clone())
@@ -637,6 +723,19 @@ impl FactorContribution {
     fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         component_key_to_python(py, &self.key)
     }
+}
+
+fn factors_to_python<'py>(
+    py: Python<'py>,
+    factors: &[Arc<formula::Factor>],
+) -> PyResult<Bound<'py, PyTuple>> {
+    let factors = factors
+        .iter()
+        .map(|factor| Factor::from(factor.as_ref()))
+        .map(|factor| Py::new(py, factor))
+        .collect::<PyResult<Vec<_>>>()?;
+
+    PyTuple::new(py, factors)
 }
 
 fn parameter_to_python(py: Python<'_>, value: &formula::ParameterValue) -> PyResult<Py<PyAny>> {
