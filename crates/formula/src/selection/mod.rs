@@ -263,6 +263,11 @@ mod tests {
                 "y ~ C(a, bin={'pq': ['p', 'q']}, ref='pq')",
                 &["1", "C(a, bin={'pq': ['p', 'q']}, ref='pq')[`r`]"],
             ),
+            // The bin sorts after `r`, which is therefore the reference
+            (
+                "y ~ C(a, bin={'z': ['p', 'q']})",
+                &["1", "C(a, bin={'z': ['p', 'q']})[`z`]"],
+            ),
             // Each term drops its own reference
             (
                 "y ~ C(a, ref='q') + x + x:C(a, ref='r')",
