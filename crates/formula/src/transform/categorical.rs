@@ -197,8 +197,10 @@ impl CategoricalDefinition {
     ///
     /// String levels for categorical and enum inputs are resolved through the
     /// existing dictionary without inserting new levels. Numeric levels may
-    /// convert between integer widths or between float widths; other dtype
-    /// combinations must match exactly. Nonfinite numeric levels are rejected.
+    /// convert between integer widths, between float widths, or between an
+    /// integer and a float of the same value. A level without such a value is
+    /// returned unchanged and equals no fitted level. Other dtype combinations
+    /// must match exactly. Nonfinite numeric levels are rejected.
     ///
     /// Membership in the observed fitting levels is checked separately in `fit`.
     fn convert_level(
@@ -241,6 +243,17 @@ impl CategoricalDefinition {
             (source, target) if source.is_float() && target.is_float() => level
                 .clone()
                 .cast_with_options(target, CastOptions::Strict)?,
+            // One is an integer and the other a float; we cast the level if it is lossless
+            (source, target) if source.is_primitive_numeric() && target.is_primitive_numeric() => {
+                let value = level.as_any_value();
+                if let Some(converted) = value.strict_cast(target)
+                    && converted.strict_cast(source).as_ref() == Some(&value)
+                {
+                    Scalar::new(target.clone(), converted.into_static())
+                } else {
+                    level.clone()
+                }
+            }
             // Level not compatible with target dtype
             _ => {
                 return Err(TransformError::InvalidParameter(format!(
@@ -1376,6 +1389,30 @@ mod tests {
     }
 
     #[test]
+    fn categorical_matches_integers_and_floats_by_value() -> Result<(), TransformError> {
+        let integers = [Column::new("group".into(), [1_i32, 2])];
+        let floats = [Column::new("group".into(), [1.0_f64, 2.0])];
+        // 2⁵³, to which a cast rounds 2⁵³ + 1
+        let large = [Column::new("group".into(), [9_007_199_254_740_992.0_f64])];
+        let omit = |level, input| {
+            let definition =
+                CategoricalDefinition::new(Some(LevelSelection::Omit(Levels::Scalar(level))), None);
+            Fitted::fit(definition, &prepare(input))
+        };
+        assert_eq!(labels(&omit(Scalar::from(1.0_f64), &integers)?), ["2"]);
+        assert_eq!(labels(&omit(Scalar::from(1_i64), &floats)?), ["2.0"]);
+        for (level, input) in [
+            (Scalar::from(1.5_f64), &integers),
+            (Scalar::from(1e300_f64), &integers),
+            (Scalar::from(9_007_199_254_740_993_i64), &large),
+        ] {
+            let error = omit(level, input).unwrap_err().to_string();
+            assert!(error.contains("is not among the fitted levels"), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn categorical_supports_boolean_reference() -> Result<(), TransformError> {
         let input = [Column::new("group".into(), [Some(true), Some(false), None])];
         let prepared_input = prepare(&input);
@@ -1408,14 +1445,6 @@ mod tests {
     #[test]
     fn categorical_rejects_reference_type_changes() {
         let cases = [
-            (
-                Scalar::from(1_i64),
-                [Column::new("group".into(), [1.0_f64])],
-            ),
-            (
-                Scalar::from(1.0_f64),
-                [Column::new("group".into(), [1_i32])],
-            ),
             (Scalar::from(true), [Column::new("group".into(), [1_i32])]),
             (Scalar::from(1_i64), [Column::new("group".into(), [true])]),
             (
