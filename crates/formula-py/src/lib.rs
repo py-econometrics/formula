@@ -240,10 +240,10 @@ impl FittedFormula {
             .map_err(|error| PyKeyError::new_err(error.to_string()))
     }
 
-    fn columns(&self, role: Role) -> PyResult<Vec<FormulaColumn>> {
-        self.inner
+    fn columns<'py>(&self, py: Python<'py>, role: Role) -> PyResult<Bound<'py, PyTuple>> {
+        let columns = self
+            .inner
             .columns(role.into())
-            .map(|columns| columns.map(FormulaColumn::from).collect())
             .map_err(|error| match &error {
                 formula::SelectionError::EmptySelection => PyValueError::new_err(error.to_string()),
                 formula::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
@@ -252,13 +252,15 @@ impl FittedFormula {
                 }
                 formula::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
                 formula::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
-            })
+            })?;
+
+        PyTuple::new(py, columns.map(FormulaColumn::from).collect::<Vec<_>>())
     }
 
-    fn terms(&self, role: Role) -> PyResult<Vec<FittedTerm>> {
-        self.inner
+    fn terms<'py>(&self, py: Python<'py>, role: Role) -> PyResult<Bound<'py, PyTuple>> {
+        let terms = self
+            .inner
             .terms(role.into())
-            .map(|terms| terms.iter().map(FittedTerm::from).collect())
             .map_err(|error| match &error {
                 formula::SelectionError::EmptySelection => PyValueError::new_err(error.to_string()),
                 formula::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
@@ -267,25 +269,31 @@ impl FittedFormula {
                 }
                 formula::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
                 formula::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
-            })
+            })?;
+
+        PyTuple::new(py, terms.iter().map(FittedTerm::from))
     }
 
     #[getter]
-    fn fixed_effects(&self) -> Vec<FixedEffect> {
+    fn fixed_effects<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.iter_fixed_effects().collect::<Vec<_>>())
+    }
+
+    fn fixed_effect(&self, name: &str) -> PyResult<FixedEffect> {
+        self.iter_fixed_effects()
+            .find(|effect| effect.inner.render() == name)
+            .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
+    }
+}
+
+impl FittedFormula {
+    fn iter_fixed_effects(&self) -> impl Iterator<Item = FixedEffect> {
         self.inner
             .terms(formula::Role::FixedEffect)
             .unwrap_or_default()
             .iter()
             .filter_map(formula::FittedTerm::as_fixed_effect)
             .map(|inner| FixedEffect { inner })
-            .collect()
-    }
-
-    fn fixed_effect(&self, name: &str) -> PyResult<FixedEffect> {
-        self.fixed_effects()
-            .into_iter()
-            .find(|effect| effect.inner.render() == name)
-            .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
     }
 }
 
@@ -364,8 +372,8 @@ impl TransformCall {
     }
 
     #[getter]
-    fn inputs(&self) -> Vec<Factor> {
-        self.inputs.clone()
+    fn inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.inputs.iter().cloned())
     }
 
     #[getter]
