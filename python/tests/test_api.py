@@ -509,7 +509,7 @@ def test_fixed_effects_preserve_order_and_support_name_lookup(data):
 
 def test_model_without_fixed_effects_returns_an_empty_collection(data):
     model = formula.parse("y ~ x").fit(data)[0]
-    assert model.fixed_effects == []
+    assert model.fixed_effects == ()
     with pytest.raises(KeyError):
         model.fixed_effect("firm")
 
