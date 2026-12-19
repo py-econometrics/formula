@@ -2312,10 +2312,7 @@ mod tests {
         for &(source, expected) in cases {
             let actual = parse(source).unwrap();
             let expected = parse_many(expected.iter().copied()).unwrap();
-            assert_eq!(actual.len(), expected.len(), "{source}");
-            for formula in &expected {
-                assert!(actual.iter().any(|value| value == formula), "{source}");
-            }
+            assert_eq!(actual, expected, "{source}");
         }
     }
 
