@@ -726,6 +726,26 @@ impl Expression {
         })
     }
 
+    /// Merges the fixed effects that share a group, so `f + f[x]` becomes `f[x]`
+    pub(crate) fn merge_fixed_effects(self) -> Self {
+        let mut merged = Vec::<FixedEffect>::new();
+        for effect in self.terms.iter().filter_map(Term::as_fixed_effect) {
+            match merged.iter_mut().find(|other| other.group == effect.group) {
+                Some(other) => {
+                    other.intercept |= effect.intercept;
+                    for loading in effect.loadings {
+                        push_unique(&mut other.loadings, loading);
+                    }
+                }
+                None => merged.push(effect),
+            }
+        }
+        let terms = merged
+            .into_iter()
+            .map(|effect| Term::fixed_effect(effect.group, effect.loadings, effect.intercept));
+        Self::new(terms, self.children)
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.terms.is_empty() && self.children.is_empty()
     }
