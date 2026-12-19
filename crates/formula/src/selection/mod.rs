@@ -31,7 +31,8 @@ impl ColumnSelection {
 /// The names of the columns that are linearly independent of the columns before them
 ///
 /// Terms with fewer factors come first, and terms with as many factors in the order in which they
-/// are written. Within a term, the columns of reference levels come last.
+/// are written. A variable without a reference level is no factor of a product, so
+/// `C(f, ref=[]):x` has one factor. Within a term, the columns of reference levels come last.
 fn full_rank<'a>(
     columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
     fixed_effects: &[FixedEffect],
@@ -46,8 +47,9 @@ fn full_rank<'a>(
             let lacks_reference = term.lacks_reference();
             // Without a reference level, the last redundant column is dropped
             let reference_levels = if lacks_reference { 0 } else { reference_levels };
+            let uncounted = usize::from(lacks_reference && term.factors().len() > 1);
             let priority = (
-                term.factors().len(),
+                term.factors().len() - uncounted,
                 term_position,
                 reference_levels,
                 column_position,
@@ -295,6 +297,29 @@ mod tests {
             (
                 "y ~ x + C(a, ref=[]):x",
                 &["1", "x", "C(a, ref=[])[`p`]:x", "C(a, ref=[])[`q`]:x"],
+            ),
+            // `C(a, ref=[]):x` counts as one factor, so `x` does not come first
+            (
+                "y ~ C(a, ref=[]):x + x",
+                &[
+                    "1",
+                    "C(a, ref=[])[`p`]:x",
+                    "C(a, ref=[])[`q`]:x",
+                    "C(a, ref=[])[`r`]:x",
+                ],
+            ),
+            (
+                "y ~ x:t + C(a, ref=[]):x:t",
+                &["1", "t:x", "C(a, ref=[])[`p`]:t:x", "C(a, ref=[])[`q`]:t:x"],
+            ),
+            (
+                "y ~ C(a, ref=[]):x:t + x:t",
+                &[
+                    "1",
+                    "C(a, ref=[])[`p`]:t:x",
+                    "C(a, ref=[])[`q`]:t:x",
+                    "C(a, ref=[])[`r`]:t:x",
+                ],
             ),
             // Two categorical variables keep their reference
             (
