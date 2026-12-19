@@ -92,6 +92,7 @@ impl StepwiseOperator {
                         });
                     steps.extend(included);
                 }
+                // Order by size (number of arguments), then by argument order within a size
                 steps.sort_by_cached_key(|(subset, _)| (subset.len(), subset.clone()));
                 steps.into_iter().map(|(_, step)| step).collect()
             }
