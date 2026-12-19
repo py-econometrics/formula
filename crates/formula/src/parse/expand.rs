@@ -82,15 +82,19 @@ impl StepwiseOperator {
             }
 
             Self::Mvsw => {
-                let mut steps = vec![formula::Expression::from_iter([])];
-                for argument in arguments {
-                    let included = cartesian_product_with(&steps, &argument, |prefix, value| {
-                        prefix.add(value)
-                    });
-
+                // Each step with the positions of its arguments
+                let mut steps = vec![(Vec::new(), formula::Expression::from_iter([]))];
+                for (position, argument) in arguments.into_iter().enumerate() {
+                    let included =
+                        cartesian_product_with(&steps, &argument, |(mut subset, step), value| {
+                            subset.push(position);
+                            (subset, step.add(value))
+                        });
                     steps.extend(included);
                 }
-                steps
+                // Order by size (number of arguments), then by argument order within a size
+                steps.sort_by_cached_key(|(subset, _)| (subset.len(), subset.clone()));
+                steps.into_iter().map(|(_, step)| step).collect()
             }
         };
 
