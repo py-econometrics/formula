@@ -921,12 +921,23 @@ impl TryFrom<TransformCall> for Factor {
                 let knots = keywords.remove(SplineDefinition::KNOTS_PARAMETER);
                 let degree = keywords.remove(SplineDefinition::DEGREE_PARAMETER);
                 let intercept = keywords.remove(SplineDefinition::INTERCEPT_PARAMETER);
+                let lower = keywords.remove(SplineDefinition::LOWER_PARAMETER);
+                let upper = keywords.remove(SplineDefinition::UPPER_PARAMETER);
+                let extrapolation = keywords.remove(SplineDefinition::EXTRAPOLATION_PARAMETER);
                 keywords.reject_unexpected("bs")?;
-                let definition = SplineDefinition::from_parameters(df, knots, degree, intercept)
-                    .map_err(|error| TransformCallError::InvalidParameter {
-                        transform: "bs",
-                        message: error.to_string(),
-                    })?;
+                let definition = SplineDefinition::from_parameters(
+                    df,
+                    knots,
+                    degree,
+                    intercept,
+                    lower,
+                    upper,
+                    extrapolation,
+                )
+                .map_err(|error| TransformCallError::InvalidParameter {
+                    transform: "bs",
+                    message: error.to_string(),
+                })?;
 
                 Transform::Bs(Fit::Unfitted(definition))
             }
@@ -2071,7 +2082,8 @@ mod tests {
     fn spline_parameters_set_the_degrees_of_freedom() {
         assert_eq!(
             parse("y ~ bs(x, df=5)").unwrap(),
-            parse("y ~ bs(x, include_intercept=false, degree=3, df=5)").unwrap(),
+            parse("y ~ bs(x, include_intercept=false, degree=3, df=5, extrapolation='raise')")
+                .unwrap(),
         );
         assert_eq!(
             parse("y ~ bs(x)").unwrap(),
@@ -2108,6 +2120,14 @@ mod tests {
             ),
             ("y ~ bs(x, knots=1)", "`knots` must be a list"),
             ("y ~ bs(x, knots=['a'])", "`knots` must be a number"),
+            (
+                "y ~ bs(x, lower_bound='a')",
+                "`lower_bound` must be a number",
+            ),
+            (
+                "y ~ bs(x, extrapolation='no')",
+                "`extrapolation` must be one of 'raise', 'clip', 'na', 'zero', 'extend'",
+            ),
             ("y ~ bs(x, df=5, knot=1)", "unexpected keywords"),
         ] {
             let error = parse(source).unwrap_err().to_string();
