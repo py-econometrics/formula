@@ -271,13 +271,17 @@ def test_zero_column_frame_export_preserves_height():
 
 
 @pytest.mark.parametrize("accessor", ["columns", "terms"])
-def test_columns_and_terms_reject_missing_or_invalid_roles(data, accessor):
+def test_columns_and_terms_reject_invalid_roles(data, accessor):
     model = formula.parse("y ~ x").fit(data)[0]
-    method = getattr(model, accessor)
-    with pytest.raises(KeyError, match="FixedEffect"):
-        method(formula.Role.FixedEffect)
     with pytest.raises(TypeError):
-        method("Independent")
+        getattr(model, accessor)("Independent")
+
+
+def test_missing_role_has_no_terms_but_columns_raise(data):
+    model = formula.parse("y ~ x").fit(data)[0]
+    assert model.terms(formula.Role.FixedEffect) == ()
+    with pytest.raises(KeyError, match="FixedEffect"):
+        model.columns(formula.Role.FixedEffect)
 
 
 def test_varying_slope_provenance_survives_owner_deletion():

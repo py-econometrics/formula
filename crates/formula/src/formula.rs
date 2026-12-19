@@ -2056,15 +2056,10 @@ mod tests {
         assert_eq!(model.formula(), &root);
 
         let check = |model: &FittedFormula, data: &DataFrame| {
-            let children = model
-                .children(Role::Independent)
-                .unwrap()
-                .iter()
-                .collect::<Vec<_>>();
+            let children = model.children(Role::Independent).iter().collect::<Vec<_>>();
             assert_eq!(children.len(), 2);
             let grandchildren = children[0]
                 .children(Role::Dependent)
-                .unwrap()
                 .iter()
                 .collect::<Vec<_>>();
             assert_eq!(grandchildren.len(), 1);
@@ -2170,28 +2165,18 @@ mod tests {
                         if other != role {
                             assert!(selected.expression(other).is_none());
                             assert!(transformed.expression(other).is_none());
-                            assert!(matches!(
-                                selected.children(other),
-                                Err(crate::SelectionError::MissingRole(missing)) if missing == other
-                            ));
-                            assert!(matches!(
-                                transformed.children(other),
-                                Err(crate::SelectionError::MissingRole(missing)) if missing == other
-                            ));
+                            assert!(selected.children(other).is_empty());
+                            assert!(transformed.children(other).is_empty());
                         }
                     }
                     let output = transformed.expression(role).unwrap();
                     assert!(output.frame().equals_missing(&training.slice(1, 1)));
-                    assert_eq!(
-                        transformed.children(role).unwrap().len(),
-                        usize::from(with_children)
-                    );
+                    assert_eq!(transformed.children(role).len(), usize::from(with_children));
                     if let Some(child_training) = &child_training {
-                        assert_eq!(selected.children(role).unwrap().len(), 1);
+                        assert_eq!(selected.children(role).len(), 1);
                         assert!(
                             transformed
                                 .children(role)
-                                .unwrap()
                                 .iter()
                                 .next()
                                 .unwrap()
@@ -2617,12 +2602,7 @@ mod tests {
                     .unwrap();
                 let model = models.iter().next().unwrap();
                 let training_node = if as_child {
-                    model
-                        .children(Role::Independent)
-                        .unwrap()
-                        .iter()
-                        .next()
-                        .unwrap()
+                    model.children(Role::Independent).iter().next().unwrap()
                 } else {
                     model
                 };
@@ -2650,12 +2630,7 @@ mod tests {
                     };
                     assert_eq!(FIT_CALLS.get(), 0);
                     let node = if as_child {
-                        output
-                            .children(Role::Independent)
-                            .unwrap()
-                            .iter()
-                            .next()
-                            .unwrap()
+                        output.children(Role::Independent).iter().next().unwrap()
                     } else {
                         &output
                     };
@@ -3459,7 +3434,7 @@ mod tests {
     fn transformed_factors(model: &FittedFormula, data: &DataFrame) -> Vec<FittedFactor> {
         let terms = [Role::Dependent, Role::Independent]
             .into_iter()
-            .flat_map(|role| model.terms(role).unwrap())
+            .flat_map(|role| model.terms(role))
             .map(FittedTerm::term)
             .collect::<Vec<_>>();
         let mut factors = transform_term_factors(&terms, data).unwrap();
@@ -3593,7 +3568,6 @@ mod tests {
         let kept_products = |model: &FittedFormula| -> usize {
             model
                 .terms(Role::Independent)
-                .unwrap()
                 .iter()
                 .filter(|term| {
                     let factors = term.factors();
@@ -5056,12 +5030,10 @@ mod tests {
         assert!(
             model
                 .terms(Role::FixedEffect)
-                .unwrap()
                 .iter()
                 .map(FittedTerm::term)
                 .eq(transformed
                     .terms(Role::FixedEffect)
-                    .unwrap()
                     .iter()
                     .map(FittedTerm::term))
         );
