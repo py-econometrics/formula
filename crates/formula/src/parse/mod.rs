@@ -781,8 +781,7 @@ pub(crate) fn parse_term(source: &str, role: Role) -> ParseResult<'_, Expression
             }
             Role::FixedEffect => {
                 let node = parse_node::<ast::SingleFixedEffects>(cursor)?;
-                let expressions = node.expand().into_iter();
-                expressions.map(Expression::merge_fixed_effects).collect()
+                node.expand()
             }
         };
 

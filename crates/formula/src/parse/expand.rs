@@ -40,7 +40,6 @@ impl FormulaAst {
             &left_right,
             &fixed_effects,
             |(left, right), fixed_effects| {
-                let fixed_effects = fixed_effects.merge_fixed_effects();
                 let right = if fixed_effects.has_fixed_effect_intercept() {
                     right.without_intercept()
                 } else {

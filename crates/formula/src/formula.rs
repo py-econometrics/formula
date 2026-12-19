@@ -567,6 +567,29 @@ impl Term {
         })
     }
 
+    /// Combines `other` into `self` if they are equal or fixed effects of the same group, so `f`
+    /// absorbs `f[x]` and becomes `f[x]`
+    fn absorb(&mut self, other: &Self) -> bool {
+        if self == other {
+            return true;
+        }
+        let Some(other) = other.as_fixed_effect() else {
+            return false;
+        };
+        let Some(mut effect) = self.as_fixed_effect() else {
+            return false;
+        };
+        if effect.group != other.group {
+            return false;
+        }
+        effect.intercept |= other.intercept;
+        for loading in other.loadings {
+            push_unique(&mut effect.loadings, loading);
+        }
+        *self = Self::fixed_effect(effect.group, effect.loadings, effect.intercept);
+        true
+    }
+
     pub fn factors(&self) -> &[Arc<Factor>] {
         match &self.kind {
             TermKind::Intercept => &[],
@@ -712,8 +735,14 @@ impl From<Term> for Expression {
 
 impl Expression {
     pub(crate) fn new(terms: impl IntoIterator<Item = Term>, children: Vec<Formula>) -> Self {
+        let mut merged = Vec::<Term>::new();
+        for term in terms {
+            if !merged.iter_mut().any(|existing| existing.absorb(&term)) {
+                merged.push(term);
+            }
+        }
         Self {
-            terms: collect_unique(terms),
+            terms: merged,
             children,
         }
     }
@@ -744,26 +773,6 @@ impl Expression {
             term.as_fixed_effect()
                 .is_some_and(|effect| effect.intercept)
         })
-    }
-
-    /// Merges the fixed effects that share a group, so `f + f[x]` becomes `f[x]`
-    pub(crate) fn merge_fixed_effects(self) -> Self {
-        let mut merged = Vec::<FixedEffect>::new();
-        for effect in self.terms.iter().filter_map(Term::as_fixed_effect) {
-            match merged.iter_mut().find(|other| other.group == effect.group) {
-                Some(other) => {
-                    other.intercept |= effect.intercept;
-                    for loading in effect.loadings {
-                        push_unique(&mut other.loadings, loading);
-                    }
-                }
-                None => merged.push(effect),
-            }
-        }
-        let terms = merged
-            .into_iter()
-            .map(|effect| Term::fixed_effect(effect.group, effect.loadings, effect.intercept));
-        Self::new(terms, self.children)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
