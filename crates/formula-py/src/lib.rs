@@ -2,7 +2,7 @@ use formula::ColumnSelection;
 use polars::prelude::{Column, IntoSeries, Scalar};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
+use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
 use pyo3_polars::{PyDataFrame, PySeries};
 use std::sync::Arc;
 
@@ -46,6 +46,10 @@ struct Formula {
 
 #[pymethods]
 impl Formula {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        repr(py, "Formula", [self.inner.to_string()], false)
+    }
+
     fn __str__(&self) -> String {
         self.inner.to_string()
     }
@@ -87,6 +91,15 @@ struct Formulas {
 
 #[pymethods]
 impl Formulas {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        repr(
+            py,
+            "Formulas",
+            self.inner.iter().map(ToString::to_string),
+            true,
+        )
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -136,6 +149,15 @@ struct FittedFormulas {
 
 #[pymethods]
 impl FittedFormulas {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        repr(
+            py,
+            "FittedFormulas",
+            self.inner.iter().map(|model| model.formula().to_string()),
+            true,
+        )
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -203,6 +225,15 @@ struct FittedFormula {
 
 #[pymethods]
 impl FittedFormula {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        repr(
+            py,
+            "FittedFormula",
+            [self.inner.formula().to_string()],
+            false,
+        )
+    }
+
     #[getter]
     fn formula(&self) -> String {
         self.inner.formula().to_string()
@@ -368,7 +399,7 @@ impl TransformCall {
 #[pymethods]
 impl TransformCall {
     fn __repr__(&self) -> String {
-        format!("{self:#?}")
+        self.factor.render()
     }
 
     #[getter]
@@ -409,6 +440,15 @@ struct TransformState {
 
 #[pymethods]
 impl TransformState {
+    fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
+        repr(
+            py,
+            "TransformState",
+            self.inner.iter().map(|(name, _)| name.to_owned()),
+            false,
+        )
+    }
+
     fn __getitem__(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         let value = self
             .inner
@@ -450,7 +490,7 @@ impl From<&Arc<formula::Factor>> for Factor {
 #[pymethods]
 impl Factor {
     fn __repr__(&self) -> String {
-        format!("{self:#?}")
+        self.inner.render()
     }
 
     #[getter]
@@ -489,6 +529,10 @@ impl From<&formula::Term> for Term {
 
 #[pymethods]
 impl Term {
+    fn __repr__(&self) -> String {
+        self.inner.render()
+    }
+
     #[getter]
     fn factors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         factors_to_python(py, self.inner.factors())
@@ -517,6 +561,10 @@ impl From<&formula::FittedTerm> for FittedTerm {
 
 #[pymethods]
 impl FittedTerm {
+    fn __repr__(&self) -> String {
+        self.inner.term().render()
+    }
+
     #[getter]
     fn factors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
         factors_to_python(py, self.inner.factors())
@@ -642,6 +690,15 @@ struct FixedEffectEncoding {
 
 #[pymethods]
 impl FixedEffectEncoding {
+    fn __repr__(&self) -> String {
+        self.inner
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect::<Vec<_>>()
+            .join(":")
+    }
+
     #[getter]
     fn codes(&self) -> PyDataFrame {
         PyDataFrame(self.inner.codes())
@@ -655,6 +712,10 @@ impl FixedEffectEncoding {
 
 #[pymethods]
 impl FormulaColumn {
+    fn __repr__(&self) -> &str {
+        self.data.name()
+    }
+
     #[getter]
     fn data(&self) -> PySeries {
         PySeries(self.data.as_materialized_series().clone())
@@ -694,7 +755,7 @@ struct FactorContribution {
 #[pymethods]
 impl FactorContribution {
     fn __repr__(&self) -> String {
-        format!("{self:#?}")
+        self.inner.render()
     }
 
     #[getter]
@@ -706,6 +767,29 @@ impl FactorContribution {
     fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         component_key_to_python(py, self.inner.key())
     }
+}
+
+/// `class('a', 'b')`, quoting each item as a Python string and capping long sequences as polars does.
+/// With `multiline`, each item is on its own line.
+fn repr(
+    py: Python<'_>,
+    class: &str,
+    items: impl IntoIterator<Item = String>,
+    multiline: bool,
+) -> PyResult<String> {
+    const MAX_ITEMS: usize = 10;
+    let mut items = items
+        .into_iter()
+        .map(|item| Ok(PyString::new(py, &item).repr()?.to_string()))
+        .collect::<PyResult<Vec<_>>>()?;
+    if items.len() > MAX_ITEMS {
+        items.splice(MAX_ITEMS / 2..items.len() - MAX_ITEMS / 2, ["…".to_owned()]);
+    }
+    if multiline && !items.is_empty() {
+        return Ok(format!("{class}(\n  {}\n)", items.join(",\n  ")));
+    }
+
+    Ok(format!("{class}({})", items.join(", ")))
 }
 
 fn factors_to_python<'py>(

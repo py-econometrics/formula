@@ -693,7 +693,7 @@ mod tests {
                 else {
                     panic!("expected a nonnumeric loading error");
                 };
-                assert!(message.contains("G(F(firm), loading)"), "{message}");
+                assert!(message.contains("G(firm, loading)"), "{message}");
                 assert!(
                     message.contains("expected a primitive numeric dtype"),
                     "{message}"
