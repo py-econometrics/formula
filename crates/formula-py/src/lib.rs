@@ -4,7 +4,6 @@ use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyIterator, PyList, PyTuple};
 use pyo3_polars::{PyDataFrame, PySeries};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[pymodule]
@@ -355,24 +354,14 @@ enum FormulaKey {
 #[pyclass(frozen, skip_from_py_object, module = "formula")]
 #[derive(Clone, Debug)]
 struct TransformCall {
-    name: String,
-    inputs: Vec<Factor>,
-    parameters: BTreeMap<String, formula::ParameterValue>,
-    state: Option<formula::TransformState>,
+    factor: Arc<formula::Factor>,
 }
 
-impl From<formula::TransformCall<'_>> for TransformCall {
-    fn from(call: formula::TransformCall<'_>) -> Self {
-        Self {
-            name: call.name().to_owned(),
-            inputs: call.inputs().map(Factor::from).collect(),
-            parameters: call
-                .parameters()
-                .into_iter()
-                .map(|(name, value)| (name.to_owned(), value))
-                .collect(),
-            state: call.state(),
-        }
+impl TransformCall {
+    fn call(&self) -> formula::TransformCall<'_> {
+        self.factor
+            .call()
+            .expect("a transform call wraps a factor that calls a transform")
     }
 }
 
@@ -384,19 +373,22 @@ impl TransformCall {
 
     #[getter]
     fn name(&self) -> &str {
-        &self.name
+        self.call().name()
     }
 
     #[getter]
     fn inputs<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(py, self.inputs.iter().cloned())
+        PyTuple::new(
+            py,
+            self.call().inputs().map(Factor::from).collect::<Vec<_>>(),
+        )
     }
 
     #[getter]
     fn parameters<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let parameters = PyDict::new(py);
 
-        for (name, value) in &self.parameters {
+        for (name, value) in &self.call().parameters() {
             parameters.set_item(name, parameter_to_python(py, value)?)?;
         }
 
@@ -405,7 +397,7 @@ impl TransformCall {
 
     #[getter]
     fn state(&self) -> Option<TransformState> {
-        self.state.clone().map(|inner| TransformState { inner })
+        self.call().state().map(|inner| TransformState { inner })
     }
 }
 
@@ -444,17 +436,13 @@ impl TransformState {
 #[pyclass(frozen, skip_from_py_object, module = "formula")]
 #[derive(Clone, Debug)]
 struct Factor {
-    column: Option<String>,
-    literal: Option<Scalar>,
-    call: Option<TransformCall>,
+    inner: Arc<formula::Factor>,
 }
 
-impl From<&formula::Factor> for Factor {
-    fn from(factor: &formula::Factor) -> Self {
+impl From<&Arc<formula::Factor>> for Factor {
+    fn from(factor: &Arc<formula::Factor>) -> Self {
         Self {
-            column: factor.column().map(str::to_owned),
-            literal: factor.literal().cloned(),
-            call: factor.call().map(TransformCall::from),
+            inner: Arc::clone(factor),
         }
     }
 }
@@ -467,20 +455,22 @@ impl Factor {
 
     #[getter]
     fn column(&self) -> Option<&str> {
-        self.column.as_deref()
+        self.inner.column()
     }
 
     #[getter]
     fn literal(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
-        self.literal
-            .as_ref()
+        self.inner
+            .literal()
             .map(|value| scalar_to_python(py, value))
             .transpose()
     }
 
     #[getter]
     fn call(&self) -> Option<TransformCall> {
-        self.call.clone()
+        self.inner.call().map(|_| TransformCall {
+            factor: Arc::clone(&self.inner),
+        })
     }
 }
 
@@ -563,17 +553,11 @@ impl From<formula::FormulaColumn<'_>> for FormulaColumn {
     fn from(column: formula::FormulaColumn<'_>) -> Self {
         Self {
             data: column.data().clone(),
-            term: column
-                .term()
-                .factors()
-                .iter()
-                .map(|factor| Factor::from(factor.as_ref()))
-                .collect(),
+            term: column.term().factors().iter().map(Factor::from).collect(),
             contributions: column
                 .contributions()
-                .map(|(factor, key)| FactorContribution {
-                    factor: Factor::from(factor),
-                    key: key.clone(),
+                .map(|contribution| FactorContribution {
+                    inner: contribution.clone(),
                 })
                 .collect(),
         }
@@ -704,8 +688,7 @@ impl FormulaColumn {
 #[pyclass(frozen, skip_from_py_object, module = "formula")]
 #[derive(Clone, Debug)]
 struct FactorContribution {
-    factor: Factor,
-    key: formula::ComponentKey,
+    inner: formula::FactorContribution,
 }
 
 #[pymethods]
@@ -716,12 +699,12 @@ impl FactorContribution {
 
     #[getter]
     fn factor(&self) -> Factor {
-        self.factor.clone()
+        Factor::from(self.inner.factor())
     }
 
     #[getter]
     fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        component_key_to_python(py, &self.key)
+        component_key_to_python(py, self.inner.key())
     }
 }
 
@@ -731,7 +714,7 @@ fn factors_to_python<'py>(
 ) -> PyResult<Bound<'py, PyTuple>> {
     let factors = factors
         .iter()
-        .map(|factor| Factor::from(factor.as_ref()))
+        .map(Factor::from)
         .map(|factor| Py::new(py, factor))
         .collect::<PyResult<Vec<_>>>()?;
 

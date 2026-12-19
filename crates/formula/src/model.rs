@@ -614,7 +614,7 @@ mod tests {
                 assert_eq!(columns.len(), 3);
                 for (index, column) in columns.iter().enumerate() {
                     let contributions = column.contributions().collect::<Vec<_>>();
-                    let [(factor, key)] = contributions.as_slice() else {
+                    let [contribution] = contributions.as_slice() else {
                         panic!("expected one grouped-factor contribution");
                     };
                     let expected_key = if index == 0 {
@@ -625,7 +625,7 @@ mod tests {
                             ComponentKey::Scalar(Scalar::from(index as u64)),
                         ])
                     };
-                    assert_eq!(**key, expected_key);
+                    assert_eq!(contribution.key(), &expected_key);
                     assert_eq!(
                         column.data().dtype(),
                         if index == 0 {
@@ -635,17 +635,12 @@ mod tests {
                         }
                     );
                     assert_eq!(
-                        term.factors().iter().map(AsRef::as_ref).collect::<Vec<_>>(),
-                        vec![*factor]
+                        term.factors().iter().collect::<Vec<_>>(),
+                        vec![contribution.factor()]
                     );
                     assert_eq!(
-                        column
-                            .term()
-                            .factors()
-                            .iter()
-                            .map(AsRef::as_ref)
-                            .collect::<Vec<_>>(),
-                        vec![*factor]
+                        column.term().factors().iter().collect::<Vec<_>>(),
+                        vec![contribution.factor()]
                     );
                 }
             }
@@ -764,13 +759,12 @@ mod tests {
             for (column, key) in columns.iter().zip(["ab", "c"]) {
                 let contributions = column.contributions().collect::<Vec<_>>();
                 assert_eq!(contributions.len(), 1);
-                let (categorical, actual) = contributions[0];
                 assert_eq!(
-                    actual,
+                    contributions[0].key(),
                     &ComponentKey::Scalar(Scalar::from(PlSmallStr::from_static(key)))
                 );
                 assert_eq!(
-                    categorical.call().unwrap().parameters()["bin"],
+                    contributions[0].factor().call().unwrap().parameters()["bin"],
                     ParameterValue::Map(vec![(
                         PlSmallStr::from_static("ab"),
                         ParameterValue::List(vec![
@@ -800,11 +794,11 @@ mod tests {
             ] {
                 let contributions = column.contributions().collect::<Vec<_>>();
                 assert_eq!(contributions.len(), 2);
-                let (categorical, key) = contributions[0];
+                let categorical = contributions[0].factor();
                 assert!(categorical.column().is_none());
                 assert_eq!(categorical.call().unwrap().name(), "C");
                 assert_eq!(
-                    key,
+                    contributions[0].key(),
                     &ComponentKey::Scalar(Scalar::from(PlSmallStr::from(level)))
                 );
                 assert_eq!(
@@ -815,17 +809,12 @@ mod tests {
                 assert_eq!(inputs.len(), 1);
                 assert_eq!(inputs[0].column(), Some("g"));
 
-                let (variable, key) = contributions[1];
+                let variable = contributions[1].factor();
                 assert_eq!(variable.column(), Some("x"));
-                assert_eq!(key, &ComponentKey::None);
+                assert_eq!(contributions[1].key(), &ComponentKey::None);
                 assert!(variable.call().is_none());
                 assert_eq!(
-                    column
-                        .term()
-                        .factors()
-                        .iter()
-                        .map(AsRef::as_ref)
-                        .collect::<Vec<_>>(),
+                    column.term().factors().iter().collect::<Vec<_>>(),
                     vec![categorical, variable],
                 );
                 assert_eq!(
@@ -854,14 +843,14 @@ mod tests {
             ]) {
                 let contributions = column.contributions().collect::<Vec<_>>();
                 assert_eq!(contributions.len(), 2);
-                assert_eq!(contributions[0].0.call().unwrap().name(), "C");
+                assert_eq!(contributions[0].factor().call().unwrap().name(), "C");
                 assert_eq!(
-                    contributions[0].1,
+                    contributions[0].key(),
                     &ComponentKey::Scalar(Scalar::from(PlSmallStr::from(level))),
                 );
-                assert_eq!(contributions[1].0.call().unwrap().name(), "poly");
+                assert_eq!(contributions[1].factor().call().unwrap().name(), "poly");
                 assert_eq!(
-                    contributions[1].1,
+                    contributions[1].key(),
                     &ComponentKey::Scalar(Scalar::from(basis))
                 );
                 assert_eq!(
@@ -905,13 +894,13 @@ mod tests {
                 for (column, level) in columns.iter().zip(["b", "c"]) {
                     let contributions = column.contributions().collect::<Vec<_>>();
                     assert_eq!(contributions.len(), 2);
-                    assert_eq!(contributions[0].0.call().unwrap().name(), "C");
+                    assert_eq!(contributions[0].factor().call().unwrap().name(), "C");
                     assert_eq!(
-                        contributions[0].1,
+                        contributions[0].key(),
                         &ComponentKey::Scalar(Scalar::from(PlSmallStr::from(level))),
                     );
-                    assert_eq!(contributions[1].0.column(), Some("x"));
-                    assert_eq!(contributions[1].1, &ComponentKey::None);
+                    assert_eq!(contributions[1].factor().column(), Some("x"));
+                    assert_eq!(contributions[1].key(), &ComponentKey::None);
                 }
             }
             let columns = predicted
@@ -941,10 +930,13 @@ mod tests {
             for (column, basis) in columns.iter().zip([1_i64, 2]) {
                 let contributions = column.contributions().collect::<Vec<_>>();
                 assert_eq!(contributions.len(), 1);
-                let (polynomial, key) = contributions[0];
+                let polynomial = contributions[0].factor();
                 assert!(polynomial.column().is_none());
                 assert_eq!(polynomial.call().unwrap().name(), "poly");
-                assert_eq!(key, &ComponentKey::Scalar(Scalar::from(basis)));
+                assert_eq!(
+                    contributions[0].key(),
+                    &ComponentKey::Scalar(Scalar::from(basis))
+                );
                 let parameters = polynomial.call().unwrap().parameters();
                 assert_eq!(parameters.len(), 2);
                 assert_eq!(
@@ -984,10 +976,10 @@ mod tests {
                 let column = fitted.columns(Role::Independent).unwrap().next().unwrap();
                 let contributions = column.contributions().collect::<Vec<_>>();
                 assert_eq!(contributions.len(), 1);
-                let (factor, key) = contributions[0];
+                let factor = contributions[0].factor();
                 assert!(factor.column().is_none());
                 assert!(factor.literal().is_none());
-                assert_eq!(key, &ComponentKey::None);
+                assert_eq!(contributions[0].key(), &ComponentKey::None);
                 let call = factor.call().unwrap();
                 assert_eq!(call.name(), "add");
                 assert!(call.parameters().is_empty());
