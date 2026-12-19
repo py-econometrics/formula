@@ -155,8 +155,8 @@ fn parse_parameter_list(cursor: &mut &str) -> ModalResult<Vec<Scalar>> {
 
 fn parse_parameter_map(cursor: &mut &str) -> ModalResult<Vec<(PlSmallStr, ParameterValue)>> {
     let entry = (
-        parse_single_quoted.context(StrContext::Expected(StrContextValue::Description(
-            "a single-quoted name",
+        parse_string.context(StrContext::Expected(StrContextValue::Description(
+            "a quoted name",
         ))),
         cut_err(preceded(
             (
@@ -196,21 +196,22 @@ fn parse_parameter_map(cursor: &mut &str) -> ModalResult<Vec<(PlSmallStr, Parame
     .parse_next(cursor)
 }
 
-fn parse_single_quoted<'i>(cursor: &mut &'i str) -> ModalResult<&'i str> {
-    preceded(
-        '\'',
-        cut_err(terminated(
-            take_while(0.., |c: char| c != '\''),
-            '\''.context(StrContext::Expected(StrContextValue::Description(
-                "a closing single quote",
-            ))),
-        )),
-    )
+/// A string in single or double quotes
+fn parse_string<'i>(cursor: &mut &'i str) -> ModalResult<&'i str> {
+    let (quote, expected) = alt((
+        '\''.value(('\'', "a closing single quote")),
+        '"'.value(('"', "a closing double quote")),
+    ))
+    .parse_next(cursor)?;
+    cut_err(terminated(
+        take_while(0.., |c: char| c != quote),
+        quote.context(StrContext::Expected(StrContextValue::Description(expected))),
+    ))
     .parse_next(cursor)
 }
 
 fn parse_literal_string(cursor: &mut &str) -> ModalResult<Scalar> {
-    parse_single_quoted
+    parse_string
         .map(|text: &str| Scalar::from(PlSmallStr::from(text)))
         .parse_next(cursor)
 }
@@ -1133,8 +1134,8 @@ mod tests {
             ("{'a': ['b'],}", "expected `}`"),
             ("{'a' ['b']}", "expected `:`"),
             ("{'a': }", "expected a scalar value"),
-            ("{1: ['a']}", "expected a single-quoted name"),
-            ("{a: ['b']}", "expected a single-quoted name"),
+            ("{1: ['a']}", "expected a quoted name"),
+            ("{a: ['b']}", "expected a quoted name"),
             ("{'a': ['b'], 'a': ['c']}", "duplicate name 'a'"),
             ("{'a': {'b': 1, 'b': 2}}", "duplicate name 'b'"),
         ] {
@@ -3203,6 +3204,7 @@ mod tests {
         fn unterminated_quotes_report_the_expected_delimiter() {
             for (source, expected) in [
                 ("y ~ C(x, omit='a)", "a closing single quote"),
+                ("y ~ C(x, omit=\"a')", "a closing double quote"),
                 ("y ~ `household income", "a closing backtick"),
                 ("y ~ C(`household income)", "a closing backtick"),
             ] {
