@@ -216,10 +216,6 @@ impl Transform {
         self.definition().parameters()
     }
 
-    pub(crate) fn call_name(&self, arguments: &[&str]) -> PlSmallStr {
-        self.definition().call_name(arguments)
-    }
-
     pub(crate) fn column_name(&self, arguments: &[&str], key: &ComponentKey) -> PlSmallStr {
         self.definition().column_name(arguments, key)
     }

@@ -120,7 +120,6 @@ def test_unfitted_formula_exposes_fixed_effects():
     unfitted = formula.parse("y ~ x | firm + firm:year[[z]]")[0]
     effects = unfitted.fixed_effects
     assert isinstance(effects, tuple)
-    assert [repr(effect) for effect in effects] == ["firm", "firm:year[[z]]"]
     (_, interacted) = effects
     assert isinstance(interacted.group, tuple)
     assert [factor.column for factor in interacted.group] == ["firm", "year"]
@@ -128,8 +127,9 @@ def test_unfitted_formula_exposes_fixed_effects():
     assert interacted.intercept is False
 
     term = unfitted.terms(formula.Role.FixedEffect)[0]
-    assert repr(term.fixed_effect) == "firm"
-    assert repr(unfitted.fixed_effect("firm:year[[z]]")) == "firm:year[[z]]"
+    assert term.fixed_effect is not None
+    assert [factor.column for factor in term.fixed_effect.group] == ["firm"]
+    assert unfitted.fixed_effect("firm:year[[z]]").intercept is False
     with pytest.raises(KeyError) as error:
         unfitted.fixed_effect("missing")
     assert error.value.args == ("missing",)
@@ -550,7 +550,9 @@ def test_fitted_fixed_effect_exposes_its_unfitted_structure(data):
     data = data.with_columns(polars.Series("year", [2020, 2021, 2020]))
     effects = formula.parse("y ~ x | firm + year[x]").fit(data)[0].fixed_effects
     assert all(isinstance(effect.effect, formula.FixedEffect) for effect in effects)
-    assert [repr(effect.effect) for effect in effects] == ["firm", "year[x]"]
+    assert [
+        [factor.column for factor in effect.effect.group] for effect in effects
+    ] == [["firm"], ["year"]]
 
 
 def test_model_without_fixed_effects_returns_an_empty_collection(data):

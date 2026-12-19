@@ -2,7 +2,7 @@ use super::input::{PreparedInput, argument_column_name, output_column_name};
 use super::{ArgumentCount, StateValue, TransformDefinition, TransformError};
 use crate::TransformState;
 use crate::fit::Definition;
-use crate::formula::ComponentKey;
+
 use crate::transform::codes::{CODE_COLUMN, map_codes, tuple_codes};
 use crate::transform::state::ExportState;
 use polars::prelude::{
@@ -43,8 +43,7 @@ impl TransformDefinition for IntegerEncodingDefinition {
     }
 
     /// The names of the distinct arguments, joined by `:`
-    fn column_name(&self, arguments: &[&str], key: &ComponentKey) -> PlSmallStr {
-        debug_assert_eq!(key, &ComponentKey::None);
+    fn call_name(&self, arguments: &[&str]) -> PlSmallStr {
         // Repeated arguments are encoded once, as the inputs are deduplicated
         let mut distinct = Vec::with_capacity(arguments.len());
         for &argument in arguments {
@@ -170,6 +169,10 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
 }
 
 impl IntegerEncodingState {
+    pub fn fields(&self) -> &[Field] {
+        &self.fields
+    }
+
     pub fn codes(&self) -> DataFrame {
         let codes = match &self.encoding {
             IntegerEncoding::Mapping(mapping) => mapping

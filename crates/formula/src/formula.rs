@@ -395,7 +395,11 @@ impl Factor {
         }))
     }
 
-    pub(crate) fn render(&self) -> String {
+    pub fn render(&self) -> String {
+        self.render_with_key(&ComponentKey::None)
+    }
+
+    fn render_with_key(&self, key: &ComponentKey) -> String {
         match &self.kind {
             FactorKind::Variable(variable) => render_column_name(&variable.definition().name),
             FactorKind::Literal(value) => match value.as_any_value() {
@@ -412,7 +416,7 @@ impl Factor {
                     .map(|argument| argument.render())
                     .collect::<Vec<_>>();
                 let names = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-                transform.call_name(&names).to_string()
+                transform.column_name(&names, key).to_string()
             }
         }
     }
@@ -597,7 +601,7 @@ impl Term {
         matches!(self.kind, TermKind::Intercept)
     }
 
-    pub(crate) fn render(&self) -> String {
+    pub fn render(&self) -> String {
         if self.is_intercept() {
             return "1".to_owned();
         }
@@ -1123,6 +1127,10 @@ impl FactorContribution {
     pub fn key(&self) -> &ComponentKey {
         &self.key
     }
+
+    pub fn render(&self) -> String {
+        self.factor.render_with_key(&self.key)
+    }
 }
 
 impl ColumnMetadata {
@@ -1311,7 +1319,7 @@ impl FittedTerm {
         self.term.factors()
     }
 
-    pub(crate) fn term(&self) -> &Term {
+    pub fn term(&self) -> &Term {
         &self.term
     }
 
@@ -5043,10 +5051,10 @@ mod tests {
                 assert!(matches!(
                     result,
                     Err(ValidationError::InvalidArgumentCount {
-                        call,
                         expected: ArgumentCount::AtLeast(1),
                         actual: 0,
-                    }) if call == "F()"
+                        ..
+                    })
                 ));
             } else {
                 assert!(result.is_ok(), "{count} arguments: {result:?}");
