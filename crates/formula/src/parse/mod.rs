@@ -11,14 +11,14 @@ use crate::transform::{
     CategoricalDefinition, ExpressionTransform, ParameterValue, PolynomialDefinition,
     StandardizeDefinition, Transform,
 };
-use polars::prelude::{PlSmallStr, Scalar};
+use polars::prelude::{AnyValue, PlSmallStr, Scalar};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use winnow::ascii::{Caseless, multispace0};
+use winnow::ascii::{Caseless, float, multispace0};
 use winnow::combinator::Infix::{Left, Right};
 use winnow::combinator::{
-    Postfix, Prefix, alt, cut_err, delimited, eof, expression, fail, opt, peek, preceded, repeat,
-    separated, terminated,
+    Postfix, Prefix, alt, cut_err, delimited, eof, expression, fail, not, opt, peek, preceded,
+    repeat, separated, terminated,
 };
 use winnow::error::{
     ContextError, ErrMode, FromExternalError, ParseError, StrContext, StrContextValue,
@@ -34,6 +34,8 @@ const ANNOTATION_PRECEDENCE: i64 = 25;
 const INTERACTION_PRECEDENCE: i64 = 30;
 const POWER_PRECEDENCE: i64 = 35;
 const PREFIX_PRECEDENCE: i64 = 40;
+// In arithmetic, `-x^2` is `-(x^2)`
+const NEGATION_PRECEDENCE: i64 = 30;
 
 #[derive(Debug)]
 struct TransformCall {
@@ -111,10 +113,6 @@ pub(crate) fn is_identifier_character(c: char) -> bool {
 
 fn is_argument_boundary(c: char) -> bool {
     c.is_whitespace() || matches!(c, ',' | ')' | ']' | '}')
-}
-
-fn parse_bare_token<'i>(cursor: &mut &'i str) -> ModalResult<&'i str> {
-    take_while(1.., |c: char| !is_argument_boundary(c)).parse_next(cursor)
 }
 
 pub(crate) fn parse_scalar(cursor: &mut &str) -> ModalResult<Scalar> {
@@ -236,17 +234,18 @@ fn has_float_marker(token: &str) -> bool {
 }
 
 fn parse_literal_number(cursor: &mut &str) -> ModalResult<Scalar> {
-    alt((
-        parse_bare_token
-            .verify(|token: &str| !has_float_marker(token))
-            .try_map(str::parse::<i64>)
-            .map(Scalar::from),
-        parse_bare_token
-            .verify(|token: &str| has_float_marker(token))
-            .try_map(str::parse::<f64>)
-            .verify(|value: &f64| value.is_finite())
-            .map(Scalar::from),
-    ))
+    terminated(
+        float::<_, f64, ErrMode<ContextError>>.with_taken(),
+        // `2nd` is a name
+        not(one_of(is_identifier_character)),
+    )
+    .verify_map(|(value, token): (f64, &str)| {
+        if has_float_marker(token) {
+            value.is_finite().then(|| Scalar::from(value))
+        } else {
+            token.parse::<i64>().ok().map(Scalar::from)
+        }
+    })
     .parse_next(cursor)
 }
 
@@ -277,7 +276,17 @@ fn parse_loadings(cursor: &mut &str) -> ModalResult<(Arc<Factor>, Vec<Arc<Factor
 }
 
 fn parse_factor(cursor: &mut &str) -> ModalResult<Factor> {
-    alt((parse_transform_call, parse_column)).parse_next(cursor)
+    // A number alone is not a factor
+    let arithmetic =
+        || parse_transform_argument_positional.verify(|factor| factor.literal().is_none());
+    alt((
+        // `I(x + z)` and `{x + z}` mark arithmetic outside of an argument
+        delimited("I(", cut_err(arithmetic()), cut_err(')')),
+        delimited('{', cut_err(arithmetic()), cut_err('}')),
+        parse_transform_call,
+        parse_column,
+    ))
+    .parse_next(cursor)
 }
 
 fn parse_column(cursor: &mut &str) -> ModalResult<Factor> {
@@ -349,14 +358,61 @@ fn parse_transform_argument(cursor: &mut &str) -> ModalResult<TransformCallArgum
     .parse_next(cursor)
 }
 
+/// Parses a positional argument, in which `x + z` stands for `add(x, z)`
 fn parse_transform_argument_positional(cursor: &mut &str) -> ModalResult<Factor> {
-    alt((
-        terminated(parse_literal_number, parse_argument_boundary).map(|value| Factor {
-            kind: FactorKind::Literal(value),
-        }),
+    let operand = alt((
+        // The sign is an operator, so that `-2^x` is `-(2^x)`
+        preceded(not('-'), parse_literal_number).map(literal),
         parse_factor,
-    ))
-    .parse_next(cursor)
+        delimited('(', parse_transform_argument_positional, ')'),
+    ));
+    expression(delimited(multispace0, operand, multispace0))
+        .prefix(preceded(multispace0, '-').value(Prefix(
+            NEGATION_PRECEDENCE,
+            |_: &mut _, operand: Factor| {
+                Ok(match operand.literal().map(Scalar::as_any_value) {
+                    Some(AnyValue::Int64(value)) => literal(Scalar::from(-value)),
+                    Some(AnyValue::Float64(value)) => literal(Scalar::from(-value)),
+                    _ => {
+                        let minus_one = literal(Scalar::from(-1_i64));
+                        arithmetic(ExpressionTransform::MUL, minus_one, operand)
+                    }
+                })
+            },
+        )))
+        .infix(alt((
+            '+'.value(Left(SUM_PRECEDENCE, |_: &mut _, left, right| {
+                Ok(arithmetic(ExpressionTransform::ADD, left, right))
+            })),
+            '-'.value(Left(SUM_PRECEDENCE, |_: &mut _, left, right| {
+                Ok(arithmetic(ExpressionTransform::SUB, left, right))
+            })),
+            alt(("**", "^")).value(Right(POWER_PRECEDENCE, |_: &mut _, left, right| {
+                Ok(arithmetic(ExpressionTransform::POW, left, right))
+            })),
+            '*'.value(Left(PRODUCT_PRECEDENCE, |_: &mut _, left, right| {
+                Ok(arithmetic(ExpressionTransform::MUL, left, right))
+            })),
+            '/'.value(Left(PRODUCT_PRECEDENCE, |_: &mut _, left, right| {
+                Ok(arithmetic(ExpressionTransform::DIV, left, right))
+            })),
+        )))
+        .parse_next(cursor)
+}
+
+fn literal(value: Scalar) -> Factor {
+    Factor {
+        kind: FactorKind::Literal(value),
+    }
+}
+
+fn arithmetic(transform: ExpressionTransform, left: Factor, right: Factor) -> Factor {
+    Factor {
+        kind: FactorKind::Call {
+            transform: Transform::Expression(transform),
+            arguments: vec![Arc::new(left), Arc::new(right)],
+        },
+    }
 }
 
 fn parse_transform_argument_keyword(cursor: &mut &str) -> ModalResult<TransformCallArgument> {
@@ -1201,6 +1257,44 @@ mod tests {
     }
 
     #[test]
+    fn arithmetic_in_arguments_lowers_to_transforms() {
+        for (source, expected) in [
+            ("y ~ log(x + 10)", "y ~ log(add(x, 10))"),
+            ("y ~ exp( x-z-1 )", "y ~ exp(sub(sub(x, z), 1))"),
+            ("y ~ exp(x - (z - 1))", "y ~ exp(sub(x, sub(z, 1)))"),
+            ("y ~ log(2*x+z/3)", "y ~ log(add(mul(2, x), div(z, 3)))"),
+            ("y ~ log(x/z/2)", "y ~ log(div(div(x, z), 2))"),
+            ("y ~ exp(2^3^2)", "y ~ exp(pow(2, pow(3, 2)))"),
+            ("y ~ exp(-x**2)", "y ~ exp(mul(-1, pow(x, 2)))"),
+            ("y ~ exp(-2^x)", "y ~ exp(mul(-1, pow(2, x)))"),
+            ("y ~ exp(x**-2**z)", "y ~ exp(pow(x, mul(-1, pow(2, z))))"),
+            ("y ~ log(1.5e-2*2nd)", "y ~ log(mul(0.015, `2nd`))"),
+            (
+                "y ~ i(f, x + 1) | g[x^2]",
+                "y ~ i(f, add(x, 1)) | g[pow(x, 2)]",
+            ),
+            ("I(y - x) ~ I(x**2)*w", "sub(y, x) ~ pow(x, 2)*w"),
+            ("y ~ {x + z}:w + I(x)", "y ~ add(x, z):w + x"),
+        ] {
+            assert_eq!(parse(source).unwrap(), parse(expected).unwrap(), "{source}");
+        }
+        for source in [
+            "y ~ log(x +)",
+            "y ~ log(* x)",
+            "y ~ log((x)",
+            "y ~ log(x z)",
+            "y ~ log(x:z)",
+            "y ~ I()",
+            "y ~ I(x, z)",
+            "y ~ I(2)*x",
+            "y ~ {0}",
+            "y ~ {x + z",
+        ] {
+            assert!(parse(source).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn polynomial_degree_may_be_positional() {
         for (source, expected) in [
             ("y ~ poly(x, 2)", "y ~ poly(x, degree=2)"),
@@ -1529,7 +1623,7 @@ mod tests {
                 "firm[[time]",
                 "firm[time]]",
                 "firm[[time]]]",
-                "firm[time + exposure]",
+                "firm[time +]",
                 "firm[time:exposure]",
                 "firm[time[exposure]]",
                 "firm[sw(time, exposure)]",
