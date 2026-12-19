@@ -556,9 +556,8 @@ impl From<formula::FormulaColumn<'_>> for FormulaColumn {
             term: column.term().factors().iter().map(Factor::from).collect(),
             contributions: column
                 .contributions()
-                .map(|(factor, key)| FactorContribution {
-                    factor: Factor::from(factor),
-                    key: key.clone(),
+                .map(|contribution| FactorContribution {
+                    inner: contribution.clone(),
                 })
                 .collect(),
         }
@@ -689,8 +688,7 @@ impl FormulaColumn {
 #[pyclass(frozen, skip_from_py_object, module = "formula")]
 #[derive(Clone, Debug)]
 struct FactorContribution {
-    factor: Factor,
-    key: formula::ComponentKey,
+    inner: formula::FactorContribution,
 }
 
 #[pymethods]
@@ -701,12 +699,12 @@ impl FactorContribution {
 
     #[getter]
     fn factor(&self) -> Factor {
-        self.factor.clone()
+        Factor::from(self.inner.factor())
     }
 
     #[getter]
     fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        component_key_to_python(py, &self.key)
+        component_key_to_python(py, self.inner.key())
     }
 }
 

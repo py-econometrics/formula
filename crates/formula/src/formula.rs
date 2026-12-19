@@ -289,7 +289,7 @@ impl Factor {
             FactorKind::Literal(_) | FactorKind::Variable(_) => {
                 return Ok(vec![ColumnMetadata {
                     name: self.render().into(),
-                    contributions: vec![ColumnContribution {
+                    contributions: vec![FactorContribution {
                         factor: Arc::clone(self),
                         key: ComponentKey::None,
                         position: 0,
@@ -334,7 +334,7 @@ impl Factor {
             .enumerate()
             .map(|(position, key)| ColumnMetadata {
                 name: transform.column_name(&names, &key),
-                contributions: vec![ColumnContribution {
+                contributions: vec![FactorContribution {
                     factor: Arc::clone(self),
                     key,
                     position,
@@ -1104,15 +1104,25 @@ pub enum ComponentKey {
 #[derive(Clone, Debug)]
 pub(crate) struct ColumnMetadata {
     pub(crate) name: PlSmallStr,
-    contributions: Vec<ColumnContribution>,
+    contributions: Vec<FactorContribution>,
 }
 
 #[derive(Clone, Debug)]
-struct ColumnContribution {
+pub struct FactorContribution {
     factor: Arc<Factor>,
     key: ComponentKey,
     /// The position of this contribution in the factor's fitted columns.
     position: usize,
+}
+
+impl FactorContribution {
+    pub fn factor(&self) -> &Arc<Factor> {
+        &self.factor
+    }
+
+    pub fn key(&self) -> &ComponentKey {
+        &self.key
+    }
 }
 
 impl ColumnMetadata {
@@ -1471,10 +1481,8 @@ impl<'a> FormulaColumn<'a> {
         self.term
     }
 
-    pub fn contributions(&self) -> impl Iterator<Item = (&'a Arc<Factor>, &'a ComponentKey)> + 'a {
-        self.metadata
-            .contributions_with_positions()
-            .map(|(factor, key, _)| (factor, key))
+    pub fn contributions(&self) -> impl Iterator<Item = &'a FactorContribution> + 'a {
+        self.metadata.contributions.iter()
     }
 }
 
@@ -1963,7 +1971,7 @@ mod tests {
             .iter()
             .map(|column| {
                 let [
-                    ColumnContribution {
+                    FactorContribution {
                         factor,
                         key,
                         position,
@@ -2513,9 +2521,10 @@ mod tests {
     fn structural_column_name(column: &FormulaColumn) -> String {
         let names = column
             .contributions()
-            .map(|(factor, key)| {
+            .map(|contribution| {
+                let factor = contribution.factor();
                 let rendered = factor.render();
-                match (factor.call().map(|call| call.name()), key) {
+                match (factor.call().map(|call| call.name()), contribution.key()) {
                     (_, ComponentKey::None) => rendered,
                     (Some("C"), ComponentKey::Scalar(level)) => {
                         let level = level.as_any_value().str_value().replace('`', "``");
@@ -3771,12 +3780,12 @@ mod tests {
         let name = |column: &FormulaColumn| {
             column
                 .contributions()
-                .map(|(factor, key)| match key {
-                    ComponentKey::None => factor.render(),
+                .map(|contribution| match contribution.key() {
+                    ComponentKey::None => contribution.factor().render(),
                     ComponentKey::Scalar(level) => {
                         format!(
                             "{}[`{}`]",
-                            factor.render(),
+                            contribution.factor().render(),
                             level.as_any_value().get_str().unwrap()
                         )
                     }
