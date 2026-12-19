@@ -66,12 +66,10 @@ impl FittedFormula {
         Ok(expression.columns())
     }
 
-    pub fn terms(&self, role: Role) -> Result<&[FittedTerm], SelectionError> {
-        let expression = self
-            .expression(role)
-            .ok_or(SelectionError::MissingRole(role))?;
-
-        Ok(expression.terms())
+    pub fn terms(&self, role: Role) -> &[FittedTerm] {
+        self.expressions
+            .get(&role)
+            .map_or(&[], FittedExpression::terms)
     }
 
     pub(crate) fn assemble(
@@ -140,13 +138,17 @@ impl FittedFormula {
         ))
     }
 
-    pub fn children(&self, role: Role) -> Result<&FittedFormulas, SelectionError> {
-        self.expression(role)
-            .map(FittedExpression::children)
-            .ok_or(SelectionError::MissingRole(role))
+    pub fn children(&self, role: Role) -> &FittedFormulas {
+        static EMPTY: FittedFormulas = FittedFormulas {
+            entries: Vec::new(),
+        };
+
+        self.expressions
+            .get(&role)
+            .map_or(&EMPTY, FittedExpression::children)
     }
 
-    /// The formula followed by its child formulas, recursively
+    /// The formula followed by its child formulas
     fn with_children(&self) -> Vec<&FittedFormula> {
         let mut formulas = vec![self];
         for expression in self.expressions.values() {
@@ -568,7 +570,7 @@ mod tests {
                     vec![vec![16_f64.ln(), 25_f64.ln()], vec![2.0, 2.5]],
                 ),
             ] {
-                let [term] = model.terms(Role::FixedEffect).unwrap() else {
+                let [term] = model.terms(Role::FixedEffect) else {
                     panic!("expected one grouped term");
                 };
                 let effect = term.as_fixed_effect().unwrap();
@@ -890,7 +892,7 @@ mod tests {
             let predicted = selected.transform(&input).unwrap();
 
             for model in [&selected, &predicted] {
-                let terms = model.terms(Role::Independent).unwrap();
+                let terms = model.terms(Role::Independent);
                 let [term] = terms else {
                     panic!("expected one selected interaction term");
                 };
@@ -1004,7 +1006,7 @@ mod tests {
         fn intercepts_and_zero_column_terms_preserve_their_semantics() {
             let training = polars::df!("y" => [1.0, 2.0], "g" => ["a", "a"]).unwrap();
             let fitted = fit("y ~ C(g, omit='a')", &training);
-            let terms = fitted.terms(Role::Independent).unwrap();
+            let terms = fitted.terms(Role::Independent);
             assert_eq!(terms.len(), 2);
             assert!(terms.first().unwrap().factors().is_empty());
             assert_eq!(terms[0].columns().count(), 1);
@@ -1031,7 +1033,7 @@ mod tests {
             let input = polars::df!("g" => ["a", "new", "a"]).unwrap();
             for data in [&input, &input.head(Some(0))] {
                 let predicted = selected.transform(data).unwrap();
-                let terms = predicted.terms(Role::Independent).unwrap();
+                let terms = predicted.terms(Role::Independent);
                 assert_eq!(terms.len(), 1);
                 assert_eq!(terms[0].columns().count(), 0);
                 assert_eq!(terms.first().unwrap().factors(), factors);
@@ -1046,13 +1048,10 @@ mod tests {
         }
 
         #[test]
-        fn columns_and_terms_report_missing_roles() {
+        fn columns_report_missing_roles_and_terms_are_empty() {
             let data = polars::df!("y" => [1.0, 2.0], "x" => [1.0, 2.0]).unwrap();
             let fitted = fit("y ~ x", &data);
-            assert!(matches!(
-                fitted.terms(Role::FixedEffect),
-                Err(SelectionError::MissingRole(Role::FixedEffect)),
-            ));
+            assert!(fitted.terms(Role::FixedEffect).is_empty());
             assert!(matches!(
                 fitted.columns(Role::FixedEffect),
                 Err(SelectionError::MissingRole(Role::FixedEffect)),
@@ -1094,7 +1093,7 @@ mod tests {
                     selected.frame().unwrap().equals_missing(&expected),
                     "{query}"
                 );
-                let terms = selected.terms(Role::Independent).unwrap();
+                let terms = selected.terms(Role::Independent);
                 assert_eq!(
                     terms
                         .iter()
@@ -1561,10 +1560,13 @@ mod tests {
 
         assert!(model.expression(Role::FixedEffect).is_none());
         assert!(matches!(
-            model.children(Role::FixedEffect),
+            model.columns(Role::FixedEffect),
             Err(SelectionError::MissingRole(Role::FixedEffect))
         ));
-        assert!(model.children(Role::Independent).unwrap().is_empty());
+        assert!(model.children(Role::FixedEffect).is_empty());
+        assert!(model.terms(Role::FixedEffect).is_empty());
+        assert!(model.children(Role::Independent).is_empty());
+        assert_eq!(model.terms(Role::Independent).len(), 1);
         assert_eq!(
             model.expression(Role::Independent).unwrap().frame().shape(),
             (2, 0)

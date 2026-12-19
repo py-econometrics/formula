@@ -377,7 +377,7 @@ mod tests {
             .fit(&data, ColumnSelection::FullRank)
             .unwrap();
         let model = models.iter().next().unwrap();
-        let children = model.children(Role::Independent).unwrap();
+        let children = model.children(Role::Independent);
         let child = children.iter().next().unwrap();
         let independent = child.expression(Role::Independent).unwrap().frame();
         assert_eq!(independent.get_column_names(), ["1", "C(a)[`q`]"]);

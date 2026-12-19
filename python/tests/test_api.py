@@ -292,8 +292,7 @@ def test_children_preserve_role_attachment_order_and_navigation(data):
         (dependent, formula.Role.Independent),
         (model.select(formula.Role.Independent), formula.Role.Dependent),
     ]:
-        with pytest.raises(KeyError, match="does not contain role"):
-            target.children(missing)
+        assert len(target.children(missing)) == 0
     # Transforming either entry point yields children backed by the new data.
     prediction = data.slice(1, 1)
     for transformed in (model.transform(prediction), models.transform(prediction)[0]):

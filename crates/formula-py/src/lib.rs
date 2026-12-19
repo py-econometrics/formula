@@ -231,13 +231,10 @@ impl FittedFormula {
             })
     }
 
-    fn children(&self, role: Role) -> PyResult<FittedFormulas> {
-        self.inner
-            .children(role.into())
-            .map(|children| FittedFormulas {
-                inner: children.clone(),
-            })
-            .map_err(|error| PyKeyError::new_err(error.to_string()))
+    fn children(&self, role: Role) -> FittedFormulas {
+        FittedFormulas {
+            inner: self.inner.children(role.into()).clone(),
+        }
     }
 
     fn columns<'py>(&self, py: Python<'py>, role: Role) -> PyResult<Bound<'py, PyTuple>> {
@@ -258,20 +255,10 @@ impl FittedFormula {
     }
 
     fn terms<'py>(&self, py: Python<'py>, role: Role) -> PyResult<Bound<'py, PyTuple>> {
-        let terms = self
-            .inner
-            .terms(role.into())
-            .map_err(|error| match &error {
-                formula::SelectionError::EmptySelection => PyValueError::new_err(error.to_string()),
-                formula::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::InvalidQuery(_) => {
-                    PySyntaxError::new_err(error.to_string())
-                }
-                formula::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
-            })?;
-
-        PyTuple::new(py, terms.iter().map(FittedTerm::from))
+        PyTuple::new(
+            py,
+            self.inner.terms(role.into()).iter().map(FittedTerm::from),
+        )
     }
 
     #[getter]
@@ -290,7 +277,6 @@ impl FittedFormula {
     fn iter_fixed_effects(&self) -> impl Iterator<Item = FixedEffect> {
         self.inner
             .terms(formula::Role::FixedEffect)
-            .unwrap_or_default()
             .iter()
             .filter_map(formula::FittedTerm::as_fixed_effect)
             .map(|inner| FixedEffect { inner })
