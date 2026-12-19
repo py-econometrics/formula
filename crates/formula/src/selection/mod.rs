@@ -43,6 +43,9 @@ fn full_rank<'a>(
         .map(|(column_position, (term, metadata))| {
             let term_position = position(&mut terms, term, |other| std::ptr::eq(*other, term));
             let (function, reference_levels) = variables.function(metadata);
+            let lacks_reference = term.lacks_reference();
+            // Without a reference level, the last redundant column is dropped
+            let reference_levels = if lacks_reference { 0 } else { reference_levels };
             let priority = (
                 term.factors().len(),
                 term_position,
@@ -283,6 +286,27 @@ mod tests {
             (
                 "y ~ C(a, bin={'pq': ['p', 'q']}, ref='pq')",
                 &["1", "C(a, bin={'pq': ['p', 'q']}, ref='pq')[`r`]"],
+            ),
+            // No level is the reference, so the last redundant column is dropped
+            (
+                "y ~ C(a, ref=[])",
+                &["1", "C(a, ref=[])[`p`]", "C(a, ref=[])[`q`]"],
+            ),
+            (
+                "y ~ x + C(a, ref=[]):x",
+                &["1", "x", "C(a, ref=[])[`p`]:x", "C(a, ref=[])[`q`]:x"],
+            ),
+            // Two categorical variables keep their reference
+            (
+                "y ~ C(b) + C(a, ref=[]):C(b)",
+                &[
+                    "1",
+                    "C(b)[`v`]",
+                    "C(a, ref=[])[`q`]:C(b)[`u`]",
+                    "C(a, ref=[])[`q`]:C(b)[`v`]",
+                    "C(a, ref=[])[`r`]:C(b)[`u`]",
+                    "C(a, ref=[])[`r`]:C(b)[`v`]",
+                ],
             ),
             // Each term drops its own reference
             (
