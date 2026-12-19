@@ -243,16 +243,13 @@ impl CategoricalDefinition {
             (source, target) if source.is_float() && target.is_float() => level
                 .clone()
                 .cast_with_options(target, CastOptions::Strict)?,
-            // One is an integer and the other a float; we cast the level if that keeps its value
+            // One is an integer and the other a float; we cast the level if it is lossless
             (source, target) if source.is_primitive_numeric() && target.is_primitive_numeric() => {
-                let converted = level
-                    .clone()
-                    .cast_with_options(target, CastOptions::NonStrict)?;
-                let restored = converted
-                    .clone()
-                    .cast_with_options(source, CastOptions::NonStrict)?;
-                if restored == *level {
-                    converted
+                let value = level.as_any_value();
+                if let Some(converted) = value.strict_cast(target)
+                    && converted.strict_cast(source).as_ref() == Some(&value)
+                {
+                    Scalar::new(target.clone(), converted.into_static())
                 } else {
                     level.clone()
                 }
