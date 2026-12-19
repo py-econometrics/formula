@@ -4,6 +4,7 @@ from . import _formula
 from ._formula import (
     Factor,
     FactorContribution,
+    FittedFixedEffect,
     FittedFormula,
     FittedFormulas,
     FittedTerm,
@@ -13,6 +14,7 @@ from ._formula import (
     FormulaColumn,
     Formulas,
     Role,
+    Term,
     TransformCall,
     TransformState,
 )
@@ -20,6 +22,7 @@ from ._formula import (
 __all__ = [
     "Factor",
     "FactorContribution",
+    "FittedFixedEffect",
     "FittedFormula",
     "FittedFormulas",
     "FittedTerm",
@@ -29,6 +32,7 @@ __all__ = [
     "FormulaColumn",
     "Formulas",
     "Role",
+    "Term",
     "TransformCall",
     "TransformState",
     "parse",
