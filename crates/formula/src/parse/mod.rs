@@ -9,7 +9,7 @@ use crate::parse::ast::{Compose, StepwiseOperator};
 use crate::parse::expand::Expand;
 use crate::transform::{
     CategoricalDefinition, ExpressionTransform, ParameterValue, PolynomialDefinition,
-    StandardizeDefinition, Transform,
+    SplineDefinition, StandardizeDefinition, Transform,
 };
 use polars::prelude::{PlSmallStr, Scalar};
 use std::collections::{BTreeMap, BTreeSet};
@@ -900,6 +900,36 @@ impl TryFrom<TransformCall> for Factor {
                     })?;
 
                 Transform::Poly(Fit::Unfitted(definition))
+            }
+            "bs" => {
+                match arguments.as_slice() {
+                    [_] => {}
+                    // As in R, the second argument is `df`
+                    [_, second] if let Some(df) = second.literal().cloned() => {
+                        arguments.pop();
+                        let name = SplineDefinition::DF_PARAMETER.to_owned();
+                        keywords.insert(name, ParameterValue::Scalar(df))?;
+                    }
+                    _ => {
+                        return Err(TransformCallError::InvalidParameter {
+                            transform: "bs",
+                            message: "expected one input and an optional `df`".into(),
+                        });
+                    }
+                }
+                let df = keywords.remove(SplineDefinition::DF_PARAMETER);
+                let degree = keywords.remove(SplineDefinition::DEGREE_PARAMETER);
+                let intercept = keywords.remove(SplineDefinition::INTERCEPT_PARAMETER);
+                keywords.reject_unexpected("bs")?;
+                let definition =
+                    SplineDefinition::from_parameters(df, degree, intercept).map_err(|error| {
+                        TransformCallError::InvalidParameter {
+                            transform: "bs",
+                            message: error.to_string(),
+                        }
+                    })?;
+
+                Transform::Bs(Fit::Unfitted(definition))
             }
             // `i` is lowered where a term is parsed, so here it is nested in a transform
             "i" => {
@@ -2035,6 +2065,44 @@ mod tests {
                 ),
                 "{source}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn spline_parameters_set_the_degrees_of_freedom() {
+        assert_eq!(
+            parse("y ~ bs(x, df=5)").unwrap(),
+            parse("y ~ bs(x, include_intercept=false, degree=3, df=5)").unwrap(),
+        );
+        assert_eq!(
+            parse("y ~ bs(x)").unwrap(),
+            parse("y ~ bs(x, df=3)").unwrap(),
+        );
+        assert_eq!(
+            parse("y ~ bs(x, 5)").unwrap(),
+            parse("y ~ bs(x, df=5)").unwrap(),
+        );
+        for (source, message) in [
+            ("y ~ bs(x, 5, df=5)", "duplicate keyword `df`"),
+            ("y ~ bs(x, 5, 3)", "expected one input and an optional `df`"),
+            ("y ~ bs(x, df=2)", "`df` must be at least 3"),
+            (
+                "y ~ bs(x, df=3, include_intercept=true)",
+                "`df` must be at least 4",
+            ),
+            ("y ~ bs(x, df=2.5)", "`df` must be a positive integer"),
+            (
+                "y ~ bs(x, df=5, degree=0)",
+                "`degree` must be a positive integer",
+            ),
+            (
+                "y ~ bs(x, df=5, include_intercept=1)",
+                "`include_intercept` must be a boolean",
+            ),
+            ("y ~ bs(x, df=5, knots=[1])", "unexpected keywords"),
+        ] {
+            let error = parse(source).unwrap_err().to_string();
+            assert!(error.contains(message), "{source}: {error}");
         }
     }
 

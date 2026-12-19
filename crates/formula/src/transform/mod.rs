@@ -6,6 +6,7 @@ mod input;
 mod integer;
 mod interaction;
 mod polynomial;
+mod spline;
 mod standardize;
 pub mod state;
 
@@ -21,6 +22,8 @@ use input::{PreparedInput, output_column_name};
 pub(crate) use integer::IntegerEncodingDefinition;
 pub(crate) use interaction::{InteractionDefinition, InteractionState};
 pub(crate) use polynomial::PolynomialDefinition;
+pub(crate) use spline::SplineDefinition;
+use spline::SplineState;
 pub(crate) use standardize::StandardizeDefinition;
 use standardize::StandardizeState;
 pub use state::{StateValue, TransformState};
@@ -139,6 +142,7 @@ pub(crate) enum Transform {
     Expression(ExpressionTransform),
     C(Fit<CategoricalDefinition, CategoricalState>),
     Poly(Fit<PolynomialDefinition, PolynomialState>),
+    Bs(Fit<SplineDefinition, SplineState>),
     Standardize(Fit<StandardizeDefinition, StandardizeState>),
     F(Fit<IntegerEncodingDefinition, IntegerEncodingState>),
     G(GroupedTransform),
@@ -193,6 +197,7 @@ impl Transform {
             Self::Expression(expression) => expression,
             Self::C(categorical) => categorical.definition(),
             Self::Poly(polynomial) => polynomial.definition(),
+            Self::Bs(spline) => spline.definition(),
             Self::Standardize(standardize) => standardize.definition(),
             Self::F(integer) => integer.definition(),
             Self::G(grouped) => grouped,
@@ -234,7 +239,7 @@ impl Transform {
 
     pub(crate) fn fit_reads_columns(&self) -> bool {
         match self {
-            Self::C(_) | Self::Poly(_) | Self::Standardize(_) | Self::F(_) => true,
+            Self::C(_) | Self::Poly(_) | Self::Bs(_) | Self::Standardize(_) | Self::F(_) => true,
             Self::Interaction(_) | Self::Expression(_) | Self::G(_) => false,
         }
     }
@@ -243,6 +248,7 @@ impl Transform {
         match self {
             Self::C(_) => true,
             Self::Poly(_)
+            | Self::Bs(_)
             | Self::Standardize(_)
             | Self::F(_)
             | Self::Interaction(_)
@@ -265,6 +271,7 @@ impl Transform {
                 (Self::C(categorical), Some(codes))
             }
             Self::Poly(polynomial) => (Self::Poly(polynomial.fit(&inputs()?)?), None),
+            Self::Bs(spline) => (Self::Bs(spline.fit(&inputs()?)?), None),
             Self::Standardize(standardize) => {
                 (Self::Standardize(standardize.fit(&inputs()?)?), None)
             }
@@ -309,6 +316,7 @@ impl Transform {
                     .map_err(FitError::Transform)?
             }
             Self::Poly(Fit::Fitted(_))
+            | Self::Bs(Fit::Fitted(_))
             | Self::Standardize(Fit::Fitted(_))
             | Self::F(Fit::Fitted(_))
             | Self::Expression(_)
@@ -316,6 +324,7 @@ impl Transform {
             Self::C(Fit::Unfitted(_))
             | Self::Interaction(Fit::Unfitted(_))
             | Self::Poly(Fit::Unfitted(_))
+            | Self::Bs(Fit::Unfitted(_))
             | Self::Standardize(Fit::Unfitted(_))
             | Self::F(Fit::Unfitted(_)) => return Err(FitError::NotFitted),
         };
@@ -340,6 +349,7 @@ impl Transform {
                 .transform(&inputs()?)
                 .map_err(FitError::Transform),
             Self::Poly(polynomial) => polynomial.transform(&inputs()?),
+            Self::Bs(spline) => spline.transform(&inputs()?),
             Self::Standardize(standardize) => standardize.transform(&inputs()?),
             Self::F(integer) => integer.transform(&inputs()?),
             Self::G(grouped) => grouped.transform(&inputs()?).map_err(FitError::Transform),
@@ -376,6 +386,10 @@ impl Transform {
                 .state()
                 .map(|_| polynomial.definition().components())
                 .ok_or(FitError::NotFitted),
+            Self::Bs(spline) => spline
+                .state()
+                .map(|_| spline.definition().components())
+                .ok_or(FitError::NotFitted),
             Self::Standardize(standardize) => standardize
                 .state()
                 .map(|_| vec![ComponentKey::None])
@@ -396,6 +410,7 @@ impl Transform {
         match self {
             Self::C(categorical) => categorical.state().map(|_| TransformState::default()),
             Self::Poly(polynomial) => polynomial.state().map(|_| TransformState::default()),
+            Self::Bs(spline) => spline.state().map(|_| TransformState::default()),
             Self::Standardize(standardize) => {
                 standardize.state().map(|_| TransformState::default())
             }
