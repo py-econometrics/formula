@@ -674,6 +674,7 @@ impl Term {
         Ok(FittedTerm {
             term: Self { kind },
             columns,
+            absorbed: Vec::new(),
         })
     }
 }
@@ -912,7 +913,7 @@ impl Formula {
                     };
                     metadata.iter().map(move |column| (term, column))
                 });
-                let kept = match role {
+                let (kept, absorbed) = match role {
                     Role::Independent => selection.select(columns, &fixed_effects),
                     Role::Dependent | Role::FixedEffect => selection.select(columns, &[]),
                 };
@@ -920,11 +921,17 @@ impl Formula {
                     .terms
                     .iter()
                     .map(|term| {
+                        let absorbed = term
+                            .source()
+                            .into_iter()
+                            .flat_map(|source| &lookup_factor(factors, source, true).metadata)
+                            .filter(|column| absorbed.contains(&column.name))
+                            .map(|column| column.name.clone())
+                            .collect();
                         let term =
                             term.assemble(factors, data, true, &|name| kept.contains(name))?;
-                        Ok(term
-                            .select(term.column_names().filter(|name| kept.contains(*name)))
-                            .map_err(TransformError::from)?)
+                        let names = term.column_names().filter(|name| kept.contains(*name));
+                        Ok(term.select(names, absorbed).map_err(TransformError::from)?)
                     })
                     .collect::<Result<Vec<_>, ModelError>>()?;
                 let children = expression
@@ -1294,6 +1301,7 @@ impl FittedFactor {
 pub struct FittedTerm {
     term: Term,
     columns: MaterializedColumns<ColumnMetadata>,
+    absorbed: Vec<PlSmallStr>,
 }
 
 impl FittedTerm {
@@ -1312,7 +1320,11 @@ impl FittedTerm {
             .map(|column| column.name.as_str())
     }
 
-    fn select<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> PolarsResult<Self> {
+    fn select<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+        absorbed: Vec<PlSmallStr>,
+    ) -> PolarsResult<Self> {
         let (columns, metadata): (Vec<_>, Vec<_>) = names
             .into_iter()
             .map(|name| {
@@ -1325,6 +1337,7 @@ impl FittedTerm {
         Ok(Self {
             term: self.term.clone(),
             columns: MaterializedColumns::new(frame, metadata),
+            absorbed,
         })
     }
 
@@ -1336,6 +1349,14 @@ impl FittedTerm {
                 term: &self.term,
                 metadata,
             })
+    }
+
+    /// The names of the columns that the fixed effects absorb
+    ///
+    /// The fit drops these columns, but would keep them with only a constant in place of the fixed
+    /// effects.
+    pub fn absorbed(&self) -> &[PlSmallStr] {
+        &self.absorbed
     }
 
     pub fn as_fixed_effect(&self) -> Option<FittedFixedEffect> {
@@ -1419,7 +1440,7 @@ impl FittedExpression {
                     .term
                     .assemble(factors, data, false, &|name| names.contains(name))?;
                 Ok(transformed
-                    .select(term.column_names())
+                    .select(term.column_names(), term.absorbed.clone())
                     .map_err(TransformError::from)?)
             })
             .collect::<Result<Vec<_>, ModelError>>()?;
@@ -4728,6 +4749,7 @@ mod tests {
                 kept.map(|index| candidates.columns.metadata[index].clone())
                     .to_vec(),
             ),
+            absorbed: Vec::new(),
         };
         let expression = FittedExpression::new(
             training.height(),

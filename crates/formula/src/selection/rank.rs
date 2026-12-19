@@ -145,7 +145,7 @@ impl Mul for &Function {
 ///
 /// A fixed effect with an intercept absorbs every function of its group. A fixed effect with
 /// loadings absorbs the product of each loading and every function of its group.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct Absorbed {
     /// The variables in the group
     pub(super) variables: BTreeSet<usize>,

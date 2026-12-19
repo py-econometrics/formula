@@ -256,6 +256,13 @@ def test_zero_column_term_has_empty_python_tuple():
     assert factor.call.name == "C"
 
 
+def test_absorbed_column_names_are_a_python_tuple():
+    training = polars.DataFrame({"y": [1.0, 2.0], "g": ["a", "b"]})
+    model = formula.parse("y ~ C(g) | g").fit(training)[0]
+    (term,) = model.terms(formula.Role.Independent)
+    assert term.absorbed == ("C(g)[`b`]",)
+
+
 @pytest.mark.xfail(
     strict=True,
     reason="Polars DataFrame export loses zero-column height: formula#96",

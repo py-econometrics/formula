@@ -545,6 +545,11 @@ impl FittedTerm {
     }
 
     #[getter]
+    fn absorbed<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.inner.absorbed().iter().map(|name| name.as_str()))
+    }
+
+    #[getter]
     fn fixed_effect(&self) -> Option<FittedFixedEffect> {
         self.inner
             .as_fixed_effect()

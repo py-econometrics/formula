@@ -16,13 +16,17 @@ pub enum ColumnSelection {
 }
 
 impl ColumnSelection {
+    /// The names of the columns to keep, and of those to drop only because of the fixed effects
     pub(crate) fn select<'a>(
         &self,
         columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
         fixed_effects: &[FixedEffect],
-    ) -> BTreeSet<PlSmallStr> {
+    ) -> (BTreeSet<PlSmallStr>, BTreeSet<PlSmallStr>) {
         match self {
-            Self::All => columns.map(|(_, metadata)| metadata.name.clone()).collect(),
+            Self::All => (
+                columns.map(|(_, metadata)| metadata.name.clone()).collect(),
+                BTreeSet::new(),
+            ),
             Self::FullRank => full_rank(columns, fixed_effects),
         }
     }
@@ -31,7 +35,7 @@ impl ColumnSelection {
 fn full_rank<'a>(
     columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
     fixed_effects: &[FixedEffect],
-) -> BTreeSet<PlSmallStr> {
+) -> (BTreeSet<PlSmallStr>, BTreeSet<PlSmallStr>) {
     let mut variables = Variables::default();
     let mut candidates = columns
         .enumerate()
@@ -55,10 +59,23 @@ fn full_rank<'a>(
         .into_iter()
         .map(|(_, name, function)| (name, function))
         .unzip();
-    greedy_basis(&functions, &absorbed)
-        .into_iter()
-        .map(|index| names[index].clone())
-        .collect()
+    let select = |effects: &[Absorbed]| {
+        greedy_basis(&functions, effects)
+            .into_iter()
+            .map(|index| names[index].clone())
+            .collect::<BTreeSet<_>>()
+    };
+    let kept = select(&absorbed);
+    let dropped = if absorbed.is_empty() {
+        BTreeSet::new()
+    } else {
+        let constant = Absorbed {
+            intercept: true,
+            ..Default::default()
+        };
+        &select(&[constant]) - &kept
+    };
+    (kept, dropped)
 }
 
 struct CategoricalVariable<'a> {
@@ -145,7 +162,7 @@ fn position<T>(items: &mut Vec<T>, item: T, predicate: impl Fn(&T) -> bool) -> u
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FittedFormula, Role};
+    use crate::{FittedFormula, FittedTerm, Role};
 
     /// The independent columns of `source` fitted with `selection`, which transform reproduces
     fn columns(source: &str, selection: ColumnSelection) -> Vec<String> {
@@ -336,6 +353,42 @@ mod tests {
             columns("y ~ C(a) | a", ColumnSelection::All),
             ["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]
         );
+    }
+
+    #[test]
+    fn terms_name_the_columns_that_fixed_effects_absorb() {
+        let data = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "a" => ["p", "p", "q", "q", "r", "r"],
+            "x" => [1.0, 4.0, 2.0, 8.0, 5.0, 7.0],
+        )
+        .unwrap();
+        for (source, expected) in [
+            (
+                "y ~ C(a) + x | a",
+                &[&["C(a)[`q`]", "C(a)[`r`]"][..], &[]][..],
+            ),
+            (
+                "y ~ x + x:C(a) | a[[x]]",
+                &[&[], &["x"], &["C(a)[`q`]:x", "C(a)[`r`]:x"]],
+            ),
+            // The first term spans the second one, not the fixed effects
+            ("y ~ C(a) + C(a, omit='p') | x", &[&[], &[]]),
+            // A constant does not span a transformed literal
+            ("y ~ log(2) | a", &[&["log(2)"]]),
+            ("y ~ C(a)", &[&[], &[]]),
+        ] {
+            let models = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .unwrap();
+            let model = models.iter().next().unwrap();
+            for model in [model, &model.transform(&data).unwrap()] {
+                let terms = model.terms(Role::Independent).iter();
+                let absorbed = terms.map(FittedTerm::absorbed).collect::<Vec<_>>();
+                assert_eq!(absorbed, expected, "{source}");
+            }
+        }
     }
 
     #[test]
