@@ -47,7 +47,7 @@ struct Formula {
 #[pymethods]
 impl Formula {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        quoted_repr(py, "Formula", [self.inner.to_string()], false)
+        repr(py, "Formula", [self.inner.to_string()], false)
     }
 
     fn __str__(&self) -> String {
@@ -92,7 +92,7 @@ struct Formulas {
 #[pymethods]
 impl Formulas {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        quoted_repr(
+        repr(
             py,
             "Formulas",
             self.inner.iter().map(ToString::to_string),
@@ -150,7 +150,7 @@ struct FittedFormulas {
 #[pymethods]
 impl FittedFormulas {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        quoted_repr(
+        repr(
             py,
             "FittedFormulas",
             self.inner.iter().map(|model| model.formula().to_string()),
@@ -226,7 +226,7 @@ struct FittedFormula {
 #[pymethods]
 impl FittedFormula {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        quoted_repr(
+        repr(
             py,
             "FittedFormula",
             [self.inner.formula().to_string()],
@@ -441,7 +441,7 @@ struct TransformState {
 #[pymethods]
 impl TransformState {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
-        quoted_repr(
+        repr(
             py,
             "TransformState",
             self.inner.iter().map(|(name, _)| name.to_owned()),
@@ -771,7 +771,7 @@ impl FactorContribution {
 
 /// `class('a', 'b')`, quoting each item as a Python string and capping long sequences as polars does.
 /// With `multiline`, each item is on its own line.
-fn quoted_repr(
+fn repr(
     py: Python<'_>,
     class: &str,
     items: impl IntoIterator<Item = String>,
