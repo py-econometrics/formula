@@ -114,6 +114,23 @@ impl Definition<VariableState> for VariableDefinition {
     }
 }
 
+/// A fixed effect that borrows its group and loadings from the term, to compare without copying
+struct FixedEffectView<'a> {
+    group: &'a [Arc<Factor>],
+    loadings: &'a [Arc<Factor>],
+    intercept: bool,
+}
+
+impl FixedEffectView<'_> {
+    fn to_owned(&self) -> FixedEffect {
+        FixedEffect {
+            group: self.group.to_vec(),
+            loadings: self.loadings.to_vec(),
+            intercept: self.intercept,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FixedEffect {
     pub(crate) group: Vec<Arc<Factor>>,
@@ -541,6 +558,10 @@ impl Term {
     }
 
     pub fn as_fixed_effect(&self) -> Option<FixedEffect> {
+        self.fixed_effect_view().map(|view| view.to_owned())
+    }
+
+    fn fixed_effect_view(&self) -> Option<FixedEffectView<'_>> {
         // A fixed-effect is defined by the composition of internal transforms G(F(...))
         let FactorKind::Call {
             transform: Transform::G(grouped),
@@ -560,9 +581,9 @@ impl Term {
             return None;
         };
 
-        Some(FixedEffect {
-            group: group.clone(),
-            loadings: loadings.to_vec(),
+        Some(FixedEffectView {
+            group,
+            loadings,
             intercept: grouped.intercept(),
         })
     }
@@ -572,21 +593,14 @@ impl Term {
         if self == other {
             return Some(self.clone());
         }
-        match (self.as_grouped(), other.as_grouped()) {
-            (Some((grouped, arguments)), Some((other_grouped, other_arguments)))
-                if arguments.first() == other_arguments.first() =>
-            {
-                let intercept = grouped.intercept() || other_grouped.intercept();
-                let arguments = collect_unique(arguments.iter().chain(other_arguments).cloned());
-                Some(Self::from(Factor {
-                    kind: FactorKind::Call {
-                        transform: Transform::G(GroupedTransform::new(
-                            intercept,
-                            arguments.len() - 1,
-                        )),
-                        arguments,
-                    },
-                }))
+        match (self.fixed_effect_view(), other.fixed_effect_view()) {
+            (Some(effect), Some(other)) if effect.group == other.group => {
+                let loadings = effect.loadings.iter().chain(other.loadings);
+                Some(Self::fixed_effect(
+                    effect.group.to_vec(),
+                    collect_unique(loadings.cloned()),
+                    effect.intercept || other.intercept,
+                ))
             }
             _ => None,
         }
@@ -619,16 +633,6 @@ impl Term {
         match &self.kind {
             TermKind::Factor(factor) => Some(factor),
             TermKind::Intercept | TermKind::Interaction { .. } => None,
-        }
-    }
-
-    fn as_grouped(&self) -> Option<(&GroupedTransform, &[Arc<Factor>])> {
-        match &self.as_factor()?.kind {
-            FactorKind::Call {
-                transform: Transform::G(grouped),
-                arguments,
-            } => Some((grouped, arguments)),
-            _ => None,
         }
     }
 
@@ -787,7 +791,7 @@ impl Expression {
 
     pub(crate) fn has_fixed_effect_intercept(&self) -> bool {
         self.terms.iter().any(|term| {
-            term.as_fixed_effect()
+            term.fixed_effect_view()
                 .is_some_and(|effect| effect.intercept)
         })
     }
