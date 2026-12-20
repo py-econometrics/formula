@@ -1027,12 +1027,11 @@ fn categorical(
                 }),
         )
         .chain(keywords.into_iter().map(|(name, value)| {
-            // As in fixest, the `ref` of `i` always leaves its levels out
-            let name = match name.as_str() {
-                CategoricalDefinition::REFERENCE_PARAMETER => {
-                    CategoricalDefinition::OMIT_PARAMETER.to_owned()
-                }
-                _ => name,
+            // The `ref` keyword in `i` means omit that level for consistency with `fixest`
+            let name = if name == CategoricalDefinition::REFERENCE_PARAMETER {
+                CategoricalDefinition::OMIT_PARAMETER.to_owned()
+            } else {
+                name
             };
             TransformCallArgument::Keyword { name, value }
         }))
@@ -1249,6 +1248,7 @@ mod tests {
             "y ~ C(x, omit='a', ref='b')",
             "y ~ C(x, keep=['a', 'b'], ref='b')",
             "y ~ i(x, keep=['a', 'b'], ref='b')",
+            "y ~ i(C(x, ref='a'), ref='b')",
         ] {
             let error = parse(source).unwrap_err().to_string();
             assert!(
@@ -1296,21 +1296,21 @@ mod tests {
             ("y ~ i(f)", "y ~ C(f)"),
             ("y ~ i(f, x)", "y ~ C(f):x"),
             ("y ~ i(f, x, omit='a')", "y ~ C(f, omit='a'):x"),
+            ("y ~ i(f, x, ref='a')", "y ~ C(f, omit='a'):x"),
             ("y ~ i(f, g, keep2=['b'])", "y ~ C(f):C(g, keep=['b'])"),
             ("y ~ i(f, C(g), omit2='b')", "y ~ C(f):C(g, omit='b')"),
+            ("y ~ i(f, C(g), ref2='b')", "y ~ C(f):C(g, omit='b')"),
+            ("y ~ i(C(f, ref='a'), x)", "y ~ C(f, ref='a'):x"),
             (
                 "y ~ i(f, g, ref='a', ref2='b')",
                 "y ~ C(f, omit='a'):C(g, omit='b')",
             ),
             ("y ~ i(f, ref=['a', 'b'])", "y ~ C(f, omit=['a', 'b'])"),
             (
-                "y ~ i(C(f, bin={'ab': ['a', 'b']}), x, omit='ab')",
+                "y ~ i(C(f, bin={'ab': ['a', 'b']}), x, ref='ab')",
                 "y ~ C(f, bin={'ab': ['a', 'b']}, omit='ab'):x",
             ),
-            (
-                "y ~ i(f, log(x), omit2=1.0)",
-                "y ~ C(f):C(log(x), omit=1.0)",
-            ),
+            ("y ~ i(f, log(x), ref2=1.0)", "y ~ C(f):C(log(x), omit=1.0)"),
             (
                 "y ~ i(f, x):z + sw(i(f, x), w)",
                 "y ~ C(f):x:z + sw(C(f):x, w)",
@@ -1329,12 +1329,16 @@ mod tests {
                 "y ~ i(f, -1)",
                 "the second argument must be a variable, received a literal: -1",
             ),
-            ("y ~ i(f, omit2='b')", "`omit2` needs a second argument"),
+            ("y ~ i(f, ref2='b')", "`ref2` needs a second argument"),
             (
                 "y ~ i(C(f, omit='a'), x, omit='b')",
                 "duplicate keyword `omit`",
             ),
             ("y ~ i(f, omit='a', ref='b')", "duplicate keyword `omit`"),
+            (
+                "y ~ i(f, g, omit2='a', ref2='b')",
+                "duplicate keyword `omit`",
+            ),
             ("y ~ i(C(f, omit='a'), ref='b')", "duplicate keyword `omit`"),
             ("y ~ log(i(f))", "`i` can only be used as a term"),
         ] {
