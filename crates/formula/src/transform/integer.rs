@@ -672,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn integer_encoding_excludes_nonfinite_keys() -> Result<(), TransformError> {
+    fn integer_encoding_excludes_nan_but_not_infinite_keys() -> Result<(), TransformError> {
         let input = Column::new(
             "group".into(),
             [
@@ -691,15 +691,14 @@ mod tests {
             let state = definition.fit(&inputs)?;
             assert_integer_output(
                 &definition.transform(&state, &inputs)?,
-                &[Some(0), None, None, Some(1), None, Some(0), None],
+                &[Some(0), None, Some(1), Some(2), Some(3), Some(0), None],
             );
         }
         Ok(())
     }
 
     #[test]
-    fn integer_encoding_excludes_tuples_with_any_nonfinite_component() -> Result<(), TransformError>
-    {
+    fn integer_encoding_excludes_tuples_with_nan() -> Result<(), TransformError> {
         for dtype in [DataType::Float32, DataType::Float64] {
             let inputs = prepare(&[
                 Column::new(
@@ -743,13 +742,13 @@ mod tests {
                     Some(0),
                     None,
                     None,
-                    None,
                     Some(1),
-                    None,
-                    None,
-                    None,
-                    Some(0),
                     Some(2),
+                    Some(3),
+                    Some(4),
+                    Some(5),
+                    Some(0),
+                    Some(6),
                 ],
             );
         }
@@ -757,13 +756,9 @@ mod tests {
     }
 
     #[test]
-    fn integer_encoding_handles_all_nonfinite_training_data() -> Result<(), TransformError> {
+    fn integer_encoding_handles_training_data_without_values() -> Result<(), TransformError> {
         for dtype in [DataType::Float32, DataType::Float64] {
-            let training = prepare(&[Column::new(
-                "group".into(),
-                [f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
-            )
-            .cast(&dtype)?]);
+            let training = prepare(&[Column::new("group".into(), [f64::NAN]).cast(&dtype)?]);
             let inputs = prepare(&[Column::new(
                 "group".into(),
                 [

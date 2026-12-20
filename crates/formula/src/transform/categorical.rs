@@ -456,9 +456,9 @@ impl Definition<CategoricalState> for CategoricalDefinition {
             .unique()?
             .sort(SortOptions::default())?
             .take_materialized_series();
-        // Prevent encoding nonfinite floats as a category
+        // Prevent encoding NaN as a category
         let levels = if levels.dtype().is_float() {
-            levels.filter(&levels.is_finite()?)?
+            levels.filter(&levels.is_not_nan()?)?
         } else {
             levels
         };
@@ -1038,8 +1038,8 @@ mod tests {
         for training in [
             Column::new("group".into(), Vec::<i32>::new()),
             Column::new("group".into(), [None::<i32>, None]),
-            Column::new("group".into(), [f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
-            Column::new("group".into(), [f64::NAN, f64::INFINITY, f64::NEG_INFINITY]),
+            Column::new("group".into(), [f32::NAN]),
+            Column::new("group".into(), [f64::NAN]),
         ] {
             let inputs = prepare(&[inputs[0].cast(training.dtype())?]);
             let definition = CategoricalDefinition::new(None, None);
@@ -1053,7 +1053,7 @@ mod tests {
     }
 
     #[test]
-    fn categorical_excludes_nonfinite_levels() -> Result<(), TransformError> {
+    fn categorical_excludes_nan_but_not_infinite_levels() -> Result<(), TransformError> {
         let input = Column::new(
             "group".into(),
             [
@@ -1074,15 +1074,13 @@ mod tests {
             let levels = state.levels.cast(&DataType::Float64)?;
             assert_eq!(
                 levels.f64()?.iter().collect::<Vec<_>>(),
-                vec![Some(1.0), Some(2.0)]
+                [f64::NEG_INFINITY, 1.0, 2.0, f64::INFINITY].map(Some)
             );
             assert_eq!(state.levels.dtype(), &dtype);
-            assert_output(
-                &indicators(&definition.transform(&state, &prepared_inputs)?)?,
-                &[
-                    &[Some(true), None, None, Some(false), None, Some(true), None],
-                    &[Some(false), None, None, Some(true), None, Some(false), None],
-                ],
+            let codes = definition.transform(&state, &prepared_inputs)?;
+            assert_eq!(
+                codes.codes().u32()?.iter().collect::<Vec<_>>(),
+                [Some(1), None, Some(3), Some(2), Some(0), Some(1), None]
             );
         }
         Ok(())

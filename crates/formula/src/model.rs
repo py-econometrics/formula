@@ -260,7 +260,7 @@ fn validity<'a>(
                 );
                 Expr::Column(name).is_not_null()
             } else {
-                valid_rows(name)
+                valid_rows(name, false)
             };
             (column.clone(), check)
         })
@@ -1830,6 +1830,32 @@ mod tests {
             assert_eq!(names, ["y", "1", "C(g)[`c`]", "x"]);
             let expected = [false, true, true, true, true, true].map(Some);
             assert_eq!(mask(model.is_valid().unwrap()), expected);
+        }
+
+        #[test]
+        fn infinite_values_are_valid_as_levels_but_not_as_numbers() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0, 4.0],
+                "t" => [f64::NEG_INFINITY, 1.0, 2.0, f64::NAN],
+            )
+            .unwrap();
+            for (source, expected) in [
+                ("y ~ C(t)", [true, true, true, false]),
+                ("y ~ 1 | t", [true, true, true, false]),
+                ("y ~ 1 | t + y[t]", [false, true, true, false]),
+                ("y ~ C(t) + t", [false, true, true, false]),
+                ("y ~ C(t) + mul(t, 2)", [false, true, true, false]),
+            ] {
+                let models = crate::parse(source)
+                    .unwrap()
+                    .fit(&data, ColumnSelection::FullRank)
+                    .unwrap();
+                let model = models.iter().next().unwrap();
+                let expected = expected.map(Some);
+                assert_eq!(mask(model.is_valid().unwrap()), expected, "{source}");
+                let transformed = model.transform(&data).unwrap();
+                assert_eq!(mask(transformed.is_valid().unwrap()), expected, "{source}");
+            }
         }
 
         #[test]

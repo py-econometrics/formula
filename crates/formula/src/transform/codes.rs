@@ -13,18 +13,18 @@ pub(super) const CODE_COLUMN: &str = "__code";
 /// Numbers the distinct tuples of values in `frame`
 ///
 /// The result has one row per tuple: `frame`'s columns, and the tuple's code in `CODE_COLUMN`.
-/// Tuples containing a null or a nonfinite float are omitted.
+/// Tuples containing a null or NaN are omitted.
 pub(super) fn tuple_codes(frame: &DataFrame) -> PolarsResult<DataFrame> {
-    // Prevent encoding nonfinite floats as a category
-    let finite = dtype_cols([DataType::Float32, DataType::Float64])
+    // Prevent encoding NaN as a category
+    let not_nan = dtype_cols([DataType::Float32, DataType::Float64])
         .as_selector()
         .as_expr()
-        .is_finite();
+        .is_not_nan();
     frame
         .clone()
         .lazy()
         .drop_nulls(None)
-        .filter(all_horizontal([finite])?)
+        .filter(all_horizontal([not_nan])?)
         .unique_stable(None, UniqueKeepStrategy::First)
         .with_row_index(CODE_COLUMN, None)
         .with_columns([col(CODE_COLUMN).strict_cast(DataType::UInt32)])
