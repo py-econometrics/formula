@@ -567,27 +567,29 @@ impl Term {
         })
     }
 
-    /// Combines `other` into `self` if they are equal or fixed effects of the same group, so `f`
-    /// absorbs `f[x]` and becomes `f[x]`
-    fn absorb(&mut self, other: &Self) -> bool {
+    /// Combines `self` and `other` if they are equal or fixed effects of the same group
+    fn absorb(&self, other: &Self) -> Option<Self> {
         if self == other {
-            return true;
+            return Some(self.clone());
         }
-        let Some(other) = other.as_fixed_effect() else {
-            return false;
-        };
-        let Some(mut effect) = self.as_fixed_effect() else {
-            return false;
-        };
-        if effect.group != other.group {
-            return false;
+        match (self.as_grouped(), other.as_grouped()) {
+            (Some((grouped, arguments)), Some((other_grouped, other_arguments)))
+                if arguments.first() == other_arguments.first() =>
+            {
+                let intercept = grouped.intercept() || other_grouped.intercept();
+                let arguments = collect_unique(arguments.iter().chain(other_arguments).cloned());
+                Some(Self::from(Factor {
+                    kind: FactorKind::Call {
+                        transform: Transform::G(GroupedTransform::new(
+                            intercept,
+                            arguments.len() - 1,
+                        )),
+                        arguments,
+                    },
+                }))
+            }
+            _ => None,
         }
-        effect.intercept |= other.intercept;
-        for loading in other.loadings {
-            push_unique(&mut effect.loadings, loading);
-        }
-        *self = Self::fixed_effect(effect.group, effect.loadings, effect.intercept);
-        true
     }
 
     pub fn factors(&self) -> &[Arc<Factor>] {
@@ -617,6 +619,16 @@ impl Term {
         match &self.kind {
             TermKind::Factor(factor) => Some(factor),
             TermKind::Intercept | TermKind::Interaction { .. } => None,
+        }
+    }
+
+    fn as_grouped(&self) -> Option<(&GroupedTransform, &[Arc<Factor>])> {
+        match &self.as_factor()?.kind {
+            FactorKind::Call {
+                transform: Transform::G(grouped),
+                arguments,
+            } => Some((grouped, arguments)),
+            _ => None,
         }
     }
 
@@ -737,8 +749,13 @@ impl Expression {
     pub(crate) fn new(terms: impl IntoIterator<Item = Term>, children: Vec<Formula>) -> Self {
         let mut merged = Vec::<Term>::new();
         for term in terms {
-            if !merged.iter_mut().any(|existing| existing.absorb(&term)) {
-                merged.push(term);
+            let found = merged.iter_mut().find_map(|existing| {
+                let combined = existing.absorb(&term)?;
+                Some((existing, combined))
+            });
+            match found {
+                Some((existing, combined)) => *existing = combined,
+                None => merged.push(term),
             }
         }
         Self {
