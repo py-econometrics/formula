@@ -114,37 +114,20 @@ impl Definition<VariableState> for VariableDefinition {
     }
 }
 
-/// A fixed effect that borrows its group and loadings from the term, to compare without copying
-struct FixedEffectView<'a> {
-    group: &'a [Arc<Factor>],
-    loadings: &'a [Arc<Factor>],
-    intercept: bool,
-}
-
-impl FixedEffectView<'_> {
-    fn to_owned(&self) -> FixedEffect {
-        FixedEffect {
-            group: self.group.to_vec(),
-            loadings: self.loadings.to_vec(),
-            intercept: self.intercept,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
-pub struct FixedEffect {
-    pub(crate) group: Vec<Arc<Factor>>,
-    pub(crate) loadings: Vec<Arc<Factor>>,
+pub struct FixedEffect<'a> {
+    pub(crate) group: &'a [Arc<Factor>],
+    pub(crate) loadings: &'a [Arc<Factor>],
     pub(crate) intercept: bool,
 }
 
-impl FixedEffect {
+impl FixedEffect<'_> {
     pub fn group(&self) -> &[Arc<Factor>] {
-        &self.group
+        self.group
     }
 
     pub fn loadings(&self) -> &[Arc<Factor>] {
-        &self.loadings
+        self.loadings
     }
 
     pub fn intercept(&self) -> bool {
@@ -181,15 +164,21 @@ impl FixedEffect {
 /// A fitted fixed effect with observation codes, evaluated loadings, and encoding
 #[derive(Clone, Debug)]
 pub struct FittedFixedEffect {
-    effect: FixedEffect,
+    term: Term,
     encoding: IntegerEncodingState,
     codes: Column,
     loadings: DataFrame,
 }
 
 impl FittedFixedEffect {
-    pub fn effect(&self) -> &FixedEffect {
-        &self.effect
+    pub fn term(&self) -> &Term {
+        &self.term
+    }
+
+    pub fn effect(&self) -> FixedEffect<'_> {
+        self.term
+            .as_fixed_effect()
+            .expect("a fitted fixed effect is built from a fixed-effect term")
     }
 
     pub fn codes(&self) -> &Column {
@@ -201,7 +190,7 @@ impl FittedFixedEffect {
     }
 
     pub fn intercept(&self) -> bool {
-        self.effect.intercept
+        self.effect().intercept
     }
 
     pub fn encoding(&self) -> &IntegerEncodingState {
@@ -209,7 +198,7 @@ impl FittedFixedEffect {
     }
 
     pub fn render(&self) -> String {
-        self.effect.render()
+        self.effect().render()
     }
 }
 
@@ -557,11 +546,7 @@ impl Term {
         })
     }
 
-    pub fn as_fixed_effect(&self) -> Option<FixedEffect> {
-        self.fixed_effect_view().map(|view| view.to_owned())
-    }
-
-    fn fixed_effect_view(&self) -> Option<FixedEffectView<'_>> {
+    pub fn as_fixed_effect(&self) -> Option<FixedEffect<'_>> {
         // A fixed-effect is defined by the composition of internal transforms G(F(...))
         let FactorKind::Call {
             transform: Transform::G(grouped),
@@ -581,7 +566,7 @@ impl Term {
             return None;
         };
 
-        Some(FixedEffectView {
+        Some(FixedEffect {
             group,
             loadings,
             intercept: grouped.intercept(),
@@ -593,9 +578,9 @@ impl Term {
         if self == other {
             return Some(self.clone());
         }
-        match (self.fixed_effect_view(), other.fixed_effect_view()) {
+        match (self.as_fixed_effect(), other.as_fixed_effect()) {
             (Some(effect), Some(other)) if effect.group == other.group => {
-                let loadings = effect.loadings.iter().chain(other.loadings);
+                let loadings = effect.loadings.iter().chain(other.loadings.iter());
                 Some(Self::fixed_effect(
                     effect.group.to_vec(),
                     collect_unique(loadings.cloned()),
@@ -791,7 +776,7 @@ impl Expression {
 
     pub(crate) fn has_fixed_effect_intercept(&self) -> bool {
         self.terms.iter().any(|term| {
-            term.fixed_effect_view()
+            term.as_fixed_effect()
                 .is_some_and(|effect| effect.intercept)
         })
     }
@@ -902,7 +887,7 @@ impl Formula {
             .map_or(&[], |expression| &expression.children)
     }
 
-    pub fn fixed_effects(&self) -> impl Iterator<Item = FixedEffect> {
+    pub fn fixed_effects(&self) -> impl Iterator<Item = FixedEffect<'_>> {
         self.terms(Role::FixedEffect)
             .iter()
             .filter_map(Term::as_fixed_effect)
@@ -1407,8 +1392,6 @@ impl FittedTerm {
     }
 
     pub fn as_fixed_effect(&self) -> Option<FittedFixedEffect> {
-        let effect = self.term.as_fixed_effect()?;
-
         let grouped = self.term.as_factor()?.call()?;
         let encoder = grouped.inputs().next()?.call()?;
         // Get specialized IntegerEncodingState instead of generic TransformState
@@ -1423,7 +1406,7 @@ impl FittedTerm {
             .expect("loading columns retain the fitted frame's height and unique names");
 
         Some(FittedFixedEffect {
-            effect,
+            term: self.term.clone(),
             encoding,
             codes: codes.clone(),
             loadings,
