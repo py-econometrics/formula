@@ -1032,7 +1032,7 @@ mod tests {
     }
 
     #[test]
-    fn categorical_excludes_nan_and_sorts_infinite_levels() -> Result<(), TransformError> {
+    fn categorical_excludes_nan_but_not_infinite_levels() -> Result<(), TransformError> {
         let input = Column::new(
             "group".into(),
             [
