@@ -260,7 +260,7 @@ fn validity<'a>(
                 );
                 Expr::Column(name).is_not_null()
             } else {
-                valid_rows(name)
+                valid_rows(name, false)
             };
             (column.clone(), check)
         })

@@ -251,6 +251,18 @@ impl Transform {
         }
     }
 
+    /// Whether the transform uses its arguments' values only as labels
+    pub(crate) fn reads_arguments_as_labels(&self) -> bool {
+        match self {
+            Self::C(_) | Self::F(_) => true,
+            Self::Poly(_)
+            | Self::Standardize(_)
+            | Self::Interaction(_)
+            | Self::Expression(_)
+            | Self::G(_) => false,
+        }
+    }
+
     pub(crate) fn fit(
         &self,
         arguments: &[&FactorData],

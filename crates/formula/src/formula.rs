@@ -1696,20 +1696,26 @@ fn valid_variable_rows(
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
     let variables = data.select(names)?;
-    let numeric = numeric_variables(terms, &scheduled);
-    // Parallelize finiteness checks across columns using Polars
+    let arguments = scheduled
+        .iter()
+        .filter_map(|factor| factor.call())
+        .filter(|call| !call.transform.reads_arguments_as_labels())
+        .flat_map(|call| call.inputs);
+    // Variables whose values are numeric
+    let numeric = terms
+        .iter()
+        .filter_map(|term| term.source())
+        .chain(arguments)
+        .filter_map(|factor| factor.column())
+        .collect::<BTreeSet<_>>();
+    // Parallelize validity checks across columns using Polars
     let checks = variables
         .columns()
         .iter()
         .map(|column| {
             let name = column.name().clone();
-            if column.dtype().is_float() && !numeric.contains(name.as_str()) {
-                // Infinity is a level like any other
-                let variable = Expr::Column(name);
-                variable.clone().is_not_null().and(variable.is_not_nan())
-            } else {
-                valid_rows(name)
-            }
+            let infinite = !numeric.contains(name.as_str());
+            valid_rows(name, infinite)
         })
         .collect::<Vec<_>>();
     let validity_mask = variables
@@ -1735,46 +1741,40 @@ fn valid_variable_rows(
     Ok((variables, validity_mask))
 }
 
-/// The variables that a term or a transform uses as numbers, not only as the levels of `C` or `F`
-fn numeric_variables<'a>(terms: &[&'a Term], scheduled: &'a [Arc<Factor>]) -> BTreeSet<&'a str> {
-    let arguments = scheduled
-        .iter()
-        .filter_map(|factor| factor.call())
-        .filter(|call| !matches!(call.transform, Transform::C(_) | Transform::F(_)))
-        .flat_map(|call| call.inputs);
-    let sources = terms.iter().filter_map(|term| term.source());
-    sources
-        .chain(arguments)
-        .filter_map(|factor| factor.column())
-        .collect()
-}
-
-/// Whether each value of the column `name` is non-null and, if a float, finite
-pub(crate) fn valid_rows(name: PlSmallStr) -> Expr {
+pub(crate) fn valid_rows(name: PlSmallStr, infinite: bool) -> Expr {
     Expr::Column(name).map(
-        |column| {
-            let finite = if column.dtype().is_float() {
-                let values = column
-                    .cast(&DataType::Float64)?
-                    .as_materialized_series()
-                    .f64()?
-                    .rechunk()
-                    .downcast_as_array()
-                    .values()
-                    .clone();
-                // TODO: Use Polars' `is_finite` once a release includes pola-rs/polars#31168.
-                let is_finite = values.iter().map(|value| value.is_finite());
-                (!is_finite.clone().all(|finite| finite))
-                    .then(|| Bitmap::from_trusted_len_iter(is_finite))
+        move |column| {
+            let values = if column.dtype().is_float() {
+                Some(float_validity(&column, infinite)?)
             } else {
                 None
             };
-            let valid = combine_validities_and(column.rechunk_validity().as_ref(), finite.as_ref())
+            let valid = combine_validities_and(column.rechunk_validity().as_ref(), values.as_ref())
                 .unwrap_or_else(|| Bitmap::new_with_value(true, column.len()));
             Ok(BooleanChunked::from_bitmap(column.name().clone(), valid).into_column())
         },
         |_, field| Ok(Field::new(field.name().clone(), DataType::Boolean)),
     )
+}
+
+fn float_validity(column: &Column, infinite: bool) -> PolarsResult<Bitmap> {
+    let values = column
+        .cast(&DataType::Float64)?
+        .as_materialized_series()
+        .f64()?
+        .rechunk()
+        .downcast_as_array()
+        .values()
+        .clone();
+    // TODO: Use Polars' `is_finite` once a release includes https://github.com/pola-rs/polars/pull/31168
+    let is_valid = |value: &f64| {
+        if infinite {
+            !value.is_nan()
+        } else {
+            value.is_finite()
+        }
+    };
+    Ok(Bitmap::from_trusted_len_iter(values.iter().map(is_valid)))
 }
 
 fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFactor>, ModelError> {
