@@ -1422,26 +1422,28 @@ mod tests {
                 ("firm[time, time]", "firm[time]"),
                 ("firm[time] + firm[time]", "firm[time]"),
                 ("firm + sector + firm[[time]]", "firm[time] + sector"),
-                ("firm[time] + firm[exposure]", "firm[time, exposure]"),
+                ("firm[time, exposure]", "firm[exposure, time]"),
+                ("firm[time] + firm[exposure]", "firm[exposure, time]"),
+                ("firm[exposure] + firm[time]", "firm[exposure, time]"),
                 (
                     "firm[[time]] + firm[[exposure, time]]",
-                    "firm[[time, exposure]]",
+                    "firm[[exposure, time]]",
                 ),
                 (
                     "firm:year[time] + sector + year:firm",
                     "(firm:year)[time] + sector",
                 ),
-                ("firm[[time, exposure, time]]", "firm[[time, exposure]]"),
-                ("firm[time, exposure, time]", "firm[time, exposure]"),
+                ("firm[[time, exposure, time]]", "firm[[exposure, time]]"),
+                ("firm[time, exposure, time]", "firm[exposure, time]"),
                 ("firm:year[time] + sector", "(firm:year)[time] + sector"),
                 ("(firm + year)[time]", "firm[time] + year[time]"),
                 (
                     "firm[[log(time), add(time, 2), log(time)]]",
-                    "firm[[log(time), add(time, 2)]]",
+                    "firm[[add(time, 2), log(time)]]",
                 ),
                 (
                     " `firm name` : year [[ time , exposure ]] ",
-                    "(`firm name`:year)[[time, exposure]]",
+                    "(`firm name`:year)[[exposure, time]]",
                 ),
             ] {
                 assert_eq!(
@@ -1453,10 +1455,9 @@ mod tests {
         }
 
         #[test]
-        fn normalization_preserves_first_occurrence_order_and_round_trips() {
+        fn normalization_sorts_loadings_and_round_trips() {
             let specification =
-                parse("y ~ x | firm[[exposure, time, exposure]] + sector + firm + firm[time]")
-                    .unwrap();
+                parse("y ~ x | firm[[time, exposure, time]] + sector + firm + firm[time]").unwrap();
             let formula = specification.iter().next().unwrap();
             let rendered = formula.to_string();
             assert_eq!(rendered, "y ~ x - 1 | firm[exposure, time] + sector");
@@ -2461,6 +2462,7 @@ mod tests {
             ("y ~ sw(x+z, z+x)", &["y~x+z"]),
             ("y ~ sw(z+x, x+z)", &["y~z+x"]),
             ("sw(y, y-1) ~ x", &["y~x"]),
+            ("y ~ x | sw(g[x] + g[z], g[z] + g[x])", &["y ~ x | g[x, z]"]),
         ];
 
         for &(source, expected) in cases {

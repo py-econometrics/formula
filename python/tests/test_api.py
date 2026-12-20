@@ -476,14 +476,14 @@ def test_varying_slope_selection_exports_typed_prediction_columns(data):
     ).frame()
     expected = polars.DataFrame(
         {
-            "G(firm, time, exposure)[group]": polars.Series(
+            "G(firm, exposure, time)[group]": polars.Series(
                 [1, 0, None], dtype=polars.UInt32
             ),
-            "G(firm, time, exposure)[loading:1]": polars.Series(
-                [4.0, 5.0, None], dtype=polars.Float64
-            ),
-            "G(firm, time, exposure)[loading:2]": polars.Series(
+            "G(firm, exposure, time)[loading:1]": polars.Series(
                 [2.0, 2.5, None], dtype=polars.Float64
+            ),
+            "G(firm, exposure, time)[loading:2]": polars.Series(
+                [4.0, 5.0, None], dtype=polars.Float64
             ),
         }
     )

@@ -440,11 +440,11 @@ mod tests {
             );
             assert_eq!(
                 effects[1].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(2.0), None, None],
+                [Some(0.5), None, None],
             );
             assert_eq!(
                 effects[2].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(0.5), None, None],
+                [Some(2.0), None, None],
             );
 
             let predicted = model.transform(&data.head(Some(0))).unwrap();
@@ -468,29 +468,31 @@ mod tests {
             assert_eq!(
                 selected.frame().unwrap().get_column_names(),
                 [
-                    "G(firm, time, exposure)[group]",
-                    "G(firm, time, exposure)[loading:1]",
-                    "G(firm, time, exposure)[loading:2]",
+                    "G(firm, exposure, time)[group]",
+                    "G(firm, exposure, time)[loading:1]",
+                    "G(firm, exposure, time)[loading:2]",
                 ],
             );
+            for query in [
+                "firm[[time]] + firm[[exposure]]",
+                "firm[[exposure]] + firm[[time]]",
+                "firm[[exposure, time]]",
+            ] {
+                let repeated = selected.select_terms(query, Role::FixedEffect).unwrap();
+                assert_eq!(repeated.frame().unwrap().shape(), (3, 3), "{query}");
+            }
             let repeated = selected
                 .select_terms("firm[[time]] + firm[[exposure]]", Role::FixedEffect)
                 .unwrap();
-            assert_eq!(repeated.frame().unwrap().shape(), (3, 3));
             assert_eq!(
-                repeated.frame().unwrap()[2]
+                repeated.frame().unwrap()[1]
                     .f64()
                     .unwrap()
                     .iter()
                     .collect::<Vec<_>>(),
                 [Some(0.5), Some(1.0), Some(1.5)],
             );
-            for query in [
-                "firm[[time]]",
-                "firm[[exposure]]",
-                "firm[[exposure, time]]",
-                "firm[time, exposure]",
-            ] {
+            for query in ["firm[[time]]", "firm[[exposure]]", "firm[time, exposure]"] {
                 assert!(
                     matches!(
                         selected.select_terms(query, Role::FixedEffect),
@@ -515,11 +517,11 @@ mod tests {
             );
             assert_eq!(
                 frame[1].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(40.0), Some(50.0)],
+                [Some(2.0), Some(2.5)],
             );
             assert_eq!(
                 frame[2].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(2.0), Some(2.5)],
+                [Some(40.0), Some(50.0)],
             );
         }
 
@@ -562,19 +564,19 @@ mod tests {
                 (
                     &model,
                     vec![Some(0), Some(1), Some(2)],
-                    vec![vec![0.0, 4_f64.ln(), 9_f64.ln()], vec![0.5, 1.0, 1.5]],
+                    vec![vec![0.5, 1.0, 1.5], vec![0.0, 4_f64.ln(), 9_f64.ln()]],
                 ),
                 (
                     &predicted,
                     vec![Some(2), None],
-                    vec![vec![16_f64.ln(), 25_f64.ln()], vec![2.0, 2.5]],
+                    vec![vec![2.0, 2.5], vec![16_f64.ln(), 25_f64.ln()]],
                 ),
             ] {
                 let [term] = model.terms(Role::FixedEffect) else {
                     panic!("expected one grouped term");
                 };
                 let effect = term.as_fixed_effect().unwrap();
-                assert_eq!(effect.render(), "firm:year[log(time), exposure]");
+                assert_eq!(effect.render(), "firm:year[exposure, log(time)]");
                 assert!(effect.intercept());
                 assert_eq!(
                     effect.codes().u32().unwrap().iter().collect::<Vec<_>>(),
@@ -645,7 +647,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                predicted.expression(Role::FixedEffect).unwrap().frame()[1]
+                predicted.expression(Role::FixedEffect).unwrap().frame()[2]
                     .f64()
                     .unwrap()
                     .iter()
