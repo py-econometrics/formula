@@ -1767,14 +1767,13 @@ fn float_validity(column: &Column, infinite: bool) -> PolarsResult<Bitmap> {
         .values()
         .clone();
     // TODO: Use Polars' `is_finite` once a release includes https://github.com/pola-rs/polars/pull/31168
-    let is_valid = |value: &f64| {
-        if infinite {
-            !value.is_nan()
-        } else {
-            value.is_finite()
-        }
+    // Branch outside the loop, so that each loop vectorizes
+    let valid = if infinite {
+        Bitmap::from_trusted_len_iter(values.iter().map(|value| !value.is_nan()))
+    } else {
+        Bitmap::from_trusted_len_iter(values.iter().map(|value| value.is_finite()))
     };
-    Ok(Bitmap::from_trusted_len_iter(values.iter().map(is_valid)))
+    Ok(valid)
 }
 
 fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFactor>, ModelError> {
