@@ -109,10 +109,10 @@ impl<'a> Variables<'a> {
     fn absorbed(&self, effect: &FixedEffect) -> Absorbed {
         Absorbed {
             variables: positions(&self.categorical, |variable| {
-                variable.input.is_determined_by(&effect.group)
+                variable.input.is_determined_by(effect.group)
             }),
             unknowns: positions(&self.opaque, |(factor, _)| {
-                factor.is_determined_by(&effect.group)
+                factor.is_determined_by(effect.group)
             }),
             intercept: effect.intercept,
             loadings: positions(&self.opaque, |(factor, _)| {

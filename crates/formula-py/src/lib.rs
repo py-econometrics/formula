@@ -44,6 +44,15 @@ struct Formula {
     inner: formula::Formula,
 }
 
+impl Formula {
+    fn fixed_effect_terms(&self) -> impl Iterator<Item = FixedEffect> {
+        self.inner
+            .terms(formula::Role::FixedEffect)
+            .iter()
+            .filter_map(FixedEffect::new)
+    }
+}
+
 #[pymethods]
 impl Formula {
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -66,20 +75,12 @@ impl Formula {
 
     #[getter]
     fn fixed_effects<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        PyTuple::new(
-            py,
-            self.inner
-                .fixed_effects()
-                .map(|inner| FixedEffect { inner })
-                .collect::<Vec<_>>(),
-        )
+        PyTuple::new(py, self.fixed_effect_terms().collect::<Vec<_>>())
     }
 
     fn fixed_effect(&self, name: &str) -> PyResult<FixedEffect> {
-        self.inner
-            .fixed_effects()
-            .find(|effect| effect.render() == name)
-            .map(|inner| FixedEffect { inner })
+        self.fixed_effect_terms()
+            .find(|effect| effect.effect().render() == name)
             .ok_or_else(|| PyKeyError::new_err(name.to_owned()))
     }
 }
@@ -540,9 +541,7 @@ impl Term {
 
     #[getter]
     fn fixed_effect(&self) -> Option<FixedEffect> {
-        self.inner
-            .as_fixed_effect()
-            .map(|inner| FixedEffect { inner })
+        FixedEffect::new(&self.inner)
     }
 }
 
@@ -615,28 +614,42 @@ impl From<formula::FormulaColumn<'_>> for FormulaColumn {
 #[pyclass(frozen, skip_from_py_object, module = "formula")]
 #[derive(Clone, Debug)]
 struct FixedEffect {
-    inner: formula::FixedEffect,
+    term: formula::Term,
+}
+
+impl FixedEffect {
+    fn new(term: &formula::Term) -> Option<Self> {
+        term.as_fixed_effect()
+            .is_some()
+            .then(|| Self { term: term.clone() })
+    }
+
+    fn effect(&self) -> formula::FixedEffect<'_> {
+        self.term
+            .as_fixed_effect()
+            .expect("`new` only accepts fixed-effect terms")
+    }
 }
 
 #[pymethods]
 impl FixedEffect {
     fn __repr__(&self) -> String {
-        self.inner.render()
+        self.effect().render()
     }
 
     #[getter]
     fn group<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        factors_to_python(py, self.inner.group())
+        factors_to_python(py, self.effect().group())
     }
 
     #[getter]
     fn loadings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        factors_to_python(py, self.inner.loadings())
+        factors_to_python(py, self.effect().loadings())
     }
 
     #[getter]
     fn intercept(&self) -> bool {
-        self.inner.intercept()
+        self.effect().intercept()
     }
 }
 
@@ -655,7 +668,7 @@ impl FittedFixedEffect {
     #[getter]
     fn effect(&self) -> FixedEffect {
         FixedEffect {
-            inner: self.inner.effect().clone(),
+            term: self.inner.term().clone(),
         }
     }
 

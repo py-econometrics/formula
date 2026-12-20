@@ -1421,6 +1421,16 @@ mod tests {
             for (source, expected) in [
                 ("firm[time, time]", "firm[time]"),
                 ("firm[time] + firm[time]", "firm[time]"),
+                ("firm + sector + firm[[time]]", "firm[time] + sector"),
+                ("firm[time] + firm[exposure]", "firm[time, exposure]"),
+                (
+                    "firm[[time]] + firm[[exposure, time]]",
+                    "firm[[time, exposure]]",
+                ),
+                (
+                    "firm:year[time] + sector + year:firm",
+                    "(firm:year)[time] + sector",
+                ),
                 ("firm[[time, exposure, time]]", "firm[[time, exposure]]"),
                 ("firm[time, exposure, time]", "firm[time, exposure]"),
                 ("firm:year[time] + sector", "(firm:year)[time] + sector"),
@@ -1445,13 +1455,11 @@ mod tests {
         #[test]
         fn normalization_preserves_first_occurrence_order_and_round_trips() {
             let specification =
-                parse("y ~ x | firm[[exposure, time, exposure]] + firm + firm[time]").unwrap();
+                parse("y ~ x | firm[[exposure, time, exposure]] + sector + firm + firm[time]")
+                    .unwrap();
             let formula = specification.iter().next().unwrap();
             let rendered = formula.to_string();
-            assert_eq!(
-                rendered,
-                "y ~ x - 1 | firm[[exposure, time]] + firm + firm[time]",
-            );
+            assert_eq!(rendered, "y ~ x - 1 | firm[exposure, time] + sector");
             assert_eq!(parse(&rendered).unwrap(), specification);
         }
 
