@@ -45,4 +45,4 @@ The library is inspired by the Python tradition of Wilkinson formulas and users 
 - Several features inspired by the formidable R library [`fixest`](https://github.com/lrberge/fixest)
     - [Fixed effect encoding](https://lrberge.github.io/fixest/articles/fixest_walkthrough.html), for example `y ~ x | category`
     - [Multiple estimation](https://lrberge.github.io/fixest/articles/multiple_estimations.html), for example `y ~ sw(x, category)`
-    - [Categorical interactions](https://lrberge.github.io/fixest/reference/i.html), for example `y ~ i(category, x, omit='a')`
+    - [Categorical interactions](https://lrberge.github.io/fixest/reference/i.html), for example `y ~ i(category, x, ref='a')`
