@@ -309,7 +309,7 @@ def test_varying_slope_provenance_survives_owner_deletion():
     assert effect.encoding.levels.columns == ["firm", "year"]
     assert effect.codes.to_list() == [0, 1, 2]
     assert effect.intercept is True
-    time, exposure = effect.loadings
+    exposure, time = effect.loadings
     assert time.to_list() == pytest.approx([0.0, math.log(2), math.log(3)])
     assert exposure.to_list() == [0.5, 1.0, 1.5]
 

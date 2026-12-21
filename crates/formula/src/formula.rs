@@ -477,8 +477,7 @@ impl PartialEq for Term {
 impl FromIterator<Arc<Factor>> for Term {
     fn from_iter<T: IntoIterator<Item = Arc<Factor>>>(factors: T) -> Self {
         let mut factors = collect_unique(factors);
-        // Sort categorical first and then lexicographically by rendered string
-        factors.sort_by_cached_key(|factor| (!factor.is_categorical(), factor.render()));
+        sort_factors(&mut factors);
         let kind = match factors.as_slice() {
             [] => TermKind::Intercept,
             [factor] => TermKind::Factor(Arc::clone(factor)),
@@ -489,6 +488,11 @@ impl FromIterator<Arc<Factor>> for Term {
         };
         Self { kind }
     }
+}
+
+/// Sorts `factors` categorical first and then lexicographically by rendered string
+fn sort_factors(factors: &mut [Arc<Factor>]) {
+    factors.sort_by_cached_key(|factor| (!factor.is_categorical(), factor.render()));
 }
 
 /// The unfitted interaction of two or more `factors`
@@ -530,7 +534,13 @@ impl From<Factor> for Term {
 impl Term {
     const INTERCEPT_COLUMN_NAME: &'static str = "1";
 
-    fn fixed_effect(group: Vec<Arc<Factor>>, loadings: Vec<Arc<Factor>>, intercept: bool) -> Self {
+    fn fixed_effect(
+        group: Vec<Arc<Factor>>,
+        mut loadings: Vec<Arc<Factor>>,
+        intercept: bool,
+    ) -> Self {
+        // Loadings are sorted like the factors of a term, so g[x, z] equals g[z, x]
+        sort_factors(&mut loadings);
         let group = Arc::new(Factor {
             kind: FactorKind::Call {
                 transform: Transform::F(Fit::Unfitted(IntegerEncodingDefinition)),
