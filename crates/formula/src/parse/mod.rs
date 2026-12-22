@@ -278,7 +278,26 @@ fn parse_loadings(cursor: &mut &str) -> ModalResult<(Arc<Factor>, Vec<Arc<Factor
 }
 
 fn parse_factor(cursor: &mut &str) -> ModalResult<Factor> {
-    alt((parse_transform_call, parse_column)).parse_next(cursor)
+    alt((parse_quoting_call, parse_transform_call, parse_column)).parse_next(cursor)
+}
+
+/// Parses Patsy's `Q('my var')`, which names the same column as the quoted name `my var`
+fn parse_quoting_call(cursor: &mut &str) -> ModalResult<Factor> {
+    preceded(
+        "Q(",
+        cut_err(delimited(
+            multispace0,
+            parse_string.context(StrContext::Expected(StrContextValue::Description(
+                "a quoted name",
+            ))),
+            (
+                multispace0,
+                ')'.context(StrContext::Expected(StrContextValue::CharLiteral(')'))),
+            ),
+        )),
+    )
+    .map(Factor::from)
+    .parse_next(cursor)
 }
 
 fn parse_column(cursor: &mut &str) -> ModalResult<Factor> {
@@ -2245,6 +2264,24 @@ mod tests {
                     .collect(),
             );
             assert_eq!(parse(source).unwrap(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn quoting_calls_name_columns() {
+        for (source, expected) in [
+            ("y ~ Q('my var') + Q( \"x\" )", "y ~ `my var` + x"),
+            ("y ~ log(Q('x:z')):Q('')", "y ~ log(`x:z`):``"),
+            ("Q('y') ~ Q | Q('my fe')[Q('x')]", "y ~ Q | `my fe`[x]"),
+        ] {
+            assert_eq!(parse(source).unwrap(), parse(expected).unwrap(), "{source}");
+        }
+        for (source, message) in [
+            ("y ~ Q(x)", "expected a quoted name"),
+            ("y ~ Q('x', 'z')", "expected `)`"),
+        ] {
+            let error = parse(source).unwrap_err().to_string();
+            assert!(error.contains(message), "{source}: {error}");
         }
     }
 
