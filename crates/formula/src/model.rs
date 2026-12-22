@@ -987,11 +987,11 @@ mod tests {
                 assert!(call.parameters().is_empty());
                 let inputs = call.inputs().collect::<Vec<_>>();
                 assert_eq!(inputs.len(), 2);
-                assert_eq!(inputs[0].column(), Some("x"));
-                assert!(inputs[0].literal().is_none());
+                assert!(inputs[0].column().is_none());
+                assert_eq!(inputs[0].literal(), Some(&expected));
                 assert!(inputs[0].call().is_none());
-                assert!(inputs[1].column().is_none());
-                assert_eq!(inputs[1].literal(), Some(&expected));
+                assert_eq!(inputs[1].column(), Some("x"));
+                assert!(inputs[1].literal().is_none());
                 assert!(inputs[1].call().is_none());
             }
         }

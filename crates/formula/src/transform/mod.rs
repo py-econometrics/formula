@@ -178,6 +178,16 @@ pub(crate) trait TransformDefinition {
 
     fn argument_count(&self) -> ArgumentCount;
 
+    /// Whether `f(x, z, w)` is `f(f(x, z), w)`
+    fn associates_left(&self) -> bool {
+        false
+    }
+
+    /// Whether `f(x, z)` is `f(z, x)`
+    fn commutes(&self) -> bool {
+        false
+    }
+
     fn deduplicate_inputs(&self) -> bool {
         false
     }
@@ -210,6 +220,14 @@ impl Transform {
 
     pub(crate) fn argument_count(&self) -> ArgumentCount {
         self.definition().argument_count()
+    }
+
+    pub(crate) fn associates_left(&self) -> bool {
+        self.definition().associates_left()
+    }
+
+    pub(crate) fn commutes(&self) -> bool {
+        self.definition().commutes()
     }
 
     pub(crate) fn parameters(&self) -> BTreeMap<&'static str, ParameterValue> {

@@ -318,7 +318,7 @@ mod tests {
             ("y ~ x*C(a) | a[[x]]", &["1", "C(a)[`q`]", "C(a)[`r`]"]),
             // `t` is both a numeric column and the group of a fixed effect
             ("y ~ t + C(t) | t", &[]),
-            ("y ~ x:t + mul(x, t) | t", &["t:x", "mul(x, t)"]),
+            ("y ~ x:t + mul(x, t) | t", &["t:x", "mul(t, x)"]),
             ("y ~ C(a):t | a:t", &[]),
             ("y ~ C(a):t | a + t", &["C(a)[`q`]:t", "C(a)[`r`]:t"]),
             // Transforms of only the group's factors are functions of the group
