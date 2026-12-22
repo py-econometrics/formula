@@ -257,7 +257,7 @@ fn parse_argument_boundary(cursor: &mut &str) -> ModalResult<()> {
 fn parse_loadings(cursor: &mut &str) -> ModalResult<(Arc<Factor>, Vec<Arc<Factor>>)> {
     multispace0.parse_next(cursor)?;
 
-    let first = cut_err(parse_transform_argument_positional.context(StrContext::Label("loading")))
+    let first = cut_err(parse_arithmetic.context(StrContext::Label("loading")))
         .map(Arc::new)
         .parse_next(cursor)?;
 
@@ -265,8 +265,7 @@ fn parse_loadings(cursor: &mut &str) -> ModalResult<(Arc<Factor>, Vec<Arc<Factor
         0..,
         preceded(
             (multispace0, ',', multispace0),
-            cut_err(parse_transform_argument_positional.context(StrContext::Label("loading")))
-                .map(Arc::new),
+            cut_err(parse_arithmetic.context(StrContext::Label("loading"))).map(Arc::new),
         ),
     )
     .parse_next(cursor)?;
@@ -278,8 +277,7 @@ fn parse_loadings(cursor: &mut &str) -> ModalResult<(Arc<Factor>, Vec<Arc<Factor
 
 fn parse_factor(cursor: &mut &str) -> ModalResult<Factor> {
     // A number alone is not a factor
-    let arithmetic =
-        || parse_transform_argument_positional.verify(|factor| factor.literal().is_none());
+    let arithmetic = || parse_arithmetic.verify(|factor| factor.literal().is_none());
     alt((
         // `I(x + z)` and `{x + z}` mark arithmetic outside of an argument
         delimited("I(", cut_err(arithmetic()), cut_err(')')),
@@ -350,8 +348,7 @@ fn parse_transform_arguments(cursor: &mut &str) -> ModalResult<Vec<TransformCall
 fn parse_transform_argument(cursor: &mut &str) -> ModalResult<TransformCallArgument> {
     alt((
         parse_transform_argument_keyword,
-        parse_transform_argument_positional
-            .map(|factor| TransformCallArgument::Positional(Arc::new(factor))),
+        parse_arithmetic.map(|factor| TransformCallArgument::Positional(Arc::new(factor))),
         fail.context(StrContext::Expected(StrContextValue::Description(
             "a transform argument",
         ))),
@@ -360,27 +357,30 @@ fn parse_transform_argument(cursor: &mut &str) -> ModalResult<TransformCallArgum
 }
 
 /// Parses a positional argument, in which `x + z` stands for `add(x, z)`
-fn parse_transform_argument_positional(cursor: &mut &str) -> ModalResult<Factor> {
+fn parse_arithmetic(cursor: &mut &str) -> ModalResult<Factor> {
     let operand = alt((
         // The sign is an operator, so that `-2^x` is `-(2^x)`
         preceded(not('-'), parse_literal_number).map(literal),
         parse_factor,
-        delimited('(', parse_transform_argument_positional, ')'),
+        delimited('(', parse_arithmetic, ')'),
     ));
     expression(delimited(multispace0, operand, multispace0))
-        .prefix(preceded(multispace0, '-').value(Prefix(
-            NEGATION_PRECEDENCE,
-            |_: &mut _, operand: Factor| {
-                Ok(match operand.literal().map(Scalar::as_any_value) {
-                    Some(AnyValue::Int64(value)) => literal(Scalar::from(-value)),
-                    Some(AnyValue::Float64(value)) => literal(Scalar::from(-value)),
-                    _ => {
-                        let minus_one = literal(Scalar::from(-1_i64));
-                        arithmetic(ExpressionTransform::MUL, minus_one, operand)
-                    }
-                })
-            },
-        )))
+        .prefix(
+            preceded(multispace0, '-')
+                .value(Prefix(NEGATION_PRECEDENCE, |_: &mut _, operand: Factor| {
+                    Ok(match operand.literal().map(Scalar::as_any_value) {
+                        Some(AnyValue::Int64(value)) => literal(Scalar::from(-value)),
+                        Some(AnyValue::Float64(value)) => literal(Scalar::from(-value)),
+                        _ => {
+                            let minus_one = literal(Scalar::from(-1_i64));
+                            arithmetic(ExpressionTransform::MUL, minus_one, operand)
+                        }
+                    })
+                }))
+                .context(StrContext::Expected(StrContextValue::Description(
+                    "an arithmetic expression",
+                ))),
+        )
         .infix(alt((
             '+'.value(Left(SUM_PRECEDENCE, |_: &mut _, left, right| {
                 Ok(arithmetic(ExpressionTransform::ADD, left, right))
@@ -2249,7 +2249,7 @@ mod tests {
             ("1.2E-3", Scalar::from(0.0012_f64)),
         ] {
             assert_eq!(
-                parse_transform_argument_positional.parse(source).unwrap(),
+                parse_arithmetic.parse(source).unwrap(),
                 Factor {
                     kind: FactorKind::Literal(value)
                 },
@@ -2289,14 +2289,8 @@ mod tests {
 
     #[test]
     fn positional_numbers_remain_distinct_from_columns_and_intercepts() {
-        assert_eq!(
-            parse_transform_argument_positional.parse("`2`").unwrap(),
-            Factor::from("2"),
-        );
-        assert_eq!(
-            parse_transform_argument_positional.parse("2x").unwrap(),
-            Factor::from("2x"),
-        );
+        assert_eq!(parse_arithmetic.parse("`2`").unwrap(), Factor::from("2"),);
+        assert_eq!(parse_arithmetic.parse("2x").unwrap(), Factor::from("2x"),);
         assert_ne!(
             parse_expression.parse("mul(x, 2)").unwrap(),
             parse_expression.parse("mul(x, `2`)").unwrap(),
