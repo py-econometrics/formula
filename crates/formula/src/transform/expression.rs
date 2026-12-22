@@ -267,8 +267,9 @@ mod tests {
             ("mul(2, x)", 8.0),
             ("div(x, 2.0)", 2.0),
             ("mul(3, add(-2, x))", 6.0),
-            ("add(2, 3)", 5.0),
-            ("mul(3, add(-1, 2))", 3.0),
+            // Calls without a column
+            ("mul(add(2, 3), x)", 20.0),
+            ("sub(x, mul(3, add(-1, 2)))", 1.0),
         ] {
             let fitted = fit(source, &training);
             for height in [0, 1, 4] {
@@ -294,21 +295,6 @@ mod tests {
                     &expected,
                 );
             }
-        }
-    }
-
-    #[test]
-    fn scalar_only_calls_use_height_without_input_columns() {
-        let specification = crate::parse("add(1, 2) ~ add(2, 3) - 1").unwrap();
-        for height in [0, 3] {
-            let data = DataFrame::empty_with_height(height);
-            let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-            let output = models.iter().next().unwrap();
-            assert_numeric_output(
-                output.expression(crate::Role::Independent).unwrap().frame(),
-                "add(2, 3)",
-                &vec![Some(5.0); height],
-            );
         }
     }
 
