@@ -35,6 +35,9 @@ const INTERACTION_PRECEDENCE: i64 = 30;
 const POWER_PRECEDENCE: i64 = 35;
 const PREFIX_PRECEDENCE: i64 = 40;
 
+/// The name of the argument `Treatment('a')`, which no keyword can have
+const TREATMENT: &str = "Treatment()";
+
 #[derive(Debug)]
 struct TransformCall {
     name: String,
@@ -340,6 +343,7 @@ fn parse_transform_arguments(cursor: &mut &str) -> ModalResult<Vec<TransformCall
 
 fn parse_transform_argument(cursor: &mut &str) -> ModalResult<TransformCallArgument> {
     alt((
+        parse_treatment_contrasts,
         parse_transform_argument_keyword,
         parse_transform_argument_positional
             .map(|factor| TransformCallArgument::Positional(Arc::new(factor))),
@@ -347,6 +351,41 @@ fn parse_transform_argument(cursor: &mut &str) -> ModalResult<TransformCallArgum
             "a transform argument",
         ))),
     ))
+    .parse_next(cursor)
+}
+
+/// Parses `Treatment('a')` and `contr.treatment('a')`, which Patsy and Formulaic write for `ref='a'`
+///
+/// Without a level, the reference level stays the first one.
+fn parse_treatment_contrasts(cursor: &mut &str) -> ModalResult<TransformCallArgument> {
+    let keyword = alt((
+        preceded(
+            "Treatment(",
+            opt((multispace0, "reference", multispace0, '=')),
+        ),
+        preceded(
+            "contr.treatment(",
+            opt((multispace0, "base", multispace0, '=')),
+        ),
+    ))
+    .parse_next(cursor)?;
+    // Only the call without a keyword can leave the level out
+    let level = |cursor: &mut &str| match keyword {
+        Some(_) => parse_scalar.map(Some).parse_next(cursor),
+        None => opt(parse_scalar).parse_next(cursor),
+    };
+    cut_err(delimited(
+        multispace0,
+        level,
+        (
+            multispace0,
+            ')'.context(StrContext::Expected(StrContextValue::CharLiteral(')'))),
+        ),
+    ))
+    .map(|level| TransformCallArgument::Keyword {
+        name: TREATMENT.to_owned(),
+        value: level.map_or(ParameterValue::List(Vec::new()), ParameterValue::Scalar),
+    })
     .parse_next(cursor)
 }
 
@@ -842,6 +881,9 @@ impl TryFrom<TransformCall> for Factor {
                 Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE))
             }
             "C" => {
+                if let Some(level @ ParameterValue::Scalar(_)) = keywords.remove(TREATMENT) {
+                    keywords.insert(CategoricalDefinition::REFERENCE_PARAMETER.into(), level)?;
+                }
                 let omit = keywords.remove(CategoricalDefinition::OMIT_PARAMETER);
                 let keep = keywords.remove(CategoricalDefinition::KEEP_PARAMETER);
                 let bins = keywords.remove(CategoricalDefinition::BIN_PARAMETER);
@@ -1260,6 +1302,37 @@ mod tests {
                 error.contains("`omit`, `keep` and `ref` are mutually exclusive"),
                 "{source}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn treatment_contrasts_name_the_reference_level() {
+        for source in [
+            "y ~ C(x, Treatment('b'))",
+            "y ~ C(x, Treatment( reference = 'b' ))",
+            "y ~ C(x, contr.treatment('b'))",
+            "y ~ C(x, contr.treatment(base='b'))",
+        ] {
+            let formulas = parse(source).unwrap();
+            assert_eq!(formulas, parse("y ~ C(x, ref='b')").unwrap(), "{source}");
+        }
+        for source in ["y ~ C(x, Treatment())", "y ~ C(x, contr.treatment( ))"] {
+            assert_eq!(
+                parse(source).unwrap(),
+                parse("y ~ C(x)").unwrap(),
+                "{source}"
+            );
+        }
+        for (source, message) in [
+            ("y ~ C(x, Treatment('a'), ref='b')", "duplicate keyword"),
+            ("y ~ C(x, Treatment='a')", "Treatment"),
+            ("y ~ C(x, Treatment(base='a'))", "invalid"),
+            ("y ~ C(x, Treatment(reference=))", "scalar value"),
+            ("y ~ C(x, contr.treatment( base = ))", "scalar value"),
+            ("y ~ log(x, Treatment('a'))", "Treatment"),
+        ] {
+            let error = parse(source).unwrap_err().to_string();
+            assert!(error.contains(message), "{source}: {error}");
         }
     }
 
