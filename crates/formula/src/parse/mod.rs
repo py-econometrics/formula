@@ -33,9 +33,8 @@ const PRODUCT_PRECEDENCE: i64 = 20;
 const ANNOTATION_PRECEDENCE: i64 = 25;
 const INTERACTION_PRECEDENCE: i64 = 30;
 const POWER_PRECEDENCE: i64 = 35;
-const PREFIX_PRECEDENCE: i64 = 40;
-// In arithmetic, `-x^2` is `-(x^2)`
-const NEGATION_PRECEDENCE: i64 = 30;
+// `-x^2` is `-(x^2)` and `-a:b` is `-(a:b)`, but `-x*z` is `(-x)*z`
+const PREFIX_PRECEDENCE: i64 = 30;
 
 #[derive(Debug)]
 struct TransformCall {
@@ -367,7 +366,7 @@ fn parse_arithmetic(cursor: &mut &str) -> ModalResult<Factor> {
     expression(delimited(multispace0, operand, multispace0))
         .prefix(
             preceded(multispace0, '-')
-                .value(Prefix(NEGATION_PRECEDENCE, |_: &mut _, operand: Factor| {
+                .value(Prefix(PREFIX_PRECEDENCE, |_: &mut _, operand: Factor| {
                     Ok(match operand.literal().map(Scalar::as_any_value) {
                         Some(AnyValue::Int64(value)) => literal(Scalar::from(-value)),
                         Some(AnyValue::Float64(value)) => literal(Scalar::from(-value)),
@@ -2993,6 +2992,21 @@ mod tests {
             ("y ~ -1x", "y ~ 1 - 1x"),
         ] {
             assert_eq!(parse(source).unwrap(), parse(explicit).unwrap(), "{source}");
+        }
+    }
+
+    #[test]
+    fn unary_minus_removes_interactions_and_powers() {
+        for (source, equivalent) in [
+            ("y ~ a*b + -a:b", "y ~ a + b"),
+            ("y ~ x + z + -x^2", "y ~ z"),
+            ("y ~ (a + b + c)^2 + -(a + b)^2", "y ~ c + a:c + b:c"),
+        ] {
+            assert_eq!(
+                parse(source).unwrap(),
+                parse(equivalent).unwrap(),
+                "{source}"
+            );
         }
     }
 
