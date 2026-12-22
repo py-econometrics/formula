@@ -311,6 +311,10 @@ impl Factor {
         Some((arguments.first()?, categorical.state()?))
     }
 
+    fn is_constant(&self) -> bool {
+        self.is_determined_by(&[])
+    }
+
     pub(crate) fn is_determined_by(&self, factors: &[Arc<Factor>]) -> bool {
         factors.iter().any(|factor| factor.as_ref() == self)
             || match &self.kind {
@@ -693,6 +697,10 @@ impl Term {
     fn validate(&self) -> Result<(), ValidationError> {
         for factor in self.factors() {
             factor.validate()?;
+            // A constant would duplicate the intercept
+            if factor.is_constant() {
+                return Err(ValidationError::ConstantFactor(factor.render()));
+            }
         }
         Ok(())
     }
@@ -1171,6 +1179,7 @@ pub enum ValidationError {
         actual: usize,
     },
     InvalidTransformComposition,
+    ConstantFactor(String),
     /// A term that occurs in two roles of one formula
     DuplicateTerm {
         term: String,
@@ -1984,6 +1993,9 @@ impl std::fmt::Display for ValidationError {
             }
             Self::InvalidTransformComposition => {
                 f.write_str("an expanding transform cannot be used as a transform argument")
+            }
+            Self::ConstantFactor(factor) => {
+                write!(f, "{factor} is constant, use the intercept `1` instead")
             }
             Self::DuplicateTerm {
                 term,
@@ -4032,6 +4044,40 @@ mod tests {
                 ModelError::Validation(ValidationError::InvalidArgumentCount { .. })
             ));
             assert_eq!(error.to_string(), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn the_intercept_is_the_only_constant() {
+        let data = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 5.0], "g" => ["a", "b"]).unwrap();
+        for (source, constant) in [
+            ("y ~ I(2) + x", "2"),
+            ("y ~ {0} + x", "0"),
+            ("y ~ I(2 + 3)", "add(2, 3)"),
+            ("y ~ add(2, 3)", "add(2, 3)"),
+            ("y ~ x:log(2)", "log(2)"),
+            ("add(1, 2) ~ x", "add(1, 2)"),
+        ] {
+            let error = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank)
+                .err()
+                .unwrap();
+            assert!(matches!(
+                error,
+                ModelError::Validation(ValidationError::ConstantFactor(_))
+            ));
+            assert_eq!(
+                error.to_string(),
+                format!("{constant} is constant, use the intercept `1` instead"),
+                "{source}"
+            );
+        }
+        for source in ["y ~ 1", "y ~ 0 + x", "y ~ I(x + 2)", "y ~ x | g[[2]]"] {
+            let fitted = crate::parse(source)
+                .unwrap()
+                .fit(&data, ColumnSelection::FullRank);
+            assert!(fitted.is_ok(), "{source}");
         }
     }
 

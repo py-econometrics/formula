@@ -236,7 +236,6 @@ fn has_float_marker(token: &str) -> bool {
 fn parse_literal_number(cursor: &mut &str) -> ModalResult<Scalar> {
     terminated(
         float::<_, f64, ErrMode<ContextError>>.with_taken(),
-        // `2nd` is a name
         not(one_of(is_identifier_character)),
     )
     .verify_map(|(value, token): (f64, &str)| {
@@ -275,16 +274,13 @@ fn parse_loadings(cursor: &mut &str) -> ModalResult<(Arc<Factor>, Vec<Arc<Factor
 }
 
 fn parse_factor(cursor: &mut &str) -> ModalResult<Factor> {
-    // A number alone is not a factor
-    let arithmetic = || parse_arithmetic.verify(|factor| factor.literal().is_none());
-    alt((
-        // `I(x + z)` and `{x + z}` mark arithmetic outside of an argument
-        delimited("I(", cut_err(arithmetic()), cut_err(')')),
-        delimited('{', cut_err(arithmetic()), cut_err('}')),
-        parse_transform_call,
-        parse_column,
-    ))
-    .parse_next(cursor)
+    alt((parse_marked_arithmetic, parse_transform_call, parse_column)).parse_next(cursor)
+}
+
+/// Parses arithmetic expressions, e.g. `I(x + z)` or `{x*z}`
+fn parse_marked_arithmetic(cursor: &mut &str) -> ModalResult<Factor> {
+    let close = alt(("I(".value(')'), '{'.value('}'))).parse_next(cursor)?;
+    cut_err(terminated(parse_arithmetic, close)).parse_next(cursor)
 }
 
 fn parse_column(cursor: &mut &str) -> ModalResult<Factor> {
@@ -1285,8 +1281,6 @@ mod tests {
             "y ~ log(x:z)",
             "y ~ I()",
             "y ~ I(x, z)",
-            "y ~ I(2)*x",
-            "y ~ {0}",
             "y ~ {x + z",
         ] {
             assert!(parse(source).is_err(), "{source}");
