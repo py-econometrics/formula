@@ -196,7 +196,7 @@ def test_literal_transform_inputs_preserve_python_types(data, literal, expected)
     assert call.name == "add"
     assert call.parameters == {}
     assert len(call.inputs) == 2
-    variable, constant = call.inputs
+    constant, variable = call.inputs
     assert variable.column == "x"
     assert variable.literal is None
     assert variable.call is None

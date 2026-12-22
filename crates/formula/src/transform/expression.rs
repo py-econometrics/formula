@@ -3,7 +3,38 @@ use super::{ArgumentCount, TransformDefinition, TransformError};
 use polars::error::PolarsError;
 use polars::prelude::{DataFrame, DataType, Expr, Field, IntoLazy, col, lit};
 
-type ExpressionBuilder = fn(&[Expr]) -> Result<Expr, TransformError>;
+#[derive(Clone, Copy, Debug)]
+enum ExpressionBuilder {
+    Unary(fn(Expr) -> Expr),
+    Binary(fn(Expr, Expr) -> Expr),
+    /// A binary operation applied from the left to two or more arguments
+    LeftAssociative(fn(Expr, Expr) -> Expr),
+    /// A left-associative operation whose arguments may be reordered and regrouped
+    Commutative(fn(Expr, Expr) -> Expr),
+}
+
+impl ExpressionBuilder {
+    fn argument_count(self) -> ArgumentCount {
+        match self {
+            Self::Unary(_) => ArgumentCount::Exactly(1),
+            Self::Binary(_) => ArgumentCount::Exactly(2),
+            // Nested calls are flattened, so there is no upper limit
+            Self::LeftAssociative(_) | Self::Commutative(_) => ArgumentCount::AtLeast(2),
+        }
+    }
+
+    /// Builds the output from as many `inputs` as [`Self::argument_count`] accepts
+    fn build(self, inputs: &[Expr]) -> Expr {
+        let first = inputs[0].clone();
+        match self {
+            Self::Unary(operation) => operation(first),
+            Self::Binary(operation) => operation(first, inputs[1].clone()),
+            Self::LeftAssociative(operation) | Self::Commutative(operation) => {
+                inputs[1..].iter().cloned().fold(first, operation)
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 enum InputPolicy {
@@ -34,7 +65,6 @@ impl InputPolicy {
 #[derive(Clone, Debug)]
 pub(crate) struct ExpressionTransform {
     name: &'static str,
-    argument_count: ArgumentCount,
     input_policy: InputPolicy,
     build: ExpressionBuilder,
 }
@@ -51,7 +81,18 @@ impl TransformDefinition for ExpressionTransform {
     }
 
     fn argument_count(&self) -> ArgumentCount {
-        self.argument_count
+        self.build.argument_count()
+    }
+
+    fn associates_left(&self) -> bool {
+        matches!(
+            self.build,
+            ExpressionBuilder::LeftAssociative(_) | ExpressionBuilder::Commutative(_)
+        )
+    }
+
+    fn commutes(&self) -> bool {
+        matches!(self.build, ExpressionBuilder::Commutative(_))
     }
 
     fn name(&self) -> &'static str {
@@ -62,84 +103,56 @@ impl TransformDefinition for ExpressionTransform {
 impl ExpressionTransform {
     pub(crate) const LOG: Self = Self {
         name: "log",
-        argument_count: ArgumentCount::Exactly(1),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| Ok(inputs[0].clone().log(lit(std::f64::consts::E))),
+        build: ExpressionBuilder::Unary(|x| x.log(lit(std::f64::consts::E))),
     };
 
     pub(crate) const EXP: Self = Self {
         name: "exp",
-        argument_count: ArgumentCount::Exactly(1),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| Ok(inputs[0].clone().exp()),
+        build: ExpressionBuilder::Unary(Expr::exp),
     };
 
     pub(crate) const SQRT: Self = Self {
         name: "sqrt",
-        argument_count: ArgumentCount::Exactly(1),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| Ok(inputs[0].clone().sqrt()),
+        build: ExpressionBuilder::Unary(Expr::sqrt),
     };
 
     pub(crate) const ADD: Self = Self {
         name: "add",
-        argument_count: ArgumentCount::AtLeast(2),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| {
-            Ok(inputs[1..]
-                .iter()
-                .fold(inputs[0].clone(), |sum, input| sum + input.clone()))
-        },
+        build: ExpressionBuilder::Commutative(|x, z| x + z),
     };
 
     pub(crate) const SUB: Self = Self {
         name: "sub",
-        argument_count: ArgumentCount::AtLeast(2),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| {
-            Ok(inputs[1..]
-                .iter()
-                .fold(inputs[0].clone(), |difference, input| {
-                    difference - input.clone()
-                }))
-        },
+        build: ExpressionBuilder::LeftAssociative(|x, z| x - z),
     };
 
     pub(crate) const MUL: Self = Self {
         name: "mul",
-        argument_count: ArgumentCount::AtLeast(2),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| {
-            Ok(inputs[1..]
-                .iter()
-                .fold(inputs[0].clone(), |product, input| product * input.clone()))
-        },
+        build: ExpressionBuilder::Commutative(|x, z| x * z),
     };
 
     pub(crate) const DIV: Self = Self {
         name: "div",
-        argument_count: ArgumentCount::AtLeast(2),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| {
-            Ok(inputs[1..]
-                .iter()
-                .fold(inputs[0].clone(), |quotient, input| {
-                    quotient / input.clone()
-                }))
-        },
+        build: ExpressionBuilder::LeftAssociative(|x, z| x / z),
     };
 
     pub(crate) const POW: Self = Self {
         name: "pow",
-        argument_count: ArgumentCount::Exactly(2),
         input_policy: InputPolicy::NumericFloat64,
-        build: |inputs| Ok(inputs[0].clone().pow(inputs[1].clone())),
+        build: ExpressionBuilder::Binary(|x, z| x.pow(z)),
     };
 
     fn validate_inputs(&self, inputs: &PreparedInput) -> Result<(), TransformError> {
-        if !self.argument_count.accepts(inputs.fields.len()) {
+        if !self.argument_count().accepts(inputs.fields.len()) {
             return Err(TransformError::InputCountMismatch {
-                expected: self.argument_count,
+                expected: self.argument_count(),
                 actual: inputs.fields.len(),
             });
         }
@@ -158,7 +171,7 @@ impl ExpressionTransform {
             .iter()
             .map(|column| self.input_policy.prepare(col(column.name().clone())))
             .collect::<Vec<_>>();
-        let expression = (self.build)(&expressions)?.alias(output_column_name(0));
+        let expression = self.build.build(&expressions).alias(output_column_name(0));
         let output = frame.lazy().select([expression]).collect()?;
         if output.shape() != (height, 1) {
             return Err(PolarsError::ShapeMismatch(
@@ -232,11 +245,11 @@ mod tests {
     fn numeric_arguments_broadcast_and_preserve_nulls() {
         let data = polars::df!("x" => [Some(6.0), None, Some(-3.0)]).unwrap();
         for (source, expected) in [
-            ("mul(x, 2)", [Some(12.0), None, Some(-6.0)]),
             ("mul(2, x)", [Some(12.0), None, Some(-6.0)]),
             ("div(x, 2.0)", [Some(3.0), None, Some(-1.5)]),
-            ("add(x, -2)", [Some(4.0), None, Some(-5.0)]),
-            ("mul(add(x, -2), 3)", [Some(12.0), None, Some(-15.0)]),
+            ("div(2.0, x)", [Some(1.0 / 3.0), None, Some(-2.0 / 3.0)]),
+            ("add(-2, x)", [Some(4.0), None, Some(-5.0)]),
+            ("mul(3, add(-2, x))", [Some(12.0), None, Some(-15.0)]),
         ] {
             let output = fit(source, &data);
             assert_numeric_output(
@@ -251,11 +264,11 @@ mod tests {
     fn numeric_arguments_use_current_input_height_including_empty_input() {
         let training = polars::df!("x" => [1.0, 2.0]).unwrap();
         for (source, expected_value) in [
-            ("mul(x, 2)", 8.0),
+            ("mul(2, x)", 8.0),
             ("div(x, 2.0)", 2.0),
-            ("mul(add(x, -2), 3)", 6.0),
+            ("mul(3, add(-2, x))", 6.0),
             ("add(2, 3)", 5.0),
-            ("mul(add(2, -1), 3)", 3.0),
+            ("mul(3, add(-1, 2))", 3.0),
         ] {
             let fitted = fit(source, &training);
             for height in [0, 1, 4] {
@@ -303,8 +316,8 @@ mod tests {
     fn numeric_arguments_do_not_read_numeric_named_columns() {
         let data = polars::df!("x" => [3.0, 4.0], "2" => [10.0, 20.0]).unwrap();
         for (source, expected) in [
-            ("mul(x, 2)", [Some(6.0), Some(8.0)]),
-            ("mul(x, `2`)", [Some(30.0), Some(80.0)]),
+            ("mul(2, x)", [Some(6.0), Some(8.0)]),
+            ("mul(`2`, x)", [Some(30.0), Some(80.0)]),
         ] {
             let output = fit(source, &data);
             assert_numeric_output(
@@ -345,7 +358,7 @@ mod tests {
         let output = fit("add(x, y, x)", &data);
         assert_numeric_output(
             output.expression(crate::Role::Independent).unwrap().frame(),
-            "add(x, y, x)",
+            "add(x, x, y)",
             &[Some(6.5), None],
         );
     }
@@ -420,7 +433,7 @@ mod tests {
     fn expression_rejects_output_with_wrong_row_count() {
         let transform = ExpressionTransform {
             name: "first",
-            build: |inputs| Ok(inputs[0].clone().first()),
+            build: ExpressionBuilder::Unary(Expr::first),
             ..ExpressionTransform::LOG
         };
         let inputs = prepare(&[Column::new("x".into(), [1.0, 2.0])]);

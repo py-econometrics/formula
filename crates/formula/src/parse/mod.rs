@@ -913,12 +913,7 @@ impl TryFrom<TransformCall> for Factor {
             _ => return Err(TransformCallError::UnknownTransform(call.name)),
         };
 
-        Ok(Self {
-            kind: FactorKind::Call {
-                transform,
-                arguments,
-            },
-        })
+        Ok(Self::from_call(transform, arguments))
     }
 }
 
@@ -1207,6 +1202,49 @@ mod tests {
         ] {
             assert!(parse(source).is_err(), "{source}");
         }
+    }
+
+    #[test]
+    fn arithmetic_has_one_canonical_form() {
+        for (canonical, sources) in [
+            (
+                "add(w, x, z)",
+                ["add(add(x, z), w)", "add(z, add(x, w))"].as_slice(),
+            ),
+            ("mul(w, x, z)", &["mul(mul(x, z), w)", "mul(z, mul(x, w))"]),
+            (
+                "add(a, b, x, z)",
+                &["add(add(x, z), add(a, b))", "add(add(b, a), add(z, x))"],
+            ),
+            ("add(1, mul(2, x))", &["add(mul(x, 2), 1)"]),
+            ("sub(x, z, w)", &["sub(sub(x, z), w)"]),
+            ("div(x, z, w)", &["div(div(x, z), w)"]),
+        ] {
+            for source in sources.iter().chain([&canonical]) {
+                let factor = parse_factor.parse(source).unwrap();
+                assert_eq!(factor.render(), canonical, "{source}");
+            }
+        }
+        for source in [
+            // Reordering or regrouping these gives a different result
+            "sub(z, x)",
+            "sub(x, sub(z, w))",
+            "div(z, x)",
+            "div(x, div(z, w))",
+            "pow(z, x)",
+            "pow(pow(x, z), w)",
+            // Only calls of the same transform are flattened
+            "add(mul(x, z), w)",
+            // An invalid number of arguments stays invalid
+            "add(add(x), z)",
+            "add(add(x, z))",
+        ] {
+            assert_eq!(parse_factor.parse(source).unwrap().render(), source);
+        }
+        assert_eq!(
+            parse("y ~ add(z, x) + add(x, z)").unwrap(),
+            parse("y ~ add(x, z)").unwrap()
+        );
     }
 
     #[test]
@@ -2107,18 +2145,18 @@ mod tests {
                 transform: Transform::Expression(ExpressionTransform::MUL),
                 arguments: vec![
                     Arc::new(Factor {
+                        kind: FactorKind::Literal(Scalar::from(3.0_f64)),
+                    }),
+                    Arc::new(Factor {
                         kind: FactorKind::Call {
                             transform: Transform::Expression(ExpressionTransform::ADD),
                             arguments: vec![
-                                Arc::new(Factor::from("x")),
                                 Arc::new(Factor {
                                     kind: FactorKind::Literal(Scalar::from(-2_i64)),
                                 }),
+                                Arc::new(Factor::from("x")),
                             ],
                         },
-                    }),
-                    Arc::new(Factor {
-                        kind: FactorKind::Literal(Scalar::from(3.0_f64)),
                     }),
                 ],
             },

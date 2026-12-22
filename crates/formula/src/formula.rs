@@ -228,6 +228,41 @@ impl From<&str> for Factor {
 }
 
 impl Factor {
+    /// Builds a call in its canonical form
+    pub(crate) fn from_call(transform: Transform, mut arguments: Vec<Arc<Factor>>) -> Self {
+        if !transform.argument_count().accepts(arguments.len()) {
+            // Flattening `add(add(x, z))` would hide that an argument is missing
+        } else if transform.commutes() {
+            arguments = arguments
+                .iter()
+                .flat_map(|argument| argument.flatten(&transform))
+                .cloned()
+                .collect();
+            sort_factors(&mut arguments);
+        } else if transform.associates_left() {
+            arguments = [arguments[0].flatten(&transform), &arguments[1..]].concat();
+        }
+        Self {
+            kind: FactorKind::Call {
+                transform,
+                arguments,
+            },
+        }
+    }
+
+    /// The arguments of a valid call of `transform`, or else the factor itself
+    fn flatten(self: &Arc<Self>, transform: &Transform) -> &[Arc<Self>] {
+        match self.call() {
+            Some(call)
+                if call.transform == transform
+                    && transform.argument_count().accepts(call.inputs.len()) =>
+            {
+                call.inputs
+            }
+            _ => std::slice::from_ref(self),
+        }
+    }
+
     pub fn column(&self) -> Option<&str> {
         match &self.kind {
             FactorKind::Variable(variable) => Some(variable.definition().name()),
@@ -3976,7 +4011,7 @@ mod tests {
             ),
             (
                 "y ~ log(add(x, 2), x)",
-                "log(add(x, 2), x): invalid argument count: expected exactly 1, received 2",
+                "log(add(2, x), x): invalid argument count: expected exactly 1, received 2",
             ),
             (
                 "y ~ C(x, x)",
