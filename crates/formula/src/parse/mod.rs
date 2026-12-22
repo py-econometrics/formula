@@ -408,12 +408,8 @@ fn literal(value: Scalar) -> Factor {
 }
 
 fn arithmetic(transform: ExpressionTransform, left: Factor, right: Factor) -> Factor {
-    Factor {
-        kind: FactorKind::Call {
-            transform: Transform::Expression(transform),
-            arguments: vec![Arc::new(left), Arc::new(right)],
-        },
-    }
+    let arguments = vec![Arc::new(left), Arc::new(right)];
+    Factor::from_call(Transform::Expression(transform), arguments)
 }
 
 fn parse_transform_argument_keyword(cursor: &mut &str) -> ModalResult<TransformCallArgument> {
@@ -1303,16 +1299,46 @@ mod tests {
         for (canonical, sources) in [
             (
                 "add(w, x, z)",
-                ["add(add(x, z), w)", "add(z, add(x, w))"].as_slice(),
+                [
+                    "add(add(x, z), w)",
+                    "add(z, add(x, w))",
+                    "I(x + z + w)",
+                    "I(x + (z + w))",
+                    "I(add(x, z) + w)",
+                ]
+                .as_slice(),
             ),
-            ("mul(w, x, z)", &["mul(mul(x, z), w)", "mul(z, mul(x, w))"]),
+            (
+                "mul(w, x, z)",
+                &[
+                    "mul(mul(x, z), w)",
+                    "mul(z, mul(x, w))",
+                    "I(x * z * w)",
+                    "I(x * (z * w))",
+                    "I(mul(x, z) * w)",
+                ],
+            ),
             (
                 "add(a, b, x, z)",
-                &["add(add(x, z), add(a, b))", "add(add(b, a), add(z, x))"],
+                &[
+                    "add(add(x, z), add(a, b))",
+                    "add(add(b, a), add(z, x))",
+                    "I((x + z) + (a + b))",
+                    "I((b + a) + (z + x))",
+                ],
             ),
-            ("add(1, mul(2, x))", &["add(mul(x, 2), 1)"]),
-            ("sub(x, z, w)", &["sub(sub(x, z), w)"]),
-            ("div(x, z, w)", &["div(div(x, z), w)"]),
+            (
+                "add(1, mul(2, x))",
+                &["add(mul(x, 2), 1)", "I(x*2 + 1)", "I(1 + 2*x)"],
+            ),
+            (
+                "sub(x, z, w)",
+                &["sub(sub(x, z), w)", "I(x - z - w)", "I(sub(x, z) - w)"],
+            ),
+            (
+                "div(x, z, w)",
+                &["div(div(x, z), w)", "I(x / z / w)", "I(div(x, z) / w)"],
+            ),
         ] {
             for source in sources.iter().chain([&canonical]) {
                 let factor = parse_factor.parse(source).unwrap();
@@ -1336,7 +1362,7 @@ mod tests {
             assert_eq!(parse_factor.parse(source).unwrap().render(), source);
         }
         assert_eq!(
-            parse("y ~ add(z, x) + add(x, z)").unwrap(),
+            parse("y ~ I(x + z) + I(z + x) + add(x, z)").unwrap(),
             parse("y ~ add(x, z)").unwrap()
         );
     }
