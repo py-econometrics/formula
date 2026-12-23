@@ -190,9 +190,10 @@ def test_is_valid_marks_rows_without_dropping_them():
     )
     models = formula.parse("y ~ sw(log(x), z)").fit(data)
 
-    assert models[0].is_valid().to_list() == [True, False, False]
-    assert models.is_valid().to_list() == [True, False, False]
-    assert models[1].frame().filter(models[1].is_valid()).height == 2
+    # `log(0)` in the first model also invalidates the row in the second one
+    for valid in (models[0].is_valid(), models[1].is_valid(), models.is_valid()):
+        assert valid.to_list() == [True, False, False]
+    assert models[1].frame().height == 3
     with pytest.raises(ValueError):
         models[0].children(formula.Role.Independent).is_valid()
 
@@ -590,7 +591,8 @@ def test_fixed_effect_data_tracks_prediction_rows(specification):
         else:
             (loading,) = effect.loadings
             assert loading.dtype == polars.Float64
-            assert loading.to_list() == data["x"].to_list()
+            # The group is unseen in the second row
+            assert loading.to_list() == [10.0, None, None][: data.height]
         assert_frame_equal(
             effect.encoding.levels, polars.DataFrame({"group": ["a", "b"]})
         )

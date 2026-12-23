@@ -1,7 +1,7 @@
 use crate::fit::FitError;
 use crate::formula::{
-    FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, parse_one,
-    transform_term_factors, valid_rows,
+    FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, column_validity,
+    parse_one, transform_term_factors,
 };
 use crate::parse::{ParseResult, parse_term};
 use crate::transform::TransformError;
@@ -260,7 +260,7 @@ fn validity<'a>(
                 );
                 Expr::Column(name).is_not_null()
             } else {
-                valid_rows(name, false)
+                column_validity(name, false)
             };
             (column.clone(), check)
         })
@@ -409,7 +409,7 @@ mod tests {
             );
             assert_eq!(
                 effects[1].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(40.0), Some(50.0), Some(60.0)],
+                [Some(40.0), Some(50.0), None],
             );
         }
 
@@ -517,11 +517,11 @@ mod tests {
             );
             assert_eq!(
                 frame[1].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(2.0), Some(2.5)],
+                [Some(2.0), None],
             );
             assert_eq!(
                 frame[2].f64().unwrap().iter().collect::<Vec<_>>(),
-                [Some(40.0), Some(50.0)],
+                [Some(40.0), None],
             );
         }
 
@@ -564,12 +564,15 @@ mod tests {
                 (
                     &model,
                     vec![Some(0), Some(1), Some(2)],
-                    vec![vec![0.5, 1.0, 1.5], vec![0.0, 4_f64.ln(), 9_f64.ln()]],
+                    vec![
+                        vec![Some(0.5), Some(1.0), Some(1.5)],
+                        vec![Some(0.0), Some(4_f64.ln()), Some(9_f64.ln())],
+                    ],
                 ),
                 (
                     &predicted,
                     vec![Some(2), None],
-                    vec![vec![2.0, 2.5], vec![16_f64.ln(), 25_f64.ln()]],
+                    vec![vec![Some(2.0), None], vec![Some(16_f64.ln()), None]],
                 ),
             ] {
                 let [term] = model.terms(Role::FixedEffect) else {
@@ -587,7 +590,9 @@ mod tests {
                 {
                     assert_eq!(actual.len(), expected.len());
                     for (actual, expected) in actual.f64().unwrap().iter().zip(expected) {
-                        assert!((actual.unwrap() - expected).abs() < 1e-12);
+                        assert_eq!(actual.is_some(), expected.is_some());
+                        let difference = actual.unwrap_or_default() - expected.unwrap_or_default();
+                        assert!(difference.abs() < 1e-12);
                     }
                 }
 
@@ -652,7 +657,7 @@ mod tests {
                     .unwrap()
                     .iter()
                     .collect::<Vec<_>>(),
-                [Some(16_f64.ln()), Some(25_f64.ln())],
+                [Some(16_f64.ln()), None],
             );
         }
 
@@ -661,7 +666,7 @@ mod tests {
             let data = polars::df!("y" => [1.0, 2.0], "firm" => ["a", "b"]).unwrap();
             let model = fit("y ~ 1 | firm[[2]]", &data);
             let selected = model.select_terms("firm[[2]]", Role::FixedEffect).unwrap();
-            let input = polars::df!("firm" => ["b", "a", "unseen"]).unwrap();
+            let input = polars::df!("firm" => ["b", "a", "b"]).unwrap();
             let predicted = selected.transform(&input).unwrap();
             assert_eq!(
                 predicted.frame().unwrap()[1]
@@ -1857,6 +1862,102 @@ mod tests {
                 assert_eq!(mask(model.is_valid().unwrap()), expected, "{source}");
                 let transformed = model.transform(&data).unwrap();
                 assert_eq!(mask(transformed.is_valid().unwrap()), expected, "{source}");
+            }
+        }
+
+        #[test]
+        fn terms_without_columns_invalidate_rows() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0, 4.0],
+                "x" => [1.0, 3.0, 2.0, 5.0],
+                "z" => [-2.0, 1.0, 2.0, 1.0],
+                "u" => [f64::MAX, 1.0, 2.0, 1.0],
+                "g" => ["a", "a", "b", "b"],
+                "k" => ["c"; 4],
+            )
+            .unwrap();
+            // The last term keeps no column, and it is not finite in the first row
+            for source in [
+                "y ~ x + log(z) | z",
+                "y ~ x + C(log(z)) | z",
+                "y ~ x + log(z):g | z:g",
+                "y ~ x + C(log(z)):u | z:u",
+                "y ~ x + poly(u, 2, raw=true) | u",
+                "y ~ x + C(k, omit='c'):log(z)",
+            ] {
+                let formulas = crate::parse(source).unwrap();
+                for selection in [ColumnSelection::FullRank, ColumnSelection::All] {
+                    let models = formulas.fit(&data, selection).unwrap();
+                    let model = models.iter().next().unwrap();
+                    if selection == ColumnSelection::FullRank {
+                        let terms = model.terms(Role::Independent);
+                        assert_eq!(terms.last().unwrap().columns().count(), 0, "{source}");
+                    }
+                    let expected = [false, true, true, true].map(Some);
+                    assert_eq!(mask(model.is_valid().unwrap()), expected, "{source}");
+                    let transformed = model.transform(&data.reverse()).unwrap();
+                    let expected = [true, true, true, false].map(Some);
+                    assert_eq!(mask(transformed.is_valid().unwrap()), expected, "{source}");
+                }
+            }
+        }
+
+        #[test]
+        fn models_share_the_rows_in_which_a_factor_is_not_finite() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "x" => [4.0, 5.0, 6.0],
+                "z" => [0.0, 1.0, 2.0],
+                "g" => ["a", "a", "b"],
+            )
+            .unwrap();
+            let expected = polars::df!(
+                "y" => [None, Some(2.0), Some(3.0)],
+                "1" => [1.0; 3],
+                "x" => [None, Some(5.0), Some(6.0)],
+            )
+            .unwrap();
+            for other in ["y ~ log(z)", "y ~ 1 | g[[log(z)]]"] {
+                let models = crate::parse_many(["y ~ x", other])
+                    .unwrap()
+                    .fit(&data, ColumnSelection::FullRank)
+                    .unwrap();
+                for models in [&models, &models.transform(&data).unwrap()] {
+                    let model = models.iter().next().unwrap();
+                    assert!(model.frame().unwrap().equals_missing(&expected), "{other}");
+                }
+            }
+        }
+
+        #[test]
+        fn models_share_the_rows_with_an_unseen_level() {
+            let training = polars::df!(
+                "y" => [1.0, 2.0, 3.0],
+                "x" => [4.0, 5.0, 6.0],
+                "g" => ["a", "a", "b"],
+            )
+            .unwrap();
+            let prediction = polars::df!(
+                "y" => [1.0, 2.0],
+                "x" => [4.0, 5.0],
+                "g" => ["b", "unseen"],
+            )
+            .unwrap();
+            let expected = polars::df!(
+                "y" => [Some(1.0), None],
+                "1" => [1.0; 2],
+                "x" => [Some(4.0), None],
+            )
+            .unwrap();
+            for other in ["y ~ C(g)", "y ~ 1 | g", "y ~ 1 | g[[x]]"] {
+                let models = crate::parse_many(["y ~ x", other])
+                    .unwrap()
+                    .fit(&training, ColumnSelection::FullRank)
+                    .unwrap()
+                    .transform(&prediction)
+                    .unwrap();
+                let model = models.iter().next().unwrap();
+                assert!(model.frame().unwrap().equals_missing(&expected), "{other}");
             }
         }
 
