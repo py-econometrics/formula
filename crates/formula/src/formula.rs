@@ -17,7 +17,7 @@ use polars::prelude::{
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
 use std::sync::Arc;
 use winnow::Parser;
@@ -1137,7 +1137,7 @@ impl Formulas {
             .flat_map(Formula::all_terms)
             .collect::<Vec<_>>();
 
-        let data = nullify_invalid_variable_rows(&terms, data)?;
+        let data = nullify_invalid_inputs(&terms, data)?;
         // Fit factors once across every formula
         let mut factors = fit_term_factors(&terms, &data)?;
 
@@ -1707,37 +1707,62 @@ pub(crate) fn transform_term_factors(
     terms: &[&Term],
     data: &DataFrame,
 ) -> Result<Vec<FittedFactor>, ModelError> {
-    let mut factors = transform_factors(&schedule_factors(terms, false), data)?;
-    let (_, valid_inputs) = valid_variable_rows(terms, data).map_err(TransformError::from)?;
+    let factors = transform_factors(&schedule_factors(terms, false), data)?;
+    let valid_inputs = input_columns(terms, data)
+        .and_then(|inputs| input_validity(terms, &inputs))
+        .map_err(TransformError::from)?;
+    let valid_factors = factor_validity(terms, &factors, false)?;
+    let validity = combine_validities_and(valid_inputs.as_ref(), valid_factors.as_ref());
+
+    Ok(nullify_factors(factors, validity))
+}
+
+fn factor_validity(
+    terms: &[&Term],
+    factors: &[FittedFactor],
+    fitting: bool,
+) -> Result<Option<Bitmap>, TransformError> {
+    let mut seen = HashSet::new();
+    let columns = terms
+        .iter()
+        .flat_map(|term| term.factors())
+        // `input_validity` checks the variables
+        .filter(|factor| !matches!(factor.kind, FactorKind::Variable(_)))
+        .map(|factor| &lookup_factor(factors, factor, fitting).output)
+        .filter(|output| output.codes().is_none())
+        .flat_map(|output| output.frame().into_columns())
+        .filter(|column| seen.insert(column.name().clone()))
+        .collect();
+    let valid_columns = frame_validity(&DataFrame::new_infer_height(columns)?, |_| false)?;
     let valid_codes = factors
         .iter()
         .filter_map(|factor| factor.output.codes())
         .filter_map(|codes| codes.codes().rechunk_validity());
-    let validity_mask = valid_inputs
+
+    Ok(valid_columns
         .into_iter()
         .chain(valid_codes)
-        .reduce(|left, right| &left & &right)
-        .filter(|valid| valid.unset_bits() > 0);
-    let Some(valid) = validity_mask else {
-        // If there's no validity mask, all rows are valid
-        return Ok(factors);
-    };
-    for factor in &mut factors {
-        factor.output.nullify_rows(&valid);
-    }
-
-    Ok(factors)
+        .reduce(|left, right| &left & &right))
 }
 
-pub(crate) fn nullify_invalid_variable_rows<'a>(
+fn nullify_factors(mut factors: Vec<FittedFactor>, validity: Option<Bitmap>) -> Vec<FittedFactor> {
+    if let Some(valid) = validity.filter(|valid| valid.unset_bits() > 0) {
+        for factor in &mut factors {
+            factor.output.nullify_rows(&valid);
+        }
+    }
+    factors
+}
+
+pub(crate) fn nullify_invalid_inputs<'a>(
     terms: &[&Term],
     data: &'a DataFrame,
 ) -> Result<Cow<'a, DataFrame>, TransformError> {
-    let (variables, validity_mask) = valid_variable_rows(terms, data)?;
-    let Some(valid) = validity_mask else {
+    let inputs = input_columns(terms, data)?;
+    let Some(valid) = input_validity(terms, &inputs)? else {
         return Ok(Cow::Borrowed(data));
     };
-    let columns = variables
+    let columns = inputs
         .columns()
         .iter()
         .map(|column| {
@@ -1749,39 +1774,46 @@ pub(crate) fn nullify_invalid_variable_rows<'a>(
     Ok(Cow::Owned(DataFrame::new(data.height(), columns)?))
 }
 
-fn valid_variable_rows(
-    terms: &[&Term],
-    data: &DataFrame,
-) -> PolarsResult<(DataFrame, Option<Bitmap>)> {
-    let scheduled = schedule_factors(terms, false);
-    let names = scheduled
+fn input_columns(terms: &[&Term], data: &DataFrame) -> PolarsResult<DataFrame> {
+    let names = schedule_factors(terms, false)
         .iter()
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
-    let variables = data.select(names)?;
+    data.select(names)
+}
+
+fn input_validity(terms: &[&Term], inputs: &DataFrame) -> PolarsResult<Option<Bitmap>> {
+    let scheduled = schedule_factors(terms, false);
     let arguments = scheduled
         .iter()
         .filter_map(|factor| factor.call())
         .filter(|call| !call.transform.reads_arguments_as_labels())
         .flat_map(|call| call.inputs);
-    // Variables whose values are numeric
+    // Inputs whose values are numeric
     let numeric = terms
         .iter()
         .filter_map(|term| term.source())
         .chain(arguments)
         .filter_map(|factor| factor.column())
         .collect::<BTreeSet<_>>();
+    frame_validity(inputs, |name| !numeric.contains(name))
+}
+
+fn frame_validity(
+    frame: &DataFrame,
+    allows_infinite: impl Fn(&str) -> bool,
+) -> PolarsResult<Option<Bitmap>> {
     // Parallelize validity checks across columns using Polars
-    let checks = variables
+    let checks = frame
         .columns()
         .iter()
         .map(|column| {
             let name = column.name().clone();
-            let infinite = !numeric.contains(name.as_str());
-            valid_rows(name, infinite)
+            let infinite = allows_infinite(&name);
+            column_validity(name, infinite)
         })
         .collect::<Vec<_>>();
-    let validity_mask = variables
+    let validity = frame
         .clone()
         .lazy()
         .select(checks)
@@ -1801,10 +1833,10 @@ fn valid_variable_rows(
         .reduce(|left, right| &left & &right)
         .filter(|valid| valid.unset_bits() > 0);
 
-    Ok((variables, validity_mask))
+    Ok(validity)
 }
 
-pub(crate) fn valid_rows(name: PlSmallStr, infinite: bool) -> Expr {
+pub(crate) fn column_validity(name: PlSmallStr, infinite: bool) -> Expr {
     Expr::Column(name).map(
         move |column| {
             let values = if column.dtype().is_float() {
@@ -1854,7 +1886,10 @@ fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFacto
         }
     }
     let scheduled = schedule_factors(terms, true);
-    fit_and_transform_factors(&scheduled, data)
+    let factors = fit_and_transform_factors(&scheduled, data)?;
+    let validity = factor_validity(terms, &factors, true)?;
+
+    Ok(nullify_factors(factors, validity))
 }
 
 /// Whether `left` and `right` are the same factor:

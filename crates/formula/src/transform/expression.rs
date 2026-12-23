@@ -321,7 +321,8 @@ mod tests {
         assert_numeric_output(
             output.expression(crate::Role::Independent).unwrap().frame(),
             "sqrt(x)",
-            &[Some(3.0), Some(1.0), Some(2.0), None, Some(f64::NAN)],
+            // A row in which a factor is not finite is null
+            &[Some(3.0), Some(1.0), Some(2.0), None, None],
         );
     }
 
