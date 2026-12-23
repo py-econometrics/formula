@@ -251,10 +251,6 @@ impl TransformDefinition for InteractionDefinition {
 }
 
 impl Fit<InteractionDefinition, InteractionState> {
-    pub(crate) fn is_mixed(&self) -> bool {
-        matches!(self.state(), Some(InteractionState::Mixed { .. }))
-    }
-
     /// Builds the products marked in `columns`
     pub(crate) fn build_products(
         &self,

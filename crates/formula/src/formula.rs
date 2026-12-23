@@ -1292,20 +1292,13 @@ pub(crate) struct FittedFactor {
 impl FittedFactor {
     /// Indicate requested but unbuilt factors
     fn unbuilt(&self, requested: &dyn Fn(&str) -> bool) -> Vec<bool> {
-        let products = matches!(
-            &self.factor.kind,
-            FactorKind::Call {
-                transform: Transform::Interaction(interaction),
-                ..
-            } if interaction.is_mixed()
-        );
         let built = self.output.built();
         self.metadata
             .iter()
             .map(|column| {
                 let name = column.name.as_str();
                 !built.is_some_and(|frame| frame.get_column_index(name).is_some())
-                    && (!products || requested(name))
+                    && requested(name)
             })
             .collect()
     }
@@ -1341,8 +1334,8 @@ impl FittedFactor {
         Ok(())
     }
 
-    /// Adds the newly built and named columns in `frame` to the factor's built columns. Only a
-    /// mixed interaction, which builds only the requested products, can already have some built.
+    /// Adds the newly built and named columns in `frame` to the factor's built columns. A factor
+    /// that builds on request can have some from an earlier request.
     /// The columns keep the metadata's order, in which an interaction reads its arguments' columns
     fn add_built(&mut self, frame: DataFrame) -> PolarsResult<()> {
         let frame = match self.output.built() {
@@ -3679,8 +3672,8 @@ mod tests {
                 5,
                 &["C(f):C(g)", "C(f):C(g):C(h)"],
             ),
-            // The term `C(g)` keeps one of `C(g)`'s indicators, but `C(g)` builds both, which its
-            // interaction with `a` then reads
+            // The term `C(g)` builds the indicator that it keeps, and its interaction with `a`,
+            // which reads both, builds the other
             ("y ~ C(g)/a", 2, &["C(g)", "C(g):a"]),
         ] {
             let formulas = crate::parse(source).unwrap();
@@ -3739,10 +3732,10 @@ mod tests {
                 matches!(
                     &fitted.factor.kind,
                     FactorKind::Call {
-                        transform: Transform::Interaction(interaction),
+                        transform: Transform::Interaction(_),
                         ..
-                    } if interaction.is_mixed()
-                )
+                    }
+                ) && fitted.output.codes().is_none()
             })
             .map(|factor| factor.output.built().map_or(0, DataFrame::width))
             .sum()
@@ -3787,6 +3780,60 @@ mod tests {
 
         // Transforming builds the products that fitting kept
         assert_eq!(built_products(&transformed_factors(&model, &data)), kept);
+    }
+
+    #[test]
+    fn categorical_factors_build_only_the_requested_indicators() {
+        let data = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "x" => [2.0, 1.0, 4.0, 3.0, 6.0, 5.0],
+            "g" => ["a", "b", "c", "a", "b", "c"],
+            "h" => ["u", "u", "u", "v", "v", "v"],
+        )
+        .unwrap();
+        for (sources, factor, expected) in [
+            // The fixed effects absorb every indicator
+            (&["y ~ x + C(g) | g"][..], "C(g)", &[][..]),
+            (&["y ~ x + C(g)"], "C(g)", &["C(g)[`b`]", "C(g)[`c`]"]),
+            // An interaction with a numeric factor reads every indicator
+            (
+                &["y ~ C(g) + C(g):x"],
+                "C(g)",
+                &["C(g)[`a`]", "C(g)[`b`]", "C(g)[`c`]"],
+            ),
+            // The second formula adds the indicator that the first one doesn't keep
+            (
+                &["y ~ C(g)", "y ~ C(g) - 1"],
+                "C(g)",
+                &["C(g)[`a`]", "C(g)[`b`]", "C(g)[`c`]"],
+            ),
+            (
+                &["y ~ C(g)*C(h)"],
+                "C(g):C(h)",
+                &["C(g)[`b`]:C(h)[`v`]", "C(g)[`c`]:C(h)[`v`]"],
+            ),
+        ] {
+            let formulas = crate::parse_many(sources.iter().copied()).unwrap();
+            let terms = formulas
+                .iter()
+                .flat_map(Formula::all_terms)
+                .collect::<Vec<_>>();
+            let mut factors = fit_term_factors(&terms, &data).unwrap();
+            for (formula, source) in formulas.iter().zip(sources) {
+                let model = formula
+                    .assemble(&mut factors, &data, &ColumnSelection::FullRank)
+                    .unwrap();
+                // Each formula has the columns it has when fitted on its own
+                let alone = fit(source, &data).frame().unwrap();
+                assert!(model.frame().unwrap().equals_missing(&alone), "{source}");
+            }
+            let built = factors
+                .iter()
+                .find(|fitted| fitted.factor.render() == factor)
+                .and_then(|fitted| fitted.output.built())
+                .map_or(Vec::new(), DataFrame::get_column_names);
+            assert_eq!(built, expected, "{sources:?}");
+        }
     }
 
     #[test]
