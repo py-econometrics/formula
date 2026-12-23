@@ -357,11 +357,11 @@ mod tests {
 
         let repeated_output = fitted.transform(&repeated.each_ref()).unwrap();
         let unique_output = fitted.transform(&unique.each_ref()).unwrap();
-        assert_integer_output(repeated_output.frame(), &[Some(0), None, Some(1)]);
+        assert_integer_output(&repeated_output.frame(), &[Some(0), None, Some(1)]);
         assert!(
             repeated_output
                 .frame()
-                .equals_missing(unique_output.frame())
+                .equals_missing(&unique_output.frame())
         );
 
         let changed = [
@@ -385,11 +385,11 @@ mod tests {
                 crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
                     .fit_transform(&inputs.each_ref())?;
             let output = fitted.transform(&inputs.each_ref()).unwrap();
-            assert_integer_output(output.frame(), &[Some(3), Some(1), Some(3)]);
+            assert_integer_output(&output.frame(), &[Some(3), Some(1), Some(3)]);
             assert!(
                 output
                     .frame()
-                    .equals_missing(fitted.transform(&[&FactorData::from(x)]).unwrap().frame())
+                    .equals_missing(&fitted.transform(&[&FactorData::from(x)]).unwrap().frame())
             );
         }
         Ok(())
@@ -951,7 +951,7 @@ mod tests {
         let (transform, _) = transform.fit_transform(&second.each_ref())?;
 
         assert_integer_output(
-            transform.transform(&input.each_ref()).unwrap().frame(),
+            &transform.transform(&input.each_ref()).unwrap().frame(),
             &[None, Some(0), Some(1)],
         );
         let Err(crate::FitError::Transform(error @ TransformError::InputNamesMismatch { .. })) =
@@ -996,10 +996,10 @@ mod tests {
                 .transform(&training.each_ref())
                 .unwrap()
                 .frame()
-                .equals_missing(original.frame())
+                .equals_missing(&original.frame())
         );
         assert_integer_output(
-            transform.transform(&training.each_ref()).unwrap().frame(),
+            &transform.transform(&training.each_ref()).unwrap().frame(),
             &[Some(0), Some(1)],
         );
         Ok(())

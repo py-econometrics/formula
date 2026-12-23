@@ -6,8 +6,8 @@ use crate::parse::{
 use crate::selection::ColumnSelection;
 use crate::transform::{
     ArgumentCount, CategoricalDefinition, CategoricalState, FactorData, GroupedTransform,
-    IntegerEncodingDefinition, IntegerEncodingState, InteractionDefinition, ParameterValue,
-    Transform, TransformError, validate_numeric_field,
+    IntegerEncodingDefinition, IntegerEncodingState, InteractionDefinition, InteractionState,
+    ParameterValue, Transform, TransformError, validate_numeric_field,
 };
 use crate::{SelectionError, TransformState};
 use polars::prelude::{
@@ -721,7 +721,14 @@ impl Term {
     ) -> Result<FittedTerm, ModelError> {
         let source = self.source();
         if let Some(source) = source {
-            build_factor(transformed, source, fitting, requested)?;
+            let columns = lookup_factor(transformed, source, fitting)
+                .metadata
+                .iter()
+                .enumerate()
+                .filter(|(_, column)| requested(&column.name))
+                .map(|(position, _)| position)
+                .collect();
+            build_factor(transformed, source, fitting, &columns)?;
         }
         let fitted = |factor: &Arc<Factor>| lookup_factor(transformed, factor, fitting);
         let kind = match &self.kind {
@@ -1269,20 +1276,6 @@ impl<M> MaterializedColumns<M> {
     }
 }
 
-fn name_columns<'a>(
-    mut frame: DataFrame,
-    columns: impl IntoIterator<Item = &'a ColumnMetadata>,
-) -> DataFrame {
-    let names = columns
-        .into_iter()
-        .map(|column| column.name.as_str())
-        .collect::<Vec<_>>();
-    frame
-        .set_column_names(&names)
-        .expect("a factor has one distinct name for each of its columns");
-    frame
-}
-
 pub(crate) struct FittedFactor {
     factor: Arc<Factor>,
     output: FactorData,
@@ -1291,20 +1284,20 @@ pub(crate) struct FittedFactor {
 
 impl FittedFactor {
     /// Indicate requested but unbuilt factors
-    fn unbuilt(&self, requested: &dyn Fn(&str) -> bool) -> Vec<bool> {
-        let built = self.output.built();
-        self.metadata
+    fn unbuilt(&self, requested: &BTreeSet<usize>) -> BTreeSet<usize> {
+        requested
             .iter()
-            .map(|column| {
-                let name = column.name.as_str();
-                !built.is_some_and(|frame| frame.get_column_index(name).is_some())
-                    && requested(name)
-            })
+            .copied()
+            .filter(|&position| self.output.columns()[position].is_none())
             .collect()
     }
 
-    /// Builds the indicators or products marked in `columns`
-    fn build(&mut self, factors: &[FittedFactor], columns: &[bool]) -> Result<(), ModelError> {
+    /// Builds the indicators or products in `columns`
+    fn build(
+        &mut self,
+        factors: &[FittedFactor],
+        columns: &BTreeSet<usize>,
+    ) -> Result<(), ModelError> {
         let frame = match (self.output.codes(), &self.factor.kind) {
             (Some(codes), _) => call_result(&self.factor, codes.indicators(columns))?,
             (
@@ -1323,39 +1316,10 @@ impl FittedFactor {
             // Fitting or transforming any other factor gives its columns
             (None, _) => return Ok(()),
         };
-        let built = self
-            .metadata
-            .iter()
-            .zip(columns)
-            .filter(|&(_, &build)| build)
-            .map(|(column, _)| column);
-        let frame = name_columns(frame, built);
-        self.add_built(frame).map_err(TransformError::from)?;
-        Ok(())
-    }
-
-    /// Adds the newly built and named columns in `frame` to the factor's built columns. A factor
-    /// that builds on request can have some from an earlier request.
-    /// The columns keep the metadata's order, in which an interaction reads its arguments' columns
-    fn add_built(&mut self, frame: DataFrame) -> PolarsResult<()> {
-        let frame = match self.output.built() {
-            Some(built) => {
-                let columns = self
-                    .metadata
-                    .iter()
-                    .filter_map(|column| {
-                        built
-                            .column(&column.name)
-                            .or(frame.column(&column.name))
-                            .ok()
-                    })
-                    .cloned()
-                    .collect();
-                DataFrame::new(frame.height(), columns)?
-            }
-            None => frame,
-        };
-        self.output.set_frame(frame);
+        for (&position, column) in columns.iter().zip(frame.into_columns()) {
+            let name = self.metadata[position].name.clone();
+            self.output.set_column(position, column.with_name(name));
+        }
         Ok(())
     }
 
@@ -1365,28 +1329,29 @@ impl FittedFactor {
         output: FactorData,
     ) -> Result<Self, ModelError> {
         let metadata = factor.column_metadata(arguments)?;
-        let output = match output.built() {
-            Some(frame) => name_columns(frame.clone(), &metadata).into(),
-            None => output,
-        };
+        assert_eq!(
+            output.width(),
+            metadata.len(),
+            "a factor has one name for each of its columns",
+        );
+        let names = metadata.iter().map(|column| column.name.clone());
         Ok(Self {
             factor,
-            output,
+            output: output.with_names(names),
             metadata,
         })
     }
 
     fn columns(&self, height: usize) -> MaterializedColumns<ColumnMetadata> {
-        let frame = match self.output.built() {
-            Some(frame) => frame.clone(),
-            None => DataFrame::empty_with_height(height),
-        };
-        let metadata = self
-            .metadata
+        let (columns, metadata) = self
+            .output
+            .columns()
             .iter()
-            .filter(|column| frame.get_column_index(&column.name).is_some())
-            .cloned()
-            .collect();
+            .zip(&self.metadata)
+            .filter_map(|(column, metadata)| Some((column.clone()?, metadata.clone())))
+            .unzip();
+        let frame = DataFrame::new(height, columns)
+            .expect("a factor's columns have distinct names and the data's height");
         MaterializedColumns::new(frame, metadata)
     }
 }
@@ -1632,7 +1597,7 @@ fn build_factor(
     scheduled: &mut [FittedFactor],
     factor: &Arc<Factor>,
     fitting: bool,
-    requested: &dyn Fn(&str) -> bool,
+    requested: &BTreeSet<usize>,
 ) -> Result<(), ModelError> {
     let position = scheduled
         .iter()
@@ -1641,14 +1606,24 @@ fn build_factor(
     let (earlier, rest) = scheduled.split_at_mut(position);
     let fitted = &mut rest[0];
     let columns = fitted.unbuilt(requested);
-    if !columns.contains(&true) {
+    if columns.is_empty() {
         return Ok(());
     }
-    // Only factors without codes (not categorical or an interaction thereof) need to build their arguments
-    let reads_arguments = fitted.output.codes().is_none();
-    if reads_arguments && let FactorKind::Call { arguments, .. } = &factor.kind {
-        for argument in arguments {
-            build_factor(earlier, argument, fitting, &|_| true)?;
+    // Only mixed interactions read their arguments' columns
+    if let FactorKind::Call {
+        transform: Transform::Interaction(interaction),
+        arguments,
+    } = &fitted.factor.kind
+        && let Some(state @ InteractionState::Mixed { .. }) = interaction.state()
+    {
+        let (left, right): (BTreeSet<_>, BTreeSet<_>) = state
+            .argument_columns()
+            .enumerate()
+            .filter(|(position, _)| columns.contains(position))
+            .map(|(_, pair)| pair)
+            .unzip();
+        for (argument, columns) in arguments.iter().zip([left, right]) {
+            build_factor(earlier, argument, false, &columns)?;
         }
     }
     fitted.build(earlier, &columns)
@@ -1748,10 +1723,7 @@ pub(crate) fn transform_term_factors(
         return Ok(factors);
     };
     for factor in &mut factors {
-        factor
-            .output
-            .nullify_rows(&valid)
-            .map_err(TransformError::from)?;
+        factor.output.nullify_rows(&valid);
     }
 
     Ok(factors)
@@ -3094,7 +3066,13 @@ mod tests {
         let training = polars::df!("x" => [1.0, 2.0]).unwrap();
         let mut fitted = fit_and_transform_factors(&scheduled, &training).unwrap();
         // Building the outermost call builds every factor
-        build_factor(&mut fitted, scheduled.last().unwrap(), true, &|_| true).unwrap();
+        build_factor(
+            &mut fitted,
+            scheduled.last().unwrap(),
+            true,
+            &BTreeSet::from([0]),
+        )
+        .unwrap();
         let fitted_factors = fitted
             .iter()
             .map(|entry| Arc::clone(&entry.factor))
@@ -3107,7 +3085,7 @@ mod tests {
                 &mut transformed,
                 fitted_factors.last().unwrap(),
                 false,
-                &|_| true,
+                &BTreeSet::from([0]),
             )
             .unwrap();
             for (entries, expected_height) in [(&fitted, training.height()), (&transformed, height)]
@@ -3116,7 +3094,7 @@ mod tests {
                 for entry in entries {
                     if let FactorKind::Literal(value) = &entry.factor.kind {
                         literal_count += 1;
-                        let [Column::Scalar(column)] = entry.output.frame().columns() else {
+                        let [Some(Column::Scalar(column))] = entry.output.columns() else {
                             panic!("literal must retain scalar storage");
                         };
                         assert_eq!(column.scalar(), value);
@@ -3634,11 +3612,16 @@ mod tests {
         factors
     }
 
+    fn built_names(fitted: &FittedFactor) -> Vec<&str> {
+        let built = fitted.output.columns().iter().flatten();
+        built.map(|column| column.name().as_str()).collect()
+    }
+
     /// The renderings of the calls among `factors` whose columns are built
     fn built_calls(factors: &[FittedFactor]) -> Vec<String> {
         factors
             .iter()
-            .filter(|fitted| fitted.factor.call().is_some() && fitted.output.built().is_some())
+            .filter(|fitted| fitted.factor.call().is_some() && !built_names(fitted).is_empty())
             .map(|fitted| fitted.factor.render())
             .collect()
     }
@@ -3737,7 +3720,7 @@ mod tests {
                     }
                 ) && fitted.output.codes().is_none()
             })
-            .map(|factor| factor.output.built().map_or(0, DataFrame::width))
+            .map(|fitted| built_names(fitted).len())
             .sum()
     }
 
@@ -3795,11 +3778,18 @@ mod tests {
             // The fixed effects absorb every indicator
             (&["y ~ x + C(g) | g"][..], "C(g)", &[][..]),
             (&["y ~ x + C(g)"], "C(g)", &["C(g)[`b`]", "C(g)[`c`]"]),
-            // An interaction with a numeric factor reads every indicator
+            // Without `x`, its interaction keeps the products of every indicator
             (
                 &["y ~ C(g) + C(g):x"],
                 "C(g)",
                 &["C(g)[`a`]", "C(g)[`b`]", "C(g)[`c`]"],
+            ),
+            // With `x`, neither keeps the first level
+            (&["y ~ x*C(g)"], "C(g)", &["C(g)[`b`]", "C(g)[`c`]"]),
+            (
+                &["y ~ x*C(g)*C(h)"],
+                "C(g):C(h)",
+                &["C(g)[`b`]:C(h)[`v`]", "C(g)[`c`]:C(h)[`v`]"],
             ),
             // The second formula adds the indicator that the first one doesn't keep
             (
@@ -3830,8 +3820,8 @@ mod tests {
             let built = factors
                 .iter()
                 .find(|fitted| fitted.factor.render() == factor)
-                .and_then(|fitted| fitted.output.built())
-                .map_or(Vec::new(), DataFrame::get_column_names);
+                .map(built_names)
+                .unwrap();
             assert_eq!(built, expected, "{sources:?}");
         }
     }
@@ -3869,12 +3859,7 @@ mod tests {
                 .iter()
                 .map(|level| format!("C(g)[`{level}`]:x"))
                 .collect::<Vec<_>>();
-            let built = interaction.output.built().unwrap().get_column_names();
-            assert_eq!(
-                built.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
-                names,
-                "{source}"
-            );
+            assert_eq!(built_names(interaction), names, "{source}");
 
             // Each formula has the columns it has when fitted on its own
             let [actual, expected] =
@@ -5350,7 +5335,7 @@ mod tests {
             .map(FactorData::from);
             let summed = inner.transform(&inputs.each_ref()).unwrap();
             let expected = outer.transform(&[&summed]).unwrap();
-            assert_eq!(design.frame(), expected.frame());
+            assert_eq!(design.frame(), &expected.frame());
         }
     }
 }

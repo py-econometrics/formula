@@ -698,7 +698,7 @@ mod tests {
     use polars_arrow::bitmap::Bitmap;
 
     fn indicators(codes: &Codes) -> Result<DataFrame, TransformError> {
-        codes.indicators(&vec![true; codes.kept() as usize])
+        codes.indicators(&(0..codes.kept() as usize).collect())
     }
 
     fn native_dtypes() -> Vec<DataType> {

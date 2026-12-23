@@ -288,7 +288,7 @@ mod tests {
         assert!(
             before_fit
                 .frame()
-                .equals_missing(fitted.transform(&inputs.each_ref()).unwrap().frame())
+                .equals_missing(&fitted.transform(&inputs.each_ref()).unwrap().frame())
         );
         assert!(matches!(
             fitted.transform(&[]),
