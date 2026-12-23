@@ -162,7 +162,7 @@ mod tests {
                 crate::transform::Transform::Standardize(crate::fit::Fit::Unfitted(definition));
             assert!(transform.state().is_none());
             let input = [Column::new("x".into(), [1.0, 2.0, 4.0])].map(FactorData::from);
-            let (transform, _) = transform.fit(&input.each_ref())?;
+            let (transform, _) = transform.fit_transform(&input.each_ref())?;
             assert!(transform.state().is_some());
         }
         Ok(())
@@ -170,9 +170,11 @@ mod tests {
 
     #[test]
     fn statistics_are_learned_once_and_reused() -> Result<(), TransformError> {
-        let center = Fitted::fit(StandardizeDefinition::CENTER, &prepare(&[1.0, 2.0, 6.0]))?;
+        let (center, _) =
+            Fitted::fit_transform(StandardizeDefinition::CENTER, &prepare(&[1.0, 2.0, 6.0]))?;
         assert_eq!(output(&center, &[1.0, 3.0]), [-2.0, 0.0]);
-        let scale = Fitted::fit(StandardizeDefinition::SCALE, &prepare(&[1.0, 2.0, 3.0]))?;
+        let (scale, _) =
+            Fitted::fit_transform(StandardizeDefinition::SCALE, &prepare(&[1.0, 2.0, 3.0]))?;
         assert_eq!(output(&scale, &[1.0, 2.0, 4.0]), [-1.0, 0.0, 2.0]);
         Ok(())
     }
@@ -186,7 +188,7 @@ mod tests {
             (StandardizeDefinition::CENTER, &[f64::INFINITY][..]),
         ] {
             assert!(
-                Fitted::fit(definition, &prepare(values)).is_err(),
+                Fitted::fit_transform(definition, &prepare(values)).is_err(),
                 "{values:?}"
             );
         }
@@ -208,7 +210,7 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    Fitted::fit(StandardizeDefinition::SCALE, &prepare(values)),
+                    Fitted::fit_transform(StandardizeDefinition::SCALE, &prepare(values)),
                     Err(TransformError::NumericalError(message)) if message.contains(cause)
                 ),
                 "{values:?}"
@@ -243,7 +245,8 @@ mod tests {
                 [Some(-1.0), None, None, Some(0.0), None, None, Some(1.0)],
             ),
         ] {
-            let output = Fitted::fit(definition, &inputs)?.transform(&inputs)?;
+            let (fitted, _) = Fitted::fit_transform(definition, &inputs)?;
+            let output = fitted.transform(&inputs)?;
             let actual = output.columns()[0].f64()?.iter().collect::<Vec<_>>();
             assert_eq!(actual, expected);
         }
@@ -265,7 +268,8 @@ mod tests {
                 (StandardizeDefinition::CENTER, [-2.0, 0.0, 2.0]),
                 (StandardizeDefinition::SCALE, [-1.0, 0.0, 1.0]),
             ] {
-                let output = Fitted::fit(definition, &inputs)?.transform(&inputs)?;
+                let (fitted, _) = Fitted::fit_transform(definition, &inputs)?;
+                let output = fitted.transform(&inputs)?;
                 let column = &output.columns()[0];
                 assert_eq!(column.dtype(), &dtype);
                 let actual = column
@@ -282,7 +286,7 @@ mod tests {
     #[test]
     fn prediction_rejects_changed_names_and_dtypes() -> Result<(), TransformError> {
         for definition in [StandardizeDefinition::CENTER, StandardizeDefinition::SCALE] {
-            let fitted = Fitted::fit(definition, &prepare(&[1.0, 2.0, 3.0]))?;
+            let (fitted, _) = Fitted::fit_transform(definition, &prepare(&[1.0, 2.0, 3.0]))?;
             let renamed = PreparedInput::new(&[Column::new("z".into(), [1.0])], false)?;
             assert!(matches!(
                 fitted.transform(&renamed),

@@ -252,7 +252,7 @@ mod tests {
             ),
             Column::new("year".into(), [2020_i32, 2020, 2021, 2020, 2022]),
         ]);
-        let fitted = Fitted::fit(IntegerEncodingDefinition, &inputs)?;
+        let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
         let state = fitted.state.export_state();
         assert_eq!(state.iter().count(), 2);
 
@@ -283,7 +283,7 @@ mod tests {
                     Column::new("group".into(), [Some("d"), None, Some("b"), Some("d")])
                         .cast(&dtype)?,
                 ]);
-            let fitted = Fitted::fit(IntegerEncodingDefinition, &inputs)?;
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
             let state = fitted.state.export_state();
 
             let codes = exported_frame(&state, "codes");
@@ -333,7 +333,7 @@ mod tests {
                 columns.iter().map(|column| column.head(Some(0))).collect(),
             )?;
             let inputs = prepare(&columns);
-            let fitted = Fitted::fit(IntegerEncodingDefinition, &inputs)?;
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
             let state = fitted.state.export_state();
             let codes = exported_frame(&state, "codes");
             let levels = exported_frame(&state, "levels");
@@ -353,19 +353,23 @@ mod tests {
         let repeated = [x.clone(), x.clone(), y.clone()].map(FactorData::from);
         let unique = [x, y].map(FactorData::from);
         let (fitted, _) = crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-            .fit(&repeated.each_ref())?;
+            .fit_transform(&repeated.each_ref())?;
 
-        let repeated_output = fitted.build(&repeated.each_ref(), None).unwrap();
-        let unique_output = fitted.build(&unique.each_ref(), None).unwrap();
-        assert_integer_output(&repeated_output, &[Some(0), None, Some(1)]);
-        assert!(repeated_output.equals_missing(&unique_output));
+        let repeated_output = fitted.transform(&repeated.each_ref()).unwrap();
+        let unique_output = fitted.transform(&unique.each_ref()).unwrap();
+        assert_integer_output(repeated_output.frame(), &[Some(0), None, Some(1)]);
+        assert!(
+            repeated_output
+                .frame()
+                .equals_missing(unique_output.frame())
+        );
 
         let changed = [
             unique[0].clone(),
             FactorData::from(Column::new("y".into(), [10_i64, 20, 30])),
         ];
         assert!(matches!(
-            fitted.build(&changed.each_ref(), None),
+            fitted.transform(&changed.each_ref()),
             Err(crate::FitError::Transform(TransformError::InputTypeMismatch { name, .. }))
                 if name.as_str() == "y"
         ));
@@ -379,10 +383,14 @@ mod tests {
             let inputs = [x.clone(), x.clone()].map(FactorData::from);
             let (fitted, _) =
                 crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-                    .fit(&inputs.each_ref())?;
-            let output = fitted.build(&inputs.each_ref(), None).unwrap();
-            assert_integer_output(&output, &[Some(3), Some(1), Some(3)]);
-            assert!(output.equals_missing(&fitted.build(&[&FactorData::from(x)], None).unwrap()));
+                    .fit_transform(&inputs.each_ref())?;
+            let output = fitted.transform(&inputs.each_ref()).unwrap();
+            assert_integer_output(output.frame(), &[Some(3), Some(1), Some(3)]);
+            assert!(
+                output
+                    .frame()
+                    .equals_missing(fitted.transform(&[&FactorData::from(x)]).unwrap().frame())
+            );
         }
         Ok(())
     }
@@ -513,7 +521,7 @@ mod tests {
                     Column::new("x".into(), [Some("d"), None, Some("b"), Some("d")])
                         .cast(&dtype)?,
                 ]);
-            let fitted = Fitted::fit(IntegerEncodingDefinition, &training)?;
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
             let IntegerEncoding::Native(levels) = &fitted.state.encoding else {
                 panic!("expected native encoding");
             };
@@ -536,14 +544,14 @@ mod tests {
         for dtype in native_dtypes() {
             for values in [vec![], vec![None::<&str>, None]] {
                 let training = prepare(&[Column::new("x".into(), values).cast(&dtype)?]);
-                let fitted = Fitted::fit(IntegerEncodingDefinition, &training)?;
+                let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
                 let input = prepare(&[Column::new("x".into(), [Some("a"), None]).cast(&dtype)?]);
                 assert_integer_output(&fitted.transform(&input)?, &[None, None]);
             }
 
             let training = [Column::new("x".into(), ["a"]).cast(&dtype)?];
             let prepared_training = prepare(&training);
-            let fitted = Fitted::fit(IntegerEncodingDefinition, &prepared_training)?;
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &prepared_training)?;
             let empty = prepare(&[training[0].slice(0, 0)]);
             assert_integer_output(&fitted.transform(&empty)?, &[]);
         }
@@ -555,7 +563,7 @@ mod tests {
     {
         let dtype = native_dtypes().remove(0);
         let training = prepare(&[Column::new("x".into(), ["b"]).cast(&dtype)?]);
-        let fitted = Fitted::fit(IntegerEncodingDefinition, &training)?;
+        let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
         let input = prepare(&[Column::new("x".into(), ["new", "b", "a"]).cast(&dtype)?]);
 
         for _ in 0..2 {
@@ -574,7 +582,7 @@ mod tests {
             DataType::from_frozen_categories(FrozenCategories::new(["b", "a", "c", "d"])?),
         ]) {
             let training = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&dtype)?]);
-            let fitted = Fitted::fit(IntegerEncodingDefinition, &training)?;
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
             let input = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&incompatible)?]);
             assert!(matches!(
                 fitted.transform(&input),
@@ -593,7 +601,7 @@ mod tests {
             )?);
             let training =
                 prepare(&[Column::new("x".into(), [labels[count - 1].as_str()]).cast(&dtype)?]);
-            let fitted = Fitted::fit(IntegerEncodingDefinition, &training)?;
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
             assert_integer_output(&fitted.transform(&training)?, &[Some((count - 1) as u32)]);
         }
         Ok(())
@@ -606,7 +614,7 @@ mod tests {
                 Column::new("x".into(), ["d", "b", "d"]).cast(&dtype)?,
                 Column::new("n".into(), [1_i32, 1, 2]),
             ]);
-            let fitted = Fitted::fit(IntegerEncodingDefinition, &training)?;
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
             let input = prepare(&[
                 Column::new(
                     "x".into(),
@@ -631,7 +639,7 @@ mod tests {
                     Column::new("x".into(), ["d", "b", "d"]).cast(&left_dtype)?,
                     Column::new("z".into(), ["a", "a", "c"]).cast(&right_dtype)?,
                 ]);
-                let fitted = Fitted::fit(IntegerEncodingDefinition, &training)?;
+                let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
                 let input = prepare(&[
                     Column::new("x".into(), ["d", "b", "a", "b"]).cast(&left_dtype)?,
                     Column::new("z".into(), ["c", "c", "a", "a"]).cast(&right_dtype)?,
@@ -938,16 +946,16 @@ mod tests {
         let first = [Column::new("f1".into(), ["a", "b"])].map(FactorData::from);
         let second = [Column::new("other".into(), ["c", "a"])].map(FactorData::from);
         let input = [Column::new("other".into(), ["b", "c", "a"])].map(FactorData::from);
-        let (transform, _) =
-            Transform::F(Fit::Unfitted(IntegerEncodingDefinition)).fit(&first.each_ref())?;
-        let (transform, _) = transform.fit(&second.each_ref())?;
+        let (transform, _) = Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
+            .fit_transform(&first.each_ref())?;
+        let (transform, _) = transform.fit_transform(&second.each_ref())?;
 
         assert_integer_output(
-            &transform.build(&input.each_ref(), None).unwrap(),
+            transform.transform(&input.each_ref()).unwrap().frame(),
             &[None, Some(0), Some(1)],
         );
         let Err(crate::FitError::Transform(error @ TransformError::InputNamesMismatch { .. })) =
-            transform.build(&first.each_ref(), None)
+            transform.transform(&first.each_ref())
         else {
             panic!("expected InputNamesMismatch");
         };
@@ -964,9 +972,10 @@ mod tests {
         let training = [Column::new("f1".into(), ["a", "b"])].map(FactorData::from);
         let (transform, _) =
             crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-                .fit(&training.each_ref())?;
-        let original = transform.build(&training.each_ref(), None).unwrap();
-        let Err(error @ TransformError::InputCountMismatch { .. }) = transform.fit(&[]) else {
+                .fit_transform(&training.each_ref())?;
+        let original = transform.transform(&training.each_ref()).unwrap();
+        let Err(error @ TransformError::InputCountMismatch { .. }) = transform.fit_transform(&[])
+        else {
             panic!("expected InputCountMismatch");
         };
         assert_eq!(
@@ -979,17 +988,18 @@ mod tests {
             FactorData::from(Column::new("f2".into(), [1_i32])),
         ];
         assert!(matches!(
-            transform.fit(&unequal_lengths.each_ref()),
+            transform.fit_transform(&unequal_lengths.each_ref()),
             Err(TransformError::Polars(PolarsError::ShapeMismatch(_)))
         ));
         assert!(
             transform
-                .build(&training.each_ref(), None)
+                .transform(&training.each_ref())
                 .unwrap()
-                .equals_missing(&original)
+                .frame()
+                .equals_missing(original.frame())
         );
         assert_integer_output(
-            &transform.build(&training.each_ref(), None).unwrap(),
+            transform.transform(&training.each_ref()).unwrap().frame(),
             &[Some(0), Some(1)],
         );
         Ok(())

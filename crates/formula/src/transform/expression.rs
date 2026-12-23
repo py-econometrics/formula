@@ -439,9 +439,9 @@ mod tests {
         let transform = Transform::Expression(ExpressionTransform::LOG);
 
         assert!(!transform.expands());
-        let (transform, _) = transform.fit(&input.each_ref())?;
+        let (transform, _) = transform.fit_transform(&input.each_ref())?;
         assert_numeric_values(
-            &transform.build(&input.each_ref(), None).unwrap(),
+            transform.transform(&input.each_ref()).unwrap().frame(),
             &[Some(0.0), Some(1.0), None],
         );
         Ok(())
@@ -457,9 +457,9 @@ mod tests {
         let transform = Transform::Expression(ExpressionTransform::EXP);
 
         assert!(!transform.expands());
-        let (transform, _) = transform.fit(&input.each_ref())?;
+        let (transform, _) = transform.fit_transform(&input.each_ref())?;
         assert_numeric_values(
-            &transform.build(&input.each_ref(), None).unwrap(),
+            transform.transform(&input.each_ref()).unwrap().frame(),
             &[
                 Some(1.0),
                 Some(std::f64::consts::E),
@@ -483,15 +483,17 @@ mod tests {
 
         for input in cases.map(|case| case.map(FactorData::from)) {
             assert_numeric_values(
-                &Transform::Expression(ExpressionTransform::LOG)
-                    .build(&input.each_ref(), None)
-                    .unwrap(),
+                Transform::Expression(ExpressionTransform::LOG)
+                    .transform(&input.each_ref())
+                    .unwrap()
+                    .frame(),
                 &[Some(0.0), Some(std::f64::consts::LN_2)],
             );
             assert_numeric_values(
-                &Transform::Expression(ExpressionTransform::EXP)
-                    .build(&input.each_ref(), None)
-                    .unwrap(),
+                Transform::Expression(ExpressionTransform::EXP)
+                    .transform(&input.each_ref())
+                    .unwrap()
+                    .frame(),
                 &[Some(std::f64::consts::E), Some(std::f64::consts::E.powi(2))],
             );
         }
@@ -539,11 +541,12 @@ mod tests {
                 Transform::Expression(ExpressionTransform::LOG),
                 Transform::Expression(ExpressionTransform::EXP),
             ] {
-                let (transform, _) = transform
-                    .fit(&input.each_ref())
-                    .expect("stateless fitting succeeds");
                 assert!(matches!(
-                    transform.build(&input.each_ref(), None),
+                    transform.fit_transform(&input.each_ref()),
+                    Err(TransformError::NonNumericInput { .. })
+                ));
+                assert!(matches!(
+                    transform.transform(&input.each_ref()),
                     Err(crate::FitError::Transform(
                         TransformError::NonNumericInput { .. }
                     ))
@@ -561,9 +564,9 @@ mod tests {
             Transform::Expression(ExpressionTransform::LOG),
             Transform::Expression(ExpressionTransform::EXP),
         ] {
-            assert_numeric_values(&transform.build(&empty.each_ref(), None).unwrap(), &[]);
+            assert_numeric_values(transform.transform(&empty.each_ref()).unwrap().frame(), &[]);
             assert_numeric_values(
-                &transform.build(&all_null.each_ref(), None).unwrap(),
+                transform.transform(&all_null.each_ref()).unwrap().frame(),
                 &[None, None],
             );
         }
@@ -575,17 +578,19 @@ mod tests {
     {
         let input = [Column::new("x".into(), [-1.0_f64, 0.0, 1.0])].map(FactorData::from);
         assert_numeric_values(
-            &Transform::Expression(ExpressionTransform::LOG)
-                .build(&input.each_ref(), None)
-                .unwrap(),
+            Transform::Expression(ExpressionTransform::LOG)
+                .transform(&input.each_ref())
+                .unwrap()
+                .frame(),
             &[Some(f64::NAN), Some(f64::NEG_INFINITY), Some(0.0)],
         );
 
         let input = [Column::new("x".into(), [1000.0_f64])].map(FactorData::from);
         assert_numeric_values(
-            &Transform::Expression(ExpressionTransform::EXP)
-                .build(&input.each_ref(), None)
-                .unwrap(),
+            Transform::Expression(ExpressionTransform::EXP)
+                .transform(&input.each_ref())
+                .unwrap()
+                .frame(),
             &[Some(f64::INFINITY)],
         );
         Ok(())

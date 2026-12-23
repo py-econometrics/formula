@@ -16,8 +16,8 @@ pub(crate) use codes::Codes;
 pub(crate) use expression::ExpressionTransform;
 pub(crate) use grouped::GroupedTransform;
 pub use input::ArgumentCount;
+use input::PreparedInput;
 pub(crate) use input::validate_numeric_field;
-use input::{PreparedInput, output_column_name};
 pub(crate) use integer::IntegerEncodingDefinition;
 pub(crate) use interaction::{InteractionDefinition, InteractionState};
 pub(crate) use polynomial::PolynomialDefinition;
@@ -123,14 +123,15 @@ fn nullify_rows(column: &Column, valid: &Bitmap) -> Column {
     series.with_validity(Some(validity)).into_column()
 }
 
-/// The indicator columns of every kept code, named by position
-fn indicators(codes: &Codes) -> PolarsResult<DataFrame> {
-    codes.indicators((0..codes.kept() as usize).map(|position| Some(output_column_name(position))))
+impl From<DataFrame> for FactorData {
+    fn from(frame: DataFrame) -> Self {
+        Self::new(frame, None)
+    }
 }
 
 impl From<Column> for FactorData {
     fn from(column: Column) -> Self {
-        Self::new(column.into_frame(), None)
+        column.into_frame().into()
     }
 }
 
@@ -246,25 +247,6 @@ impl Transform {
         PreparedInput::new(&inputs, self.definition().deduplicate_inputs())
     }
 
-    pub(crate) fn fit_reads_columns(&self) -> bool {
-        match self {
-            Self::C(_) | Self::Poly(_) | Self::Standardize(_) | Self::F(_) => true,
-            Self::Interaction(_) | Self::Expression(_) | Self::G(_) => false,
-        }
-    }
-
-    pub(crate) fn transform_reads_columns(&self) -> bool {
-        match self {
-            Self::C(_) => true,
-            Self::Poly(_)
-            | Self::Standardize(_)
-            | Self::F(_)
-            | Self::Interaction(_)
-            | Self::Expression(_)
-            | Self::G(_) => false,
-        }
-    }
-
     /// Whether the transform uses its arguments' values only as labels
     pub(crate) fn reads_arguments_as_labels(&self) -> bool {
         match self {
@@ -277,7 +259,7 @@ impl Transform {
         }
     }
 
-    pub(crate) fn fit(
+    pub(crate) fn fit_transform(
         &self,
         arguments: &[&FactorData],
     ) -> Result<(Self, FactorData), TransformError> {
@@ -285,16 +267,13 @@ impl Transform {
         FIT_CALLS.set(FIT_CALLS.get() + 1);
 
         let inputs = || self.input(arguments);
-        let (transform, codes) = match self {
+        let (transform, output) = match self {
             Self::C(categorical) => {
                 let (categorical, codes) = categorical.fit_transform(&inputs()?)?;
-                (Self::C(categorical), Some(codes))
+                let transform = Self::C(categorical);
+                let output = FactorData::unbuilt(Some(codes), transform.width());
+                (transform, output)
             }
-            Self::Poly(polynomial) => (Self::Poly(polynomial.fit(&inputs()?)?), None),
-            Self::Standardize(standardize) => {
-                (Self::Standardize(standardize.fit(&inputs()?)?), None)
-            }
-            Self::F(integer) => (Self::F(integer.fit(&inputs()?)?), None),
             Self::Interaction(interaction) => {
                 // A `Definition`'s input can't borrow, so the interaction gets clones of the data
                 let inputs = arguments
@@ -302,12 +281,31 @@ impl Transform {
                     .map(|&argument| argument.clone())
                     .collect::<Vec<_>>();
                 let (interaction, codes) = interaction.fit_transform(&inputs)?;
-                (Self::Interaction(interaction), codes)
+                let transform = Self::Interaction(interaction);
+                let output = FactorData::unbuilt(codes, transform.width());
+                (transform, output)
             }
-            Self::Expression(expression) => (Self::Expression(expression.clone()), None),
-            Self::G(grouped) => (Self::G(grouped.clone()), None),
+            Self::Poly(polynomial) => {
+                let (polynomial, frame) = polynomial.fit_transform(&inputs()?)?;
+                (Self::Poly(polynomial), frame.into())
+            }
+            Self::Standardize(standardize) => {
+                let (standardize, frame) = standardize.fit_transform(&inputs()?)?;
+                (Self::Standardize(standardize), frame.into())
+            }
+            Self::F(integer) => {
+                let (integer, frame) = integer.fit_transform(&inputs()?)?;
+                (Self::F(integer), frame.into())
+            }
+            Self::Expression(expression) => {
+                let frame = expression.transform(&inputs()?)?;
+                (Self::Expression(expression.clone()), frame.into())
+            }
+            Self::G(grouped) => {
+                let frame = grouped.transform(&inputs()?)?;
+                (Self::G(grouped.clone()), frame.into())
+            }
         };
-        let output = FactorData::unbuilt(codes, transform.width());
         Ok((transform, output))
     }
 
@@ -315,65 +313,34 @@ impl Transform {
         &self,
         arguments: &[&FactorData],
     ) -> Result<FactorData, FitError<TransformError>> {
-        let codes = match self {
-            Self::C(Fit::Fitted(categorical)) => {
-                let inputs = self.input(arguments).map_err(FitError::Transform)?;
-                Some(
-                    categorical
-                        .transform(&inputs)
-                        .map_err(FitError::Transform)?,
-                )
+        let inputs = || self.input(arguments).map_err(FitError::Transform);
+        let output = match self {
+            Self::C(categorical) => {
+                let codes = categorical.transform(&inputs()?)?;
+                FactorData::unbuilt(Some(codes), self.width())
             }
-            Self::Interaction(Fit::Fitted(interaction)) => {
+            Self::Interaction(interaction) => {
                 // A `Definition`'s input can't borrow, so interactions clone the data
                 let inputs = arguments
                     .iter()
                     .map(|&argument| argument.clone())
                     .collect::<Vec<_>>();
-                interaction
-                    .transform(&inputs)
-                    .map_err(FitError::Transform)?
+                let codes = interaction.transform(&inputs)?;
+                FactorData::unbuilt(codes, self.width())
             }
-            Self::Poly(Fit::Fitted(_))
-            | Self::Standardize(Fit::Fitted(_))
-            | Self::F(Fit::Fitted(_))
-            | Self::Expression(_)
-            | Self::G(_) => None,
-            Self::C(Fit::Unfitted(_))
-            | Self::Interaction(Fit::Unfitted(_))
-            | Self::Poly(Fit::Unfitted(_))
-            | Self::Standardize(Fit::Unfitted(_))
-            | Self::F(Fit::Unfitted(_)) => return Err(FitError::NotFitted),
-        };
-        Ok(FactorData::unbuilt(codes, self.width()))
-    }
-
-    /// Builds the columns of a fitted transform from its `arguments` and `codes`
-    pub(crate) fn build(
-        &self,
-        arguments: &[&FactorData],
-        codes: Option<&Codes>,
-    ) -> Result<DataFrame, FitError<TransformError>> {
-        // The columns of a transform with codes are the indicator columns of its kept codes
-        if let Some(codes) = codes {
-            return indicators(codes)
-                .map_err(TransformError::from)
-                .map_err(FitError::Transform);
-        }
-        let inputs = || self.input(arguments).map_err(FitError::Transform);
-        match self {
+            Self::Poly(polynomial) => polynomial.transform(&inputs()?)?.into(),
+            Self::Standardize(standardize) => standardize.transform(&inputs()?)?.into(),
+            Self::F(integer) => integer.transform(&inputs()?)?.into(),
             Self::Expression(expression) => expression
                 .transform(&inputs()?)
-                .map_err(FitError::Transform),
-            Self::Poly(polynomial) => polynomial.transform(&inputs()?),
-            Self::Standardize(standardize) => standardize.transform(&inputs()?),
-            Self::F(integer) => integer.transform(&inputs()?),
-            Self::G(grouped) => grouped.transform(&inputs()?).map_err(FitError::Transform),
-            Self::Interaction(interaction) => {
-                interaction.build_products(arguments, &vec![true; self.width()])
-            }
-            Self::C(_) => unreachable!("a categorical transform has codes"),
-        }
+                .map_err(FitError::Transform)?
+                .into(),
+            Self::G(grouped) => grouped
+                .transform(&inputs()?)
+                .map_err(FitError::Transform)?
+                .into(),
+        };
+        Ok(output)
     }
 
     /// The number of a fitted transform's columns
@@ -545,7 +512,7 @@ mod tests {
             let transform =
                 Transform::C(Fit::Unfitted(CategoricalDefinition::new(selection, bins)));
             assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit(&labels.each_ref())?;
+            let (transform, _) = transform.fit_transform(&labels.each_ref())?;
             assert_eq!(transform.components().unwrap(), expected);
         }
 
@@ -557,7 +524,7 @@ mod tests {
                 Some(ParameterValue::Scalar(Scalar::from(raw))),
             )?));
             assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit(&values.each_ref())?;
+            let (transform, _) = transform.fit_transform(&values.each_ref())?;
             assert_eq!(transform.components().unwrap(), basis);
         }
 
@@ -566,7 +533,7 @@ mod tests {
             Transform::F(Fit::Unfitted(IntegerEncodingDefinition)),
         ] {
             assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit(&values.each_ref())?;
+            let (transform, _) = transform.fit_transform(&values.each_ref())?;
             assert_eq!(transform.components().unwrap(), [ComponentKey::None]);
         }
         assert_eq!(
@@ -603,16 +570,16 @@ mod tests {
         );
         let first_input = prepare(&[Column::new("group".into(), ["a", "b"])]);
         let second_input = prepare(&[Column::new("group".into(), ["a", "c"])]);
-        let first = Fit::Fitted(Fitted::fit(definition.clone(), &first_input)?);
-        let second = Fit::Fitted(Fitted::fit(definition.clone(), &second_input)?);
+        let first = Fit::Fitted(Fitted::fit_transform(definition.clone(), &first_input)?.0);
+        let second = Fit::Fitted(Fitted::fit_transform(definition.clone(), &second_input)?.0);
 
         assert_eq!(first, second);
         assert_eq!(first, Fit::Unfitted(definition));
         assert_ne!(first, Fit::Unfitted(CategoricalDefinition::new(None, None)));
 
         let definition = IntegerEncodingDefinition;
-        let first = Fit::Fitted(Fitted::fit(definition.clone(), &first_input)?);
-        let second = Fit::Fitted(Fitted::fit(definition.clone(), &second_input)?);
+        let first = Fit::Fitted(Fitted::fit_transform(definition.clone(), &first_input)?.0);
+        let second = Fit::Fitted(Fitted::fit_transform(definition.clone(), &second_input)?.0);
         assert_eq!(first, second);
         assert_eq!(first, Fit::Unfitted(definition));
         Ok(())
@@ -631,7 +598,7 @@ mod tests {
             Err(FitError::NotFitted)
         ));
 
-        let (transform, _) = transform.fit(&inputs.each_ref())?;
+        let (transform, _) = transform.fit_transform(&inputs.each_ref())?;
         let state = transform.state().expect("fitted encoder exposes its state");
         assert_eq!(state.iter().count(), 2);
         assert!(matches!(state.get("codes"), Some(StateValue::DataFrame(_))));
@@ -639,7 +606,11 @@ mod tests {
             state.get("levels"),
             Some(StateValue::DataFrame(_))
         ));
-        let output = transform.build(&inputs.each_ref(), None).unwrap();
+        let output = transform
+            .transform(&inputs.each_ref())
+            .unwrap()
+            .frame()
+            .clone();
         assert_eq!(
             output[0].u32()?.iter().collect::<Vec<_>>(),
             vec![Some(0), Some(1), Some(0)]
@@ -659,7 +630,7 @@ mod tests {
             )?)),
         ] {
             assert!(transform.state().is_none());
-            let (fitted, _) = transform.fit(&inputs.each_ref())?;
+            let (fitted, _) = transform.fit_transform(&inputs.each_ref())?;
             assert!(
                 fitted
                     .state()

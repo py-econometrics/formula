@@ -484,7 +484,7 @@ mod tests {
     #[test]
     fn orthogonal_basis_matches_hand_calculated_fixture() -> Result<(), TransformError> {
         let training = prepare(&[Column::new("x".into(), [-1.0, 0.0, 1.0])]);
-        let fitted = Fitted::fit(
+        let (fitted, _) = Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
                 Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                 Some(ParameterValue::Scalar(Scalar::from(false))),
@@ -521,7 +521,7 @@ mod tests {
         ] {
             let training = [Column::new("x".into(), values)];
             let prepared_training = prepare(&training);
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 PolynomialDefinition::from_parameters(
                     Some(ParameterValue::Scalar(Scalar::from(degree as i64))),
                     None,
@@ -557,7 +557,7 @@ mod tests {
     #[test]
     fn orthogonal_prediction_reuses_training_basis() -> Result<(), TransformError> {
         let training = prepare(&[Column::new("x".into(), [9.0, 10.0, 11.0])]);
-        let fitted = Fitted::fit(
+        let (fitted, _) = Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
                 Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                 Some(ParameterValue::Scalar(Scalar::from(false))),
@@ -577,7 +577,7 @@ mod tests {
     #[test]
     fn orthogonal_prediction_matches_for_subsets_and_concatenated_batches()
     -> Result<(), TransformError> {
-        let fitted = Fitted::fit(
+        let (fitted, _) = Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
                 Some(ParameterValue::Scalar(Scalar::from(3_i64))),
                 None,
@@ -633,8 +633,8 @@ mod tests {
             Some(ParameterValue::Scalar(Scalar::from(2_i64))),
             Some(ParameterValue::Scalar(Scalar::from(false))),
         )?;
-        let clean_fit = Fitted::fit(definition.clone(), &clean)?;
-        let missing_fit = Fitted::fit(definition, &missing)?;
+        let (clean_fit, _) = Fitted::fit_transform(definition.clone(), &clean)?;
+        let (missing_fit, _) = Fitted::fit_transform(definition, &missing)?;
         let expected = clean_fit.transform(&clean)?;
 
         for fitted in [&clean_fit, &missing_fit] {
@@ -682,7 +682,7 @@ mod tests {
             ),
         ] {
             assert!(matches!(
-                Fitted::fit(
+                Fitted::fit_transform(
                     PolynomialDefinition::from_parameters(
                         Some(ParameterValue::Scalar(Scalar::from(i64::from(degree)))),
                         Some(ParameterValue::Scalar(Scalar::from(false)))
@@ -708,7 +708,7 @@ mod tests {
                 .chain([-1.0, 1.0])
                 .collect::<Vec<_>>(),
         )]);
-        Fitted::fit(
+        Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
                 Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                 None,
@@ -716,7 +716,7 @@ mod tests {
             &training,
         )?;
         assert!(matches!(
-            Fitted::fit(
+            Fitted::fit_transform(
                 PolynomialDefinition::from_parameters(Some(ParameterValue::Scalar(Scalar::from(3_i64))), None)?,
                 &training,
             ),
@@ -729,7 +729,7 @@ mod tests {
     fn polynomial_empty_and_all_missing_predictions_retain_schema() -> Result<(), TransformError> {
         let training = prepare(&[Column::new("x".into(), [-1.0, 0.0, 1.0])]);
         for raw in [false, true] {
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 PolynomialDefinition::from_parameters(
                     Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                     Some(ParameterValue::Scalar(Scalar::from(raw))),
@@ -761,7 +761,7 @@ mod tests {
             vec![-1e-200, 0.0, 1e-200],
         ] {
             assert!(matches!(
-                Fitted::fit(
+                Fitted::fit_transform(
                     PolynomialDefinition::from_parameters(
                         Some(ParameterValue::Scalar(Scalar::from(1_i64))),
                         Some(ParameterValue::Scalar(Scalar::from(false)))
@@ -777,7 +777,7 @@ mod tests {
     #[test]
     fn raw_powers_preserve_values_order_and_schema_on_prediction() -> Result<(), TransformError> {
         let training = prepare(&[Column::new("x".into(), [1_i64, 2])]);
-        let fitted = Fitted::fit(
+        let (fitted, _) = Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
                 Some(ParameterValue::Scalar(Scalar::from(3_i64))),
                 Some(ParameterValue::Scalar(Scalar::from(true))),
@@ -813,7 +813,7 @@ mod tests {
                 Some(-0.5),
             ],
         )]);
-        let fitted = Fitted::fit(
+        let (fitted, _) = Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
                 Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                 Some(ParameterValue::Scalar(Scalar::from(true))),
@@ -838,7 +838,7 @@ mod tests {
             vec![None, None],
             vec![Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)],
         ] {
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 PolynomialDefinition::from_parameters(
                     Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                     Some(ParameterValue::Scalar(Scalar::from(true))),
@@ -856,7 +856,7 @@ mod tests {
     #[test]
     fn raw_overflow_propagates_as_infinity() -> Result<(), TransformError> {
         let inputs = prepare(&[Column::new("x".into(), [f64::MAX, -f64::MAX])]);
-        let fitted = Fitted::fit(
+        let (fitted, _) = Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
                 Some(ParameterValue::Scalar(Scalar::from(3_i64))),
                 Some(ParameterValue::Scalar(Scalar::from(true))),
@@ -883,7 +883,7 @@ mod tests {
                 Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                 Some(ParameterValue::Scalar(Scalar::from(raw))),
             )?;
-            let fitted = Fitted::fit(definition.clone(), &prepare(&inputs[..1]))?;
+            let (fitted, _) = Fitted::fit_transform(definition.clone(), &prepare(&inputs[..1]))?;
             for invalid in [&inputs[..0], &inputs[..]] {
                 let prepared_invalid = prepare(invalid);
                 for result in [
@@ -932,7 +932,7 @@ mod tests {
     fn polynomial_prediction_rejects_changed_names_and_dtypes() -> Result<(), TransformError> {
         let training = prepare(&[Column::new("x".into(), [1.0, 2.0, 3.0])]);
         for raw in [false, true] {
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 PolynomialDefinition::from_parameters(
                     Some(ParameterValue::Scalar(Scalar::from(2_i64))),
                     Some(ParameterValue::Scalar(Scalar::from(raw))),
