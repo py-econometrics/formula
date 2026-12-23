@@ -1276,6 +1276,17 @@ pub(crate) struct FittedFactor {
 }
 
 impl FittedFactor {
+    fn builds_on_request(&self) -> bool {
+        // Whether a factor's columns are read is only known after selection
+        matches!(
+            &self.factor.kind,
+            FactorKind::Call {
+                transform: Transform::C(_) | Transform::Interaction(_),
+                ..
+            }
+        )
+    }
+
     /// Indicate requested but unbuilt factors
     fn unbuilt(&self, requested: &dyn Fn(&str) -> bool) -> Vec<bool> {
         let products = matches!(
@@ -1588,7 +1599,7 @@ fn fit_and_transform_factors(
     let mut transformed = Vec::with_capacity(scheduled.len());
 
     for factor in scheduled {
-        let fitted = match &factor.kind {
+        let mut fitted = match &factor.kind {
             FactorKind::Literal(_) => {
                 FittedFactor::new(Arc::clone(factor), &[], FactorData::unbuilt(None, 1))?
             }
@@ -1605,11 +1616,6 @@ fn fit_and_transform_factors(
                 transform,
                 arguments,
             } => {
-                if transform.fit_reads_columns() {
-                    for argument in arguments {
-                        build_factor(&mut transformed, argument, data, true, &|_| true)?;
-                    }
-                }
                 let arguments = arguments
                     .iter()
                     .map(|argument| lookup_factor(&transformed, argument, true))
@@ -1631,6 +1637,9 @@ fn fit_and_transform_factors(
                 FittedFactor::new(factor, &arguments, output)?
             }
         };
+        if !fitted.builds_on_request() {
+            fitted.build(&transformed, data, &vec![true; fitted.metadata.len()])?;
+        }
         transformed.push(fitted);
     }
     Ok(transformed)
@@ -1679,11 +1688,6 @@ fn transform_factors(
                 transform,
                 arguments,
             } => {
-                if transform.transform_reads_columns() {
-                    for argument in arguments {
-                        build_factor(&mut transformed, argument, data, false, &|_| true)?;
-                    }
-                }
                 let arguments = arguments
                     .iter()
                     .map(|argument| lookup_factor(&transformed, argument, false))
@@ -1701,9 +1705,8 @@ fn transform_factors(
             }
         };
         let mut fitted = FittedFactor::new(Arc::clone(factor), &arguments, output)?;
-        // Build a variable eagerly for validity mask
-        if matches!(factor.kind, FactorKind::Variable(_)) {
-            fitted.build(&transformed, data, &[true])?;
+        if !fitted.builds_on_request() {
+            fitted.build(&transformed, data, &vec![true; fitted.metadata.len()])?;
         }
         transformed.push(fitted);
     }
