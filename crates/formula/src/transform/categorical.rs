@@ -690,12 +690,16 @@ impl CategoricalState {
 mod tests {
     use super::*;
     use crate::fit::{Fit, Fitted};
-    use crate::transform::{FactorData, Transform, indicators};
+    use crate::transform::{Codes, FactorData, Transform};
     use polars::prelude::{
         CategoricalPhysical, Categories, Column, DataFrame, FrozenCategories, StringChunked,
     };
     use polars_arrow::array::Utf8ViewArray;
     use polars_arrow::bitmap::Bitmap;
+
+    fn indicators(codes: &Codes) -> Result<DataFrame, TransformError> {
+        codes.indicators(&vec![true; codes.kept() as usize])
+    }
 
     fn native_dtypes() -> Vec<DataType> {
         let categorical = DataType::from_categories(Categories::random(
@@ -786,7 +790,8 @@ mod tests {
         for dtype in native_dtypes() {
             let training = [Column::new("x".into(), ["b", "d", "b"]).cast(&dtype)?];
             let prepared_training = prepare(&training);
-            let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &prepared_training)?;
+            let (fitted, _) =
+                Fitted::fit_transform(CategoricalDefinition::new(None, None), &prepared_training)?;
             let output = indicators(&fitted.transform(&prepared_training)?)?;
 
             assert_eq!(labels(&fitted), ["b", "d"]);
@@ -825,7 +830,8 @@ mod tests {
             (strings.cast(&enumeration)?, ["c", "a", "b"]),
         ] {
             let prepared = prepare(&[input]);
-            let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &prepared)?;
+            let (fitted, _) =
+                Fitted::fit_transform(CategoricalDefinition::new(None, None), &prepared)?;
             assert_eq!(labels(&fitted), expected);
         }
         Ok(())
@@ -835,7 +841,8 @@ mod tests {
     fn native_unknown_levels_and_nulls_produce_null_indicators() -> Result<(), TransformError> {
         for dtype in native_dtypes() {
             let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
-            let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
+            let (fitted, _) =
+                Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
             let input = [Column::new(
                 "x".into(),
                 [Some("b"), Some("a"), None, Some("d"), Some("c")],
@@ -859,7 +866,7 @@ mod tests {
         for dtype in native_dtypes() {
             let training = prepare(&[Column::new("x".into(), ["d", "b"]).cast(&dtype)?]);
             let reference = Scalar::from(PlSmallStr::from_static("b"));
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 CategoricalDefinition::new(
                     Some(LevelSelection::Omit(Levels::Scalar(reference))),
                     None,
@@ -881,7 +888,7 @@ mod tests {
         for dtype in native_dtypes() {
             let training = prepare(&[Column::new("x".into(), ["d", "b"]).cast(&dtype)?]);
             let reference = Scalar::from(PlSmallStr::from_static("a"));
-            let error = Fitted::fit(
+            let error = Fitted::fit_transform(
                 CategoricalDefinition::new(
                     Some(LevelSelection::Omit(Levels::Scalar(reference))),
                     None,
@@ -906,7 +913,7 @@ mod tests {
             assert!(mapping.get_cat("missing").is_none());
             let reference = Scalar::from(PlSmallStr::from_static("missing"));
             assert!(matches!(
-                Fitted::fit(
+                Fitted::fit_transform(
                     CategoricalDefinition::new(
                         Some(LevelSelection::Omit(Levels::Scalar(reference))),
                         None
@@ -924,7 +931,7 @@ mod tests {
     fn categorical_dictionary_growth_preserves_fitted_schema() -> Result<(), TransformError> {
         let dtype = native_dtypes().remove(0);
         let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
-        let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
+        let (fitted, _) = Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
         let original = indicators(&fitted.transform(&training)?)?;
         let input = [Column::new("x".into(), ["new", "b", "a"]).cast(&dtype)?];
         let prepared_input = prepare(&input);
@@ -951,7 +958,8 @@ mod tests {
             DataType::from_frozen_categories(FrozenCategories::new(["b", "a", "c", "d"])?),
         ]) {
             let training = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&dtype)?]);
-            let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
+            let (fitted, _) =
+                Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
             let input = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&incompatible)?]);
             assert!(matches!(
                 fitted.transform(&input),
@@ -967,7 +975,8 @@ mod tests {
         for dtype in native_dtypes() {
             for values in [vec![], vec![None::<&str>, None]] {
                 let training = prepare(&[Column::new("x".into(), values).cast(&dtype)?]);
-                let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
+                let (fitted, _) =
+                    Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
                 let input =
                     prepare(&[Column::new("x".into(), [Some("a"), None, Some("b")]).cast(&dtype)?]);
                 assert_eq!(indicators(&fitted.transform(&input)?)?.shape(), (3, 0));
@@ -981,7 +990,8 @@ mod tests {
     {
         for dtype in native_dtypes() {
             let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
-            let fitted = Fitted::fit(CategoricalDefinition::new(None, None), &training)?;
+            let (fitted, _) =
+                Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
             let original = indicators(&fitted.transform(&training)?)?;
             for values in [vec![], vec![None::<&str>, None]] {
                 let height = values.len();
@@ -1003,7 +1013,7 @@ mod tests {
         for dtype in native_dtypes() {
             let training = prepare(&[Column::new("x".into(), ["b", "b"]).cast(&dtype)?]);
             let reference = Scalar::from(PlSmallStr::from_static("b"));
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 CategoricalDefinition::new(
                     Some(LevelSelection::Omit(Levels::Scalar(reference))),
                     None,
@@ -1101,11 +1111,9 @@ mod tests {
             transform.transform(&arguments.each_ref()),
             Err(crate::FitError::NotFitted)
         ));
-        let (transform, _) = transform.fit(&arguments.each_ref())?;
+        let (transform, _) = transform.fit_transform(&arguments.each_ref())?;
         let output = transform.transform(&arguments.each_ref()).unwrap();
-        let frame = transform
-            .build(&arguments.each_ref(), output.codes())
-            .unwrap();
+        let frame = indicators(output.codes().unwrap())?;
         assert_output(&frame, &[&[Some(false), Some(true)]]);
         Ok(())
     }
@@ -1154,7 +1162,7 @@ mod tests {
             Err(crate::FitError::NotFitted)
         ));
         assert!(matches!(
-            transform.fit(&input),
+            transform.fit_transform(&input),
             Err(TransformError::InvalidParameter(_))
         ));
         assert!(matches!(
@@ -1200,11 +1208,11 @@ mod tests {
         );
         let training = prepare(&[Column::new("group".into(), ["a", "b"])]);
         let invalid = prepare(&[Column::new("group".into(), ["b", "c"])]);
-        let transform = Fit::Fitted(Fitted::fit(definition.clone(), &training)?);
+        let transform = Fit::Fitted(Fitted::fit_transform(definition.clone(), &training)?.0);
         let original = indicators(&transform.transform(&training).unwrap())?;
 
         assert!(matches!(
-            transform.fit(&invalid),
+            transform.fit_transform(&invalid),
             Err(TransformError::InvalidParameter(_))
         ));
         assert!(indicators(&transform.transform(&training).unwrap())?.equals_missing(&original));
@@ -1227,7 +1235,7 @@ mod tests {
             )];
             let prepared_input = prepare(&input);
             let definition = CategoricalDefinition::new(None, None);
-            let fitted = Fitted::fit(definition, &training)?;
+            let (fitted, _) = Fitted::fit_transform(definition, &training)?;
             let output = indicators(&fitted.transform(&prepared_input)?)?;
             let mut expected = vec![
                 [Some(true), Some(false), None, None],
@@ -1262,7 +1270,7 @@ mod tests {
             )];
             let prepared_input = prepare(&input);
             let reference = Scalar::from(PlSmallStr::from_static("a"));
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 CategoricalDefinition::new(
                     Some(LevelSelection::Omit(Levels::Scalar(reference))),
                     None,
@@ -1305,7 +1313,7 @@ mod tests {
             Scalar::from(PlSmallStr::from_static("d")),
             Scalar::from(PlSmallStr::from_static("b")),
         ]);
-        let fitted = Fitted::fit(
+        let (fitted, _) = Fitted::fit_transform(
             CategoricalDefinition::new(Some(LevelSelection::Keep(keep)), None),
             &training,
         )?;
@@ -1403,10 +1411,10 @@ mod tests {
         let omit = |level, input| {
             let definition =
                 CategoricalDefinition::new(Some(LevelSelection::Omit(Levels::Scalar(level))), None);
-            Fitted::fit(definition, &prepare(input))
+            Fitted::fit_transform(definition, &prepare(input))
         };
-        assert_eq!(labels(&omit(Scalar::from(1.0_f64), &integers)?), ["2"]);
-        assert_eq!(labels(&omit(Scalar::from(1_i64), &floats)?), ["2.0"]);
+        assert_eq!(labels(&omit(Scalar::from(1.0_f64), &integers)?.0), ["2"]);
+        assert_eq!(labels(&omit(Scalar::from(1_i64), &floats)?.0), ["2.0"]);
         for (level, input) in [
             (Scalar::from(1.5_f64), &integers),
             (Scalar::from(1e300_f64), &integers),
@@ -1551,9 +1559,9 @@ mod tests {
         let input = [Column::new("group".into(), ["a", "b", "c"])];
         let prepared_input = prepare(&input);
         let definition = CategoricalDefinition::new(None, None);
-        let original = Fit::Fitted(Fitted::fit(definition, &first)?);
+        let original = Fit::Fitted(Fitted::fit_transform(definition, &first)?.0);
         let original_output = indicators(&original.transform(&prepared_input).unwrap())?;
-        let transform = original.fit(&second)?;
+        let (transform, _) = original.fit_transform(&second)?;
         assert!(
             indicators(&original.transform(&prepared_input).unwrap())?
                 .equals_missing(&original_output)
@@ -1600,7 +1608,8 @@ mod tests {
             // A single-member bin renames its level
             (PlSmallStr::from_static("x"), Levels::Scalar(text("c"))),
         ];
-        let fitted = Fitted::fit(CategoricalDefinition::new(None, Some(bins)), &training)?;
+        let (fitted, _) =
+            Fitted::fit_transform(CategoricalDefinition::new(None, Some(bins)), &training)?;
         let output = indicators(&fitted.transform(&prepare(&input))?)?;
 
         assert_eq!(labels(&fitted), ["a", "db", "x"]);
@@ -1646,7 +1655,7 @@ mod tests {
                 ["a", "c"],
             ),
         ] {
-            let fitted = Fitted::fit(
+            let (fitted, _) = Fitted::fit_transform(
                 CategoricalDefinition::new(Some(selection), bins()),
                 &training,
             )?;
@@ -1658,7 +1667,8 @@ mod tests {
             PlSmallStr::from_static("all"),
             Levels::List(vec![text("a"), text("b"), text("c"), text("d")]),
         )];
-        let fitted = Fitted::fit(CategoricalDefinition::new(None, Some(all)), &training)?;
+        let (fitted, _) =
+            Fitted::fit_transform(CategoricalDefinition::new(None, Some(all)), &training)?;
         assert_eq!(indicators(&fitted.transform(&training)?)?.width(), 1);
         Ok(())
     }
@@ -1673,7 +1683,7 @@ mod tests {
             )])
         };
 
-        let named = Fitted::fit(
+        let (named, _) = Fitted::fit_transform(
             CategoricalDefinition::new(
                 Some(LevelSelection::Omit(Levels::Scalar(text("1")))),
                 bins(),

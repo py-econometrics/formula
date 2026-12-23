@@ -379,7 +379,7 @@ mod tests {
         let encode = |training: &Column, values: &Column| {
             let (transform, _) =
                 Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None)))
-                    .fit(&[&FactorData::from(training.clone())])
+                    .fit_transform(&[&FactorData::from(training.clone())])
                     .unwrap();
             transform
                 .transform(&[&FactorData::from(values.clone())])
@@ -404,7 +404,7 @@ mod tests {
 
             let [left, right] = [0, 1].map(|index| encode(&training[index], &training[index]));
             let (interaction, _) = Transform::Interaction(Fit::Unfitted(InteractionDefinition))
-                .fit(&[&left, &right])
+                .fit_transform(&[&left, &right])
                 .unwrap();
             let [left, right] = [0, 1].map(|index| encode(&training[index], &input[index]));
             let output = interaction.transform(&[&left, &right]).unwrap();

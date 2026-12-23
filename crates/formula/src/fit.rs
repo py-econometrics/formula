@@ -17,9 +17,12 @@ pub(crate) trait Definition<S> {
 }
 
 impl<D: Definition<S>, S> Fitted<D, S> {
-    pub(crate) fn fit(definition: D, input: &D::Input) -> Result<Self, D::Error> {
-        let state = definition.fit(input)?;
-        Ok(Self { definition, state })
+    pub(crate) fn fit_transform(
+        definition: D,
+        input: &D::Input,
+    ) -> Result<(Self, D::Output), D::Error> {
+        let (state, output) = definition.fit_transform(input)?;
+        Ok((Self { definition, state }, output))
     }
 
     pub(crate) fn transform(&self, input: &D::Input) -> Result<D::Output, D::Error> {
@@ -29,15 +32,9 @@ impl<D: Definition<S>, S> Fitted<D, S> {
 }
 
 impl<D: Definition<S> + Clone, S> Fit<D, S> {
-    pub(crate) fn fit(&self, input: &D::Input) -> Result<Self, D::Error> {
-        let fitted = Fitted::fit(self.definition().clone(), input)?;
-        Ok(Self::Fitted(fitted))
-    }
-
     pub(crate) fn fit_transform(&self, input: &D::Input) -> Result<(Self, D::Output), D::Error> {
-        let definition = self.definition().clone();
-        let (state, output) = definition.fit_transform(input)?;
-        Ok((Self::Fitted(Fitted { definition, state }), output))
+        let (fitted, output) = Fitted::fit_transform(self.definition().clone(), input)?;
+        Ok((Self::Fitted(fitted), output))
     }
 }
 

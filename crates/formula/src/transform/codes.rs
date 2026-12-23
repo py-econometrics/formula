@@ -1,7 +1,9 @@
+use super::TransformError;
+use super::input::output_column_name;
 use polars::prelude::{
     BooleanChunked, Column, DataFrame, DataType, IntoColumn, IntoLazy, JoinType, MaintainOrderJoin,
-    NULL, PlSmallStr, PolarsResult, Scalar, Series, UniqueKeepStrategy, all_horizontal, col,
-    dtype_cols, lit, when,
+    NULL, PolarsResult, Scalar, Series, UniqueKeepStrategy, all_horizontal, col, dtype_cols, lit,
+    when,
 };
 use polars_arrow::array::BooleanArray;
 use polars_arrow::bitmap::MutableBitmap;
@@ -185,25 +187,21 @@ impl Codes {
         })
     }
 
-    /// Builds indicator columns while skipping `None` slots.
-    pub(super) fn indicators(
-        &self,
-        columns: impl IntoIterator<Item = Option<PlSmallStr>>,
-    ) -> PolarsResult<DataFrame> {
-        let mut names = Vec::new();
-        let mut bitmap_indices = vec![None; self.kept as usize];
-        for (code, name) in columns.into_iter().enumerate() {
-            if let Some(name) = name {
-                bitmap_indices[code] = Some(names.len());
-                names.push(name);
-            }
-        }
-        if names.is_empty() {
+    /// Builds the indicators marked in `columns`
+    pub(crate) fn indicators(&self, columns: &[bool]) -> Result<DataFrame, TransformError> {
+        let requested = (0..columns.len())
+            .filter(|&code| columns[code])
+            .collect::<Vec<_>>();
+        if requested.is_empty() {
             return Ok(DataFrame::empty_with_height(self.codes.len()));
+        }
+        let mut bitmap_indices = vec![None; columns.len()];
+        for (index, &code) in requested.iter().enumerate() {
+            bitmap_indices[code] = Some(index);
         }
 
         let codes = self.codes.as_materialized_series().u32()?;
-        let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); names.len()];
+        let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); requested.len()];
         let values = codes
             .downcast_iter()
             .flat_map(|array| array.values().iter());
@@ -216,14 +214,14 @@ impl Codes {
         let validity = codes.rechunk_validity();
         let indicators = bitmaps
             .into_iter()
-            .zip(names)
-            .map(|(bitmap, name)| {
+            .zip(requested)
+            .map(|(bitmap, code)| {
                 let array =
                     BooleanArray::new(ArrowDataType::Boolean, bitmap.into(), validity.clone());
-                BooleanChunked::with_chunk(name, array).into_column()
+                BooleanChunked::with_chunk(output_column_name(code), array).into_column()
             })
             .collect();
-        DataFrame::new(codes.len(), indicators)
+        Ok(DataFrame::new(codes.len(), indicators)?)
     }
 
     pub(crate) fn codes(&self) -> &Column {
@@ -252,22 +250,20 @@ mod tests {
         let kept: [&[usize]; 2] = [&[0], &[1]];
         let omitted: [&[usize]; 1] = [&[2]];
         let codes = Codes::new(&input, &levels, kept.into_iter(), omitted.into_iter()).unwrap();
-        let indicators = codes
-            .indicators(["a", "b"].map(|name| Some(name.into())))
-            .unwrap();
+        let indicators = codes.indicators(&[true, true]).unwrap();
         assert_eq!(codes.kept(), 2);
         assert_eq!(codes.count(), 3);
         let expected = polars::df!(
-            "a" => [Some(true), Some(false), Some(false), None],
-            "b" => [Some(false), Some(true), Some(false), None],
+            output_column_name(0) => [Some(true), Some(false), Some(false), None],
+            output_column_name(1) => [Some(false), Some(true), Some(false), None],
         )
         .unwrap();
         assert_eq!(indicators.width(), 2);
         assert!(indicators.equals_missing(&expected));
 
-        let selected = codes.indicators([None, Some("b".into())]).unwrap();
-        assert!(selected.equals_missing(&expected.select(["b"]).unwrap()));
-        assert_eq!(codes.indicators([None, None]).unwrap().shape(), (4, 0));
+        let selected = codes.indicators(&[false, true]).unwrap();
+        assert!(selected.equals_missing(&expected.select([output_column_name(1)]).unwrap()));
+        assert_eq!(codes.indicators(&[false, false]).unwrap().shape(), (4, 0));
     }
 
     #[test]
@@ -296,12 +292,10 @@ mod tests {
             kept: 2,
             count: 3,
         };
-        let indicators = codes
-            .indicators(["a", "b"].map(|name| Some(name.into())))
-            .unwrap();
+        let indicators = codes.indicators(&[true, true]).unwrap();
         let expected = polars::df!(
-            "a" => [Some(true), None, Some(false), Some(false)],
-            "b" => [Some(false), None, Some(true), Some(false)],
+            output_column_name(0) => [Some(true), None, Some(false), Some(false)],
+            output_column_name(1) => [Some(false), None, Some(true), Some(false)],
         )
         .unwrap();
         assert!(indicators.equals_missing(&expected));
