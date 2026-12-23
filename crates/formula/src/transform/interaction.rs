@@ -3,13 +3,14 @@ use super::input::{argument_column_name, output_column_name};
 use super::{ArgumentCount, FactorData, TransformDefinition, TransformError};
 use crate::fit::{Definition, Fit, FitError};
 use polars::prelude::{
-    Column, DataFrame, DataType, Expr, IntoColumn, IntoLazy, PlSmallStr, PolarsResult,
-    UInt32Chunked, col, lit, when,
+    DataFrame, DataType, Expr, IntoColumn, IntoLazy, PlSmallStr, PolarsResult, UInt32Chunked, col,
+    lit, when,
 };
 use polars_arrow::array::PrimitiveArray;
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and;
 use polars_arrow::datatypes::ArrowDataType;
+use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct InteractionDefinition;
@@ -54,23 +55,22 @@ impl InteractionState {
         &self,
         left: &FactorData,
         right: &FactorData,
-        columns: &[bool],
+        columns: &BTreeSet<usize>,
     ) -> Result<DataFrame, TransformError> {
-        let [left_columns, right_columns] =
-            [left, right].map(|argument| argument.frame().columns());
-        let height = left.frame().height();
+        let [left_columns, right_columns] = [left, right].map(FactorData::columns);
         // Get faster multiplication by removing validity mask (before re-applying it at the end)
         let validities = left_columns
             .iter()
             .chain(right_columns)
-            .map(Column::rechunk_validity)
+            .map(|column| column.as_ref()?.rechunk_validity())
             .collect::<Vec<_>>();
         let inputs = left_columns
             .iter()
             .chain(right_columns)
             .zip(&validities)
             .enumerate()
-            .map(|(index, (column, validity))| {
+            .filter_map(|(index, (column, validity))| {
+                let column = column.as_ref()?;
                 let column = match validity {
                     Some(_) => column
                         .as_materialized_series()
@@ -78,7 +78,7 @@ impl InteractionState {
                         .into_column(),
                     None => column.clone(),
                 };
-                column.with_name(argument_column_name(index))
+                Some(column.with_name(argument_column_name(index)))
             })
             .collect();
         // The columns of an argument with codes are indicator columns
@@ -87,7 +87,7 @@ impl InteractionState {
         let (products, factors): (Vec<_>, Vec<_>) = self
             .argument_columns()
             .enumerate()
-            .filter(|&(position, _)| columns[position])
+            .filter(|(position, _)| columns.contains(position))
             .map(|(position, (left, right))| {
                 let indices = [left, left_columns.len() + right];
                 let [left, right] = indices.map(|index| col(argument_column_name(index)));
@@ -99,12 +99,8 @@ impl InteractionState {
                 (product.alias(output_column_name(position)), indices)
             })
             .unzip();
-        // A selection without expressions has no rows
-        if products.is_empty() {
-            return Ok(DataFrame::empty_with_height(height));
-        }
         // Polars evaluates the expressions of one selection in parallel
-        let frame = DataFrame::new(height, inputs)?
+        let frame = DataFrame::new_infer_height(inputs)?
             .lazy()
             .select(products)
             .collect()?;
@@ -123,7 +119,7 @@ impl InteractionState {
                 }
             })
             .collect();
-        Ok(DataFrame::new(height, products)?)
+        Ok(DataFrame::new_infer_height(products)?)
     }
 }
 
@@ -251,15 +247,10 @@ impl TransformDefinition for InteractionDefinition {
 }
 
 impl Fit<InteractionDefinition, InteractionState> {
-    pub(crate) fn is_mixed(&self) -> bool {
-        matches!(self.state(), Some(InteractionState::Mixed { .. }))
-    }
-
-    /// Builds the products marked in `columns`
     pub(crate) fn build_products(
         &self,
         arguments: &[&FactorData],
-        columns: &[bool],
+        columns: &BTreeSet<usize>,
     ) -> Result<DataFrame, FitError<TransformError>> {
         let state = self.state().ok_or(FitError::NotFitted)?;
         let [left, right] = arguments else {
@@ -332,6 +323,7 @@ mod tests {
     use super::*;
     use crate::fit::Fit;
     use crate::transform::{CategoricalDefinition, Transform};
+    use polars::prelude::Column;
 
     /// The data of a categorical factor with the given codes, numbers of kept and of all codes,
     /// and no columns
@@ -434,7 +426,7 @@ mod tests {
         let inputs = [left, right];
         let state = InteractionDefinition.fit(&inputs).unwrap();
         let codes = InteractionDefinition.transform(&state, &inputs).unwrap();
-        let columns = vec![true; state.argument_columns().count()];
+        let columns = (0..state.argument_columns().count()).collect();
         (
             state.products(&inputs[0], &inputs[1], &columns).unwrap(),
             codes,
@@ -512,7 +504,7 @@ mod tests {
             FactorData::new(DataFrame::empty_with_height(3), Some(codes)),
         ] {
             let (frame, _) = interact(left, values.clone());
-            assert_eq!(frame.shape(), (3, 0));
+            assert_eq!(frame.width(), 0);
         }
     }
 

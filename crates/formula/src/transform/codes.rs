@@ -8,6 +8,7 @@ use polars::prelude::{
 use polars_arrow::array::BooleanArray;
 use polars_arrow::bitmap::MutableBitmap;
 use polars_arrow::datatypes::ArrowDataType;
+use std::collections::BTreeSet;
 
 /// The column of a mapping frame that holds each tuple's code
 pub(super) const CODE_COLUMN: &str = "__code";
@@ -187,21 +188,21 @@ impl Codes {
         })
     }
 
-    /// Builds the indicators marked in `columns`
-    pub(crate) fn indicators(&self, columns: &[bool]) -> Result<DataFrame, TransformError> {
-        let requested = (0..columns.len())
-            .filter(|&code| columns[code])
-            .collect::<Vec<_>>();
-        if requested.is_empty() {
+    /// Builds the indicators in `columns`
+    pub(crate) fn indicators(
+        &self,
+        columns: &BTreeSet<usize>,
+    ) -> Result<DataFrame, TransformError> {
+        if columns.is_empty() {
             return Ok(DataFrame::empty_with_height(self.codes.len()));
         }
-        let mut bitmap_indices = vec![None; columns.len()];
-        for (index, &code) in requested.iter().enumerate() {
+        let mut bitmap_indices = vec![None; self.kept as usize];
+        for (index, &code) in columns.iter().enumerate() {
             bitmap_indices[code] = Some(index);
         }
 
         let codes = self.codes.as_materialized_series().u32()?;
-        let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); requested.len()];
+        let mut bitmaps = vec![MutableBitmap::from_len_zeroed(codes.len()); columns.len()];
         let values = codes
             .downcast_iter()
             .flat_map(|array| array.values().iter());
@@ -214,8 +215,8 @@ impl Codes {
         let validity = codes.rechunk_validity();
         let indicators = bitmaps
             .into_iter()
-            .zip(requested)
-            .map(|(bitmap, code)| {
+            .zip(columns)
+            .map(|(bitmap, &code)| {
                 let array =
                     BooleanArray::new(ArrowDataType::Boolean, bitmap.into(), validity.clone());
                 BooleanChunked::with_chunk(output_column_name(code), array).into_column()
@@ -250,7 +251,7 @@ mod tests {
         let kept: [&[usize]; 2] = [&[0], &[1]];
         let omitted: [&[usize]; 1] = [&[2]];
         let codes = Codes::new(&input, &levels, kept.into_iter(), omitted.into_iter()).unwrap();
-        let indicators = codes.indicators(&[true, true]).unwrap();
+        let indicators = codes.indicators(&BTreeSet::from([0, 1])).unwrap();
         assert_eq!(codes.kept(), 2);
         assert_eq!(codes.count(), 3);
         let expected = polars::df!(
@@ -261,9 +262,9 @@ mod tests {
         assert_eq!(indicators.width(), 2);
         assert!(indicators.equals_missing(&expected));
 
-        let selected = codes.indicators(&[false, true]).unwrap();
+        let selected = codes.indicators(&BTreeSet::from([1])).unwrap();
         assert!(selected.equals_missing(&expected.select([output_column_name(1)]).unwrap()));
-        assert_eq!(codes.indicators(&[false, false]).unwrap().shape(), (4, 0));
+        assert_eq!(codes.indicators(&BTreeSet::new()).unwrap().shape(), (4, 0));
     }
 
     #[test]
@@ -292,7 +293,7 @@ mod tests {
             kept: 2,
             count: 3,
         };
-        let indicators = codes.indicators(&[true, true]).unwrap();
+        let indicators = codes.indicators(&BTreeSet::from([0, 1])).unwrap();
         let expected = polars::df!(
             output_column_name(0) => [Some(true), None, Some(false), Some(false)],
             output_column_name(1) => [Some(false), None, Some(true), Some(false)],

@@ -32,7 +32,7 @@ pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
 use crate::transform::state::ExportState;
 use polars::error::PolarsError;
-use polars::prelude::{Column, DataFrame, IntoColumn, PlSmallStr, PolarsResult, Scalar};
+use polars::prelude::{Column, DataFrame, IntoColumn, PlSmallStr, Scalar};
 use polars_arrow::bitmap::Bitmap;
 
 fn call_name<'a>(name: &str, arguments: impl IntoIterator<Item = &'a str>) -> PlSmallStr {
@@ -49,26 +49,23 @@ pub enum ParameterValue {
 
 #[derive(Clone, Debug)]
 pub(crate) struct FactorData {
-    /// The factor's columns, `None` if unbuilt
-    frame: Option<DataFrame>,
+    /// The factor's columns, `None` where unbuilt
+    columns: Vec<Option<Column>>,
     codes: Option<Codes>,
-    width: usize,
 }
 
 impl FactorData {
     pub(crate) fn new(frame: DataFrame, codes: Option<Codes>) -> Self {
         Self {
-            width: frame.width(),
-            frame: Some(frame),
+            columns: frame.into_columns().into_iter().map(Some).collect(),
             codes,
         }
     }
 
     pub(crate) fn unbuilt(codes: Option<Codes>, width: usize) -> Self {
         Self {
-            frame: None,
+            columns: vec![None; width],
             codes,
-            width,
         }
     }
 
@@ -76,41 +73,46 @@ impl FactorData {
         self.codes.as_ref()
     }
 
-    /// All of the factor's columns
-    pub(crate) fn frame(&self) -> &DataFrame {
-        self.frame
-            .as_ref()
-            .filter(|frame| frame.width() == self.width)
-            .expect("a factor's columns are built before they're read")
+    pub(crate) fn frame(&self) -> DataFrame {
+        let columns = self
+            .columns
+            .iter()
+            .cloned()
+            .collect::<Option<_>>()
+            .expect("a factor's columns are built before they're read");
+        DataFrame::new_infer_height(columns)
+            .expect("a factor's columns have distinct names and the same height")
     }
 
-    /// The factor's columns that are built
-    pub(crate) fn built(&self) -> Option<&DataFrame> {
-        self.frame.as_ref()
+    pub(crate) fn columns(&self) -> &[Option<Column>] {
+        &self.columns
+    }
+
+    pub(crate) fn set_column(&mut self, position: usize, column: Column) {
+        self.columns[position] = Some(column);
+    }
+
+    pub(crate) fn with_names(self, names: impl IntoIterator<Item = PlSmallStr>) -> Self {
+        let columns = self
+            .columns
+            .into_iter()
+            .zip(names)
+            .map(|(column, name)| Some(column?.with_name(name)))
+            .collect();
+        Self { columns, ..self }
     }
 
     pub(crate) fn width(&self) -> usize {
-        self.width
+        self.columns.len()
     }
 
-    pub(crate) fn set_frame(&mut self, frame: DataFrame) {
-        self.frame = Some(frame);
-    }
-
-    pub(crate) fn nullify_rows(&mut self, valid: &Bitmap) -> PolarsResult<()> {
+    pub(crate) fn nullify_rows(&mut self, valid: &Bitmap) {
         if let Some(codes) = &mut self.codes {
             codes.codes = nullify_rows(&codes.codes, valid);
         }
-        if let Some(frame) = &self.frame {
-            let height = frame.height();
-            let columns = frame
-                .columns()
-                .iter()
-                .map(|column| nullify_rows(column, valid))
-                .collect();
-            self.frame = Some(DataFrame::new(height, columns)?);
+        for column in self.columns.iter_mut().flatten() {
+            *column = nullify_rows(column, valid);
         }
-        Ok(())
     }
 }
 
@@ -242,7 +244,7 @@ impl Transform {
     fn input(&self, arguments: &[&FactorData]) -> Result<PreparedInput, TransformError> {
         let inputs = arguments
             .iter()
-            .flat_map(|argument| argument.frame().columns().iter().cloned())
+            .flat_map(|argument| argument.frame().into_columns())
             .collect::<Vec<_>>();
         PreparedInput::new(&inputs, self.definition().deduplicate_inputs())
     }
