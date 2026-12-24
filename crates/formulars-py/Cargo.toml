@@ -1,11 +1,11 @@
 [package]
-name = "formula-py"
+name = "formulars-py"
 version.workspace = true
 edition = "2024"
 publish = false
 
 [lib]
-name = "_formula"
+name = "_formulars"
 crate-type = ["cdylib"]
 
 [features]
@@ -13,7 +13,7 @@ crate-type = ["cdylib"]
 testing = []
 
 [dependencies]
-formula = { path = "../formula" }
+formulars = { path = "../formulars" }
 pyo3 = "0.29"
 pyo3-polars = { version = "0.28", default-features = false, features = ["dtype-categorical"] }
 polars = { version = "0.55.2", default-features = false }

@@ -2,7 +2,7 @@
 
 mod results;
 
-use formula::{ColumnSelection, FittedFormulas, Role, parse};
+use formulars::{ColumnSelection, FittedFormulas, Role, parse};
 use polars::prelude::*;
 use results::{ModelShape, Operation, Output, Results, Sample};
 use std::env;

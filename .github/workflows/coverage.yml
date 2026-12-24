@@ -52,12 +52,12 @@ jobs:
       # Inline unit tests remain in the totals. This measures Rust tests of the
       # core crate; Python-driven execution and doctests are not included.
       - name: Run tests with coverage
-        run: cargo llvm-cov -p formula --locked --no-report
+        run: cargo llvm-cov --locked --no-report
       - name: Coverage summary
         shell: bash
         run: |
           mkdir -p target/llvm-cov
-          cargo llvm-cov report -p formula --color never | tee target/llvm-cov/summary.txt
+          cargo llvm-cov report --color never | tee target/llvm-cov/summary.txt
           {
             echo '## Rust coverage'
             echo
@@ -71,15 +71,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Generate HTML and LCOV reports
         run: |
-          cargo llvm-cov report -p formula --html
-          cargo llvm-cov report -p formula --lcov --output-path target/llvm-cov/lcov.info
-          cargo llvm-cov report -p formula --json --summary-only --output-path target/llvm-cov/candidate.json
+          cargo llvm-cov report --html
+          cargo llvm-cov report --lcov --output-path target/llvm-cov/lcov.info
+          cargo llvm-cov report --json --summary-only --output-path target/llvm-cov/candidate.json
       - name: Measure PR base coverage
         if: github.event_name == 'pull_request'
         working-directory: coverage-base
         run: |
-          cargo llvm-cov -p formula --locked --no-report
-          cargo llvm-cov report -p formula --json --summary-only --output-path ../target/llvm-cov/base.json
+          cargo llvm-cov --locked --no-report
+          cargo llvm-cov report --json --summary-only --output-path ../target/llvm-cov/base.json
       - name: Reject function coverage regressions
         if: github.event_name == 'pull_request'
         shell: bash

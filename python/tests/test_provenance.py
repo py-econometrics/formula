@@ -4,7 +4,7 @@ import polars
 import pytest
 from polars.testing import assert_series_equal
 
-import formula
+import formulars
 
 
 @pytest.fixture
@@ -31,8 +31,8 @@ def test_categorical_omit_scalar_and_list(argument, parameter, remaining, dtype)
     training = polars.DataFrame(
         {"y": [1.0, 2.0, 3.0], "g": polars.Series(["a", "b", "c"], dtype=dtype)}
     )
-    model = formula.parse(f"y ~ C(g, omit={argument}) - 1").fit(training)[0]
-    (term,) = model.terms(formula.Role.Independent)
+    model = formulars.parse(f"y ~ C(g, omit={argument}) - 1").fit(training)[0]
+    (term,) = model.terms(formulars.Role.Independent)
     call = term.factors[0].call
     assert call is not None
     assert call.parameters == {"omit": parameter}
@@ -41,10 +41,10 @@ def test_categorical_omit_scalar_and_list(argument, parameter, remaining, dtype)
         f"C(g, omit={argument})[`{level}`]" for level in remaining
     ]
 
-    prediction = model.select(formula.Role.Independent).transform(
+    prediction = model.select(formulars.Role.Independent).transform(
         polars.DataFrame({"g": polars.Series(["a", "b", "c", None], dtype=dtype)})
     )
-    columns = prediction.columns(formula.Role.Independent)
+    columns = prediction.columns(formulars.Role.Independent)
     assert len(columns) == len(remaining)
     for column, level in zip(columns, remaining, strict=True):
         assert column.data.to_list() == [
@@ -53,8 +53,8 @@ def test_categorical_omit_scalar_and_list(argument, parameter, remaining, dtype)
 
 
 def test_categorical_bin_parameters_convert_to_a_dict(data):
-    model = formula.parse("y ~ C(g, bin={'ab': ['a', 'b']}) - 1").fit(data)[0]
-    (term,) = model.terms(formula.Role.Independent)
+    model = formulars.parse("y ~ C(g, bin={'ab': ['a', 'b']}) - 1").fit(data)[0]
+    (term,) = model.terms(formulars.Role.Independent)
     call = term.factors[0].call
     assert call is not None
     assert call.parameters == {"bin": {"ab": ["a", "b"]}}
@@ -63,24 +63,24 @@ def test_categorical_bin_parameters_convert_to_a_dict(data):
 @pytest.mark.parametrize("argument", ["['a', 'missing']", "['a', 1]"])
 def test_categorical_omit_validates_every_list_element(data, argument):
     with pytest.raises(ValueError):
-        formula.parse(f"y ~ C(g, omit={argument})").fit(data)
+        formulars.parse(f"y ~ C(g, omit={argument})").fit(data)
 
 
 @pytest.mark.parametrize("keyword", ["degree", "raw"])
 def test_polynomial_rejects_list_parameters(keyword):
     with pytest.raises(SyntaxError, match=keyword):
-        formula.parse(f"y ~ poly(x, {keyword}=[1])")
+        formulars.parse(f"y ~ poly(x, {keyword}=[1])")
 
 
 def test_selected_term_and_columns_survive_prediction_and_owner_deletion(data):
-    model = formula.parse("y ~ C(g, omit='a')*x").fit(data)[0]
-    selected = model.select_terms("x:C(g, omit='a')", formula.Role.Independent)
+    model = formulars.parse("y ~ C(g, omit='a')*x").fit(data)[0]
+    selected = model.select_terms("x:C(g, omit='a')", formulars.Role.Independent)
     prediction = selected.transform(
         polars.DataFrame({"g": ["c", "b", "new"], "x": [10.0, 20.0, 30.0]})
     )
-    terms = prediction.terms(role=formula.Role.Independent)
+    terms = prediction.terms(role=formulars.Role.Independent)
     assert isinstance(terms, tuple)
-    assert isinstance(prediction.columns(formula.Role.Independent), tuple)
+    assert isinstance(prediction.columns(formulars.Role.Independent), tuple)
     (term,) = terms
     del model, selected, prediction, terms
 
@@ -142,8 +142,8 @@ def test_categorical_keys_convert_to_python_values(values, dtype, key_type):
     data = polars.DataFrame(
         {"y": [1.0, 2.0], "g": polars.Series("g", values, dtype=dtype)}
     )
-    model = formula.parse("y ~ C(g) - 1").fit(data)[0]
-    columns = model.columns(formula.Role.Independent)
+    model = formulars.parse("y ~ C(g) - 1").fit(data)[0]
+    columns = model.columns(formulars.Role.Independent)
     assert len(columns) == 2
     for column, expected in zip(columns, values, strict=True):
         assert len(column.contributions) == 1
@@ -157,8 +157,8 @@ def test_categorical_keys_convert_to_python_values(values, dtype, key_type):
 
 def test_nested_transform_inputs_and_parameters():
     data = polars.DataFrame({"y": [1.0, 2.0, 3.0], "x": [1.0, math.e, math.exp(2)]})
-    model = formula.parse("y ~ poly(log(x), degree=2, raw=true) - 1").fit(data)[0]
-    columns = model.columns(formula.Role.Independent)
+    model = formulars.parse("y ~ poly(log(x), degree=2, raw=true) - 1").fit(data)[0]
+    columns = model.columns(formulars.Role.Independent)
     assert len(columns) == 2
     for column, basis in zip(columns, [1, 2], strict=True):
         assert len(column.contributions) == 1
@@ -186,8 +186,8 @@ def test_nested_transform_inputs_and_parameters():
 
 @pytest.mark.parametrize(("literal", "expected"), [("2", 2), ("2.0", 2.0)])
 def test_literal_transform_inputs_preserve_python_types(data, literal, expected):
-    model = formula.parse(f"y ~ add(x, {literal}) - 1").fit(data)[0]
-    column = model.columns(formula.Role.Independent)[0]
+    model = formulars.parse(f"y ~ add(x, {literal}) - 1").fit(data)[0]
+    column = model.columns(formulars.Role.Independent)[0]
     contribution = column.contributions[0]
     factor = contribution.factor
     assert contribution.key is None
@@ -208,8 +208,8 @@ def test_literal_transform_inputs_preserve_python_types(data, literal, expected)
 
 
 def test_provenance_properties_are_read_only_and_containers_are_copies(data):
-    model = formula.parse("y ~ C(g, omit='a') - 1").fit(data)[0]
-    term = model.terms(formula.Role.Independent)[0]
+    model = formulars.parse("y ~ C(g, omit='a') - 1").fit(data)[0]
+    term = model.terms(formulars.Role.Independent)[0]
     column = term.columns[0]
     contribution = column.contributions[0]
     factor = contribution.factor
@@ -247,8 +247,8 @@ def test_provenance_properties_are_read_only_and_containers_are_copies(data):
 
 def test_zero_column_term_has_empty_python_tuple():
     training = polars.DataFrame({"y": [1.0, 2.0], "g": ["a", "a"]})
-    model = formula.parse("y ~ C(g, omit='a')").fit(training)[0]
-    intercept, categorical = model.terms(formula.Role.Independent)
+    model = formulars.parse("y ~ C(g, omit='a')").fit(training)[0]
+    intercept, categorical = model.terms(formulars.Role.Independent)
     assert intercept.factors == ()
     assert categorical.columns == ()
     (factor,) = categorical.factors
@@ -263,25 +263,25 @@ def test_zero_column_term_has_empty_python_tuple():
 def test_zero_column_frame_export_preserves_height():
     data = polars.DataFrame({"y": [1.0, 2.0], "g": ["a", "a"]})
     selected = (
-        formula.parse("y ~ C(g, omit='a')")
+        formulars.parse("y ~ C(g, omit='a')")
         .fit(data)[0]
-        .select_terms("C(g, omit='a')", formula.Role.Independent)
+        .select_terms("C(g, omit='a')", formulars.Role.Independent)
     )
     assert selected.frame().shape == (data.height, 0)
 
 
 @pytest.mark.parametrize("accessor", ["columns", "terms"])
 def test_columns_and_terms_reject_invalid_roles(data, accessor):
-    model = formula.parse("y ~ x").fit(data)[0]
+    model = formulars.parse("y ~ x").fit(data)[0]
     with pytest.raises(TypeError):
         getattr(model, accessor)("Independent")
 
 
 def test_missing_role_has_no_terms_but_columns_raise(data):
-    model = formula.parse("y ~ x").fit(data)[0]
-    assert model.terms(formula.Role.FixedEffect) == ()
+    model = formulars.parse("y ~ x").fit(data)[0]
+    assert model.terms(formulars.Role.FixedEffect) == ()
     with pytest.raises(KeyError, match="FixedEffect"):
-        model.columns(formula.Role.FixedEffect)
+        model.columns(formulars.Role.FixedEffect)
 
 
 def test_varying_slope_provenance_survives_owner_deletion():
@@ -295,15 +295,15 @@ def test_varying_slope_provenance_survives_owner_deletion():
             "exposure": [0.5, 1.0, 1.5],
         }
     )
-    model = formula.parse("y ~ x | firm:year[log(time), exposure]").fit(data)[0]
+    model = formulars.parse("y ~ x | firm:year[log(time), exposure]").fit(data)[0]
     selected = model.select_terms(
-        "firm:year[log(time), exposure]", formula.Role.FixedEffect
+        "firm:year[log(time), exposure]", formulars.Role.FixedEffect
     )
     predicted = selected.transform(data.select("firm", "year", "time", "exposure"))
-    (term,) = predicted.terms(role=formula.Role.FixedEffect)
+    (term,) = predicted.terms(role=formulars.Role.FixedEffect)
     effect = term.fixed_effect
     assert effect is not None
-    columns = predicted.columns(role=formula.Role.FixedEffect)
+    columns = predicted.columns(role=formulars.Role.FixedEffect)
     del model, selected, predicted, term
 
     assert effect.encoding.levels.columns == ["firm", "year"]

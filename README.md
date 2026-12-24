@@ -1,4 +1,4 @@
-# formula
+# formulars
 
 This library is an implementation of Wilkinson formulas in Rust with a Python API.
 It transforms input data according to formula strings representing regression models.
@@ -9,7 +9,7 @@ It is designed as the formula-backend for [`PyFixest`](https://github.com/py-eco
 ```python
 import polars
 
-import formula
+import formulars
 
 data = polars.DataFrame(
     {
@@ -20,14 +20,14 @@ data = polars.DataFrame(
 )
 
 # Parse formula string and construct design matrix from the input data
-design, = formula.parse("y ~ x + C(category, omit='a')").fit(data)
+design, = formulars.parse("y ~ x + C(category, omit='a')").fit(data)
 
 # The "design matrix" represented by the formula string
 design.frame()
 # Select a part of a design matrix by its role
-design.select(formula.Role.Independent).frame()
+design.select(formulars.Role.Independent).frame()
 # Select the data associated with a formula term 
-design.select_terms("C(category, omit='a')", role=formula.Role.Independent).frame()
+design.select_terms("C(category, omit='a')", role=formulars.Role.Independent).frame()
 ```
 
 ## Overview
@@ -35,7 +35,7 @@ design.select_terms("C(category, omit='a')", role=formula.Role.Independent).fram
 The library is inspired by the Python tradition of Wilkinson formulas and users of [`patsy`](https://github.com/pydata/patsy) and [`formulaic`](https://github.com/matthewwardrop/formulaic) should find the formula syntax familiar.
 
 > [!NOTE]
-> While the formula syntax is relatively standard, `formula` does not aim to be faithful to any existing API.
+> While the formula syntax is relatively standard, `formulars` does not aim to be faithful to any existing API.
 
 ### Key features
 

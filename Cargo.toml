@@ -1,6 +1,6 @@
 [workspace]
-members = ["crates/formula", "crates/formula-py"]
-default-members = ["crates/formula"]
+members = ["crates/formulars", "crates/formulars-py"]
+default-members = ["crates/formulars"]
 resolver = "3"
 
 [workspace.package]

@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 
-from . import _formula
-from ._formula import (
+from . import _formulars
+from ._formulars import (
     Factor,
     FactorContribution,
     FittedFixedEffect,
@@ -41,9 +41,9 @@ __all__ = [
 
 def parse(formulas: str | Sequence[str]) -> Formulas:
     if isinstance(formulas, str):
-        return _formula.parse(formulas)
+        return _formulars.parse(formulas)
 
     if isinstance(formulas, (bytes, bytearray)):
         raise TypeError("expected a formula string or an iterable of strings")
 
-    return _formula.parse_many(formulas)
+    return _formulars.parse_many(formulas)
