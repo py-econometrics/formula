@@ -1,3 +1,4 @@
+import copy
 import math
 import operator
 
@@ -647,3 +648,10 @@ def test_stateless_transform_has_an_empty_state():
     assert list(state) == []
     with pytest.raises(KeyError):
         _ = state["codes"]
+
+
+def test_copies_of_fitted_formulas_are_the_object_itself(data):
+    models = formula.parse("y ~ x | firm").fit(data)
+    for value in [models, models[0], models[0].select(formula.Role.Independent)]:
+        assert copy.copy(value) is value
+        assert copy.deepcopy(value) is value
