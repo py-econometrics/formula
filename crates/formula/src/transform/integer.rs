@@ -5,10 +5,7 @@ use crate::fit::Definition;
 
 use crate::transform::codes::{CODE_COLUMN, map_codes, tuple_codes};
 use crate::transform::state::ExportState;
-use polars::prelude::{
-    DataFrame, DataType, Field, IntoColumn, IntoLazy, IntoSeries, NULL, PlSmallStr, Series, col,
-    lit, when,
-};
+use polars::prelude::{Column, DataFrame, DataType, Field, NamedFrom, PlSmallStr, Series};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IntegerEncodingDefinition;
@@ -22,7 +19,7 @@ pub struct IntegerEncodingState {
 #[derive(Clone, Debug)]
 enum IntegerEncoding {
     Mapping(DataFrame),
-    Native(Series),
+    Positional(Series),
 }
 
 impl TransformDefinition for IntegerEncodingDefinition {
@@ -112,13 +109,16 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
                 actual: 0,
             });
         }
-        // Use native codes for a single column in Polars' Enum dtype
+        // Use native codes to look up a single column in Polars' Categorical/Enum dtype
         if let [input] = inputs.frame.columns()
-            && matches!(input.dtype(), DataType::Enum(_, _))
+            && matches!(
+                input.dtype(),
+                DataType::Categorical(_, _) | DataType::Enum(_, _)
+            )
         {
             return Ok(IntegerEncodingState {
                 fields: inputs.fields.clone(),
-                encoding: IntegerEncoding::Native(
+                encoding: IntegerEncoding::Positional(
                     input
                         .drop_nulls()
                         .unique_stable()?
@@ -140,21 +140,18 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
     ) -> Result<Self::Output, TransformError> {
         let output_name = output_column_name(0);
         let frame = match &state.encoding {
-            IntegerEncoding::Native(levels) => {
-                let argument = col(argument_column_name(0));
-                // Check if levels were observed during fitting
-                let observed = argument
-                    .clone()
-                    .is_in(lit(levels.implode()?.into_series()), false);
-                inputs
-                    .frame
-                    .clone()
-                    .lazy()
-                    .select([when(observed)
-                        .then(argument.to_physical().cast(DataType::UInt32))
-                        .otherwise(lit(NULL))
-                        .alias(output_name)])
-                    .collect()?
+            IntegerEncoding::Positional(levels) => {
+                let input = inputs.frame.column(&argument_column_name(0))?;
+                // Use physical codes for the lookup (Categorical codes don't persist between processes)
+                let mut positions = vec![None; input.dtype().cat_mapping()?.num_cats_upper_bound()];
+                let physical_levels = levels.to_physical_repr().cast(&DataType::UInt32)?;
+                for (position, code) in (0_u32..).zip(physical_levels.u32()?.into_no_null_iter()) {
+                    positions[code as usize] = Some(position);
+                }
+                let physical_input = input.to_physical_repr().cast(&DataType::UInt32)?;
+                Series::new(output_name, positions)
+                    .take(physical_input.u32()?)?
+                    .into_frame()
             }
             IntegerEncoding::Mapping(mapping) => map_codes(&inputs.frame, mapping)?
                 .with_name(output_name)
@@ -177,11 +174,9 @@ impl IntegerEncodingState {
                 .expect("fitted mapping contains its code column")
                 .clone(),
 
-            IntegerEncoding::Native(levels) => levels
-                .to_physical_repr()
-                .cast(&DataType::UInt32)
-                .expect("enum codes can be widened to UInt32")
-                .into_column(),
+            IntegerEncoding::Positional(levels) => {
+                Column::new("code".into(), (0..levels.len() as u32).collect::<Vec<_>>())
+            }
         };
 
         codes.with_name("code".into()).into_frame()
@@ -193,7 +188,7 @@ impl IntegerEncodingState {
                 .select((0..self.fields.len()).map(argument_column_name))
                 .expect("fitted mapping contains each input column"),
 
-            IntegerEncoding::Native(levels) => levels.clone().into_frame(),
+            IntegerEncoding::Positional(levels) => levels.clone().into_frame(),
         };
 
         let names = self
@@ -273,31 +268,32 @@ mod tests {
     }
 
     #[test]
-    fn exported_native_levels_keep_nonconsecutive_physical_codes() -> Result<(), TransformError> {
-        let dtype = enum_dtype();
-        let inputs =
-            prepare(&[
-                Column::new("group".into(), [Some("d"), None, Some("b"), Some("d")])
-                    .cast(&dtype)?,
-            ]);
-        let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
-        let state = fitted.state.export_state();
+    fn exported_native_levels_keep_order_of_appearance() -> Result<(), TransformError> {
+        for dtype in native_dtypes() {
+            let inputs =
+                prepare(&[
+                    Column::new("group".into(), [Some("d"), None, Some("b"), Some("d")])
+                        .cast(&dtype)?,
+                ]);
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
+            let state = fitted.state.export_state();
 
-        let codes = exported_frame(&state, "codes");
-        let expected_codes = polars::df!("code" => [3_u32, 1])?;
-        assert_eq!(codes.schema(), expected_codes.schema());
-        assert!(codes.equals_missing(&expected_codes));
+            let codes = exported_frame(&state, "codes");
+            let expected_codes = polars::df!("code" => [0_u32, 1])?;
+            assert_eq!(codes.schema(), expected_codes.schema());
+            assert!(codes.equals_missing(&expected_codes));
 
-        let levels = exported_frame(&state, "levels");
-        let expected_levels = Column::new("group".into(), ["d", "b"])
-            .cast(&dtype)?
-            .into_frame();
-        assert_eq!(levels.schema(), expected_levels.schema());
-        assert!(levels.equals_missing(&expected_levels));
-        assert_integer_output(
-            &fitted.transform(&inputs)?,
-            &[Some(3), None, Some(1), Some(3)],
-        );
+            let levels = exported_frame(&state, "levels");
+            let expected_levels = Column::new("group".into(), ["d", "b"])
+                .cast(&dtype)?
+                .into_frame();
+            assert_eq!(levels.schema(), expected_levels.schema());
+            assert!(levels.equals_missing(&expected_levels));
+            assert_integer_output(
+                &fitted.transform(&inputs)?,
+                &[Some(0), None, Some(1), Some(0)],
+            );
+        }
         Ok(())
     }
 
@@ -373,44 +369,25 @@ mod tests {
     }
 
     #[test]
-    fn categorical_codes_follow_the_order_of_appearance() -> Result<(), TransformError> {
-        let dtype = categorical_dtype();
-        let inputs =
-            prepare(&[
-                Column::new("group".into(), [Some("d"), None, Some("b"), Some("d")])
-                    .cast(&dtype)?,
-            ]);
-        let (fitted, output) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
-
-        assert_integer_output(&output, &[Some(0), None, Some(1), Some(0)]);
-        let expected_codes = polars::df!("code" => [0_u32, 1])?;
-        assert!(fitted.state.codes().equals(&expected_codes));
-        let expected_levels = Column::new("group".into(), ["d", "b"])
-            .cast(&dtype)?
-            .into_frame();
-        assert!(fitted.state.levels().equals(&expected_levels));
+    fn deduplicated_native_inputs_are_encoded_once() -> Result<(), TransformError> {
+        for dtype in native_dtypes() {
+            let x = Column::new("x".into(), ["d", "b", "d"]).cast(&dtype)?;
+            let inputs = [x.clone(), x.clone()].map(FactorData::from);
+            let (fitted, _) =
+                crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
+                    .fit_transform(&inputs.each_ref())?;
+            let output = fitted.transform(&inputs.each_ref()).unwrap();
+            assert_integer_output(&output.frame(), &[Some(0), Some(1), Some(0)]);
+            assert!(
+                output
+                    .frame()
+                    .equals_missing(&fitted.transform(&[&FactorData::from(x)]).unwrap().frame())
+            );
+        }
         Ok(())
     }
 
-    #[test]
-    fn deduplicated_native_inputs_keep_physical_codes() -> Result<(), TransformError> {
-        let dtype = enum_dtype();
-        let x = Column::new("x".into(), ["d", "b", "d"]).cast(&dtype)?;
-        let inputs = [x.clone(), x.clone()].map(FactorData::from);
-        let (fitted, _) = crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-            .fit_transform(&inputs.each_ref())?;
-        let output = fitted.transform(&inputs.each_ref()).unwrap();
-        assert_integer_output(&output.frame(), &[Some(3), Some(1), Some(3)]);
-        assert!(
-            output
-                .frame()
-                .equals_missing(&fitted.transform(&[&FactorData::from(x)]).unwrap().frame())
-        );
-        Ok(())
-    }
-
-    /// A categorical dtype whose dictionary holds `a`, `b`, `c` and `d`
-    fn categorical_dtype() -> DataType {
+    fn native_dtypes() -> Vec<DataType> {
         let categorical = DataType::from_categories(Categories::random(
             "formula-tests".into(),
             CategoricalPhysical::U32,
@@ -422,15 +399,10 @@ mod tests {
                 .insert_cat(label)
                 .unwrap();
         }
-        categorical
-    }
-
-    fn enum_dtype() -> DataType {
-        DataType::from_frozen_categories(FrozenCategories::new(["a", "b", "c", "d"]).unwrap())
-    }
-
-    fn native_dtypes() -> [DataType; 2] {
-        [categorical_dtype(), enum_dtype()]
+        vec![
+            categorical,
+            DataType::from_frozen_categories(FrozenCategories::new(["a", "b", "c", "d"]).unwrap()),
+        ]
     }
 
     fn assert_integer_output(actual: &DataFrame, expected: &[Option<u32>]) {
@@ -534,25 +506,28 @@ mod tests {
     }
 
     #[test]
-    fn native_encoding_preserves_codes_and_masks_unobserved_levels() -> Result<(), TransformError> {
-        let dtype = enum_dtype();
-        let training = prepare(&[
-            Column::new("x".into(), [Some("d"), None, Some("b"), Some("d")]).cast(&dtype)?,
-        ]);
-        let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-        let IntegerEncoding::Native(levels) = &fitted.state.encoding else {
-            panic!("expected native encoding");
-        };
-        assert_eq!(levels.len(), 2);
-        assert_eq!(levels.null_count(), 0);
+    fn native_encoding_masks_unobserved_levels() -> Result<(), TransformError> {
+        for dtype in native_dtypes() {
+            let training =
+                prepare(&[
+                    Column::new("x".into(), [Some("d"), None, Some("b"), Some("d")])
+                        .cast(&dtype)?,
+                ]);
+            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
+            let IntegerEncoding::Positional(levels) = &fitted.state.encoding else {
+                panic!("expected native encoding");
+            };
+            assert_eq!(levels.len(), 2);
+            assert_eq!(levels.null_count(), 0);
 
-        let input = prepare(&[Column::new(
-            "x".into(),
-            [Some("b"), Some("a"), None, Some("d"), Some("c"), Some("b")],
-        )
-        .cast(&dtype)?]);
-        let output = fitted.transform(&input)?;
-        assert_integer_output(&output, &[Some(1), None, None, Some(3), None, Some(1)]);
+            let input = prepare(&[Column::new(
+                "x".into(),
+                [Some("b"), Some("a"), None, Some("d"), Some("c"), Some("b")],
+            )
+            .cast(&dtype)?]);
+            let output = fitted.transform(&input)?;
+            assert_integer_output(&output, &[Some(1), None, None, Some(0), None, Some(1)]);
+        }
         Ok(())
     }
 
@@ -576,9 +551,9 @@ mod tests {
     }
 
     #[test]
-    fn categorical_encoding_does_not_learn_levels_from_dictionary_growth()
-    -> Result<(), TransformError> {
-        let dtype = categorical_dtype();
+    fn native_encoding_does_not_learn_levels_from_dictionary_growth() -> Result<(), TransformError>
+    {
+        let dtype = native_dtypes().remove(0);
         let training = prepare(&[Column::new("x".into(), ["b"]).cast(&dtype)?]);
         let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
         let input = prepare(&[Column::new("x".into(), ["new", "b", "a"]).cast(&dtype)?]);
@@ -610,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn enum_encoding_widens_physical_codes_to_uint32() -> Result<(), TransformError> {
+    fn enum_encoding_supports_every_physical_type() -> Result<(), TransformError> {
         for count in [256, 65_536] {
             let labels = (0..count).map(|i| format!("level{i}")).collect::<Vec<_>>();
             let dtype = DataType::from_frozen_categories(FrozenCategories::new(
@@ -619,7 +594,7 @@ mod tests {
             let training =
                 prepare(&[Column::new("x".into(), [labels[count - 1].as_str()]).cast(&dtype)?]);
             let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-            assert_integer_output(&fitted.transform(&training)?, &[Some((count - 1) as u32)]);
+            assert_integer_output(&fitted.transform(&training)?, &[Some(0)]);
         }
         Ok(())
     }
