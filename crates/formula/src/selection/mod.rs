@@ -61,14 +61,9 @@ fn full_rank<'a>(
         .collect()
 }
 
-struct CategoricalVariable<'a> {
-    input: &'a Factor,
-    reference: usize,
-}
-
 #[derive(Default)]
 struct Variables<'a> {
-    categorical: Vec<CategoricalVariable<'a>>,
+    categorical: Vec<&'a Factor>,
     opaque: Vec<(&'a Factor, &'a ComponentKey)>,
 }
 
@@ -81,8 +76,8 @@ impl<'a> Variables<'a> {
                 Some((input, state)) => {
                     let levels = state.column_levels(column_position);
                     reference_levels += usize::from(levels.contains(&state.reference()));
-                    let (variable, reference) = self.categorical_variable(input, state.reference());
-                    Function::levels(variable, state.level_count(), reference, levels)
+                    let variable = position(&mut self.categorical, input, |other| *other == input);
+                    Function::levels(variable, state.level_count(), levels)
                 }
                 None => Function::unknown(position(&mut self.opaque, (factor, key), |opaque| {
                     *opaque == (factor, key)
@@ -93,23 +88,11 @@ impl<'a> Variables<'a> {
         (function, reference_levels)
     }
 
-    /// The position and the reference level of the variable with `input`
-    ///
-    /// The variable's first factor sets its reference level. Later factors get that level, even if
-    /// their own `reference` is different.
-    fn categorical_variable(&mut self, input: &'a Factor, reference: usize) -> (usize, usize) {
-        let variable = CategoricalVariable { input, reference };
-        let index = position(&mut self.categorical, variable, |other| {
-            other.input == input
-        });
-        (index, self.categorical[index].reference)
-    }
-
     /// The basis elements that `effect` absorbs
     fn absorbed(&self, effect: &FixedEffect) -> Absorbed {
         Absorbed {
             variables: positions(&self.categorical, |variable| {
-                variable.input.is_determined_by(effect.group)
+                variable.is_determined_by(effect.group)
             }),
             unknowns: positions(&self.opaque, |(factor, _)| {
                 factor.is_determined_by(effect.group)
