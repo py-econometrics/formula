@@ -29,14 +29,14 @@ mod _formulars {
 fn parse(formulas: &str) -> PyResult<Formulas> {
     formulars::parse(formulas)
         .map(|inner| Formulas { inner })
-        .map_err(|error| PySyntaxError::new_err(error.to_string()))
+        .map_err(syntax_error)
 }
 
 #[pyfunction]
 fn parse_many(formulas: Vec<String>) -> PyResult<Formulas> {
     formulars::parse_many(formulas.iter().map(String::as_str))
         .map(|inner| Formulas { inner })
-        .map_err(|error| PySyntaxError::new_err(error.to_string()))
+        .map_err(syntax_error)
 }
 
 #[pyclass(frozen, module = "formulars")]
@@ -117,28 +117,18 @@ impl Formulas {
     }
 
     fn __getitem__(&self, key: FormulaKey) -> PyResult<Formula> {
-        let inner = match key {
-            FormulaKey::Index(index) => {
-                let index = if index < 0 {
-                    self.inner.len().checked_add_signed(index)
-                } else {
-                    Some(index as usize)
-                };
-
-                index
-                    .and_then(|index| self.inner.iter().nth(index))
-                    .ok_or_else(|| PyIndexError::new_err("formula index out of range"))?
-            }
+        let inner = match &key {
+            FormulaKey::Index(index) => position(*index, self.inner.len())
+                .and_then(|index| self.inner.iter().nth(index))
+                .ok_or_else(|| PyIndexError::new_err("formula index out of range"))?,
             FormulaKey::Formula(source) => self
                 .inner
-                .get_by_str(&source)
-                .map_err(|error| PySyntaxError::new_err(error.to_string()))?
-                .ok_or_else(|| PyKeyError::new_err(source))?,
+                .get_by_str(source)
+                .map_err(syntax_error)?
+                .ok_or_else(|| PyKeyError::new_err(source.clone()))?,
         };
-
-        Ok(Formula {
-            inner: inner.clone(),
-        })
+        let inner = inner.clone();
+        Ok(Formula { inner })
     }
 
     #[pyo3(signature = (data, full_rank = true))]
@@ -150,7 +140,7 @@ impl Formulas {
         };
         py.detach(|| self.inner.fit(&data.0, selection))
             .map(|inner| FittedFormulas { inner })
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(value_error)
     }
 }
 
@@ -165,7 +155,7 @@ impl FittedFormulas {
     fn new(saved: &[u8]) -> PyResult<Self> {
         formulars::FittedFormulas::restore(saved)
             .map(|inner| Self { inner })
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(value_error)
     }
 
     fn __reduce__<'py>(
@@ -201,34 +191,24 @@ impl FittedFormulas {
     }
 
     fn __getitem__(&self, key: FormulaKey) -> PyResult<FittedFormula> {
-        let inner = match key {
-            FormulaKey::Index(index) => {
-                let index = if index < 0 {
-                    self.inner.len().checked_add_signed(index)
-                } else {
-                    Some(index as usize)
-                };
-
-                index
-                    .and_then(|index| self.inner.iter().nth(index))
-                    .ok_or_else(|| PyIndexError::new_err("model index out of range"))?
-            }
+        let inner = match &key {
+            FormulaKey::Index(index) => position(*index, self.inner.len())
+                .and_then(|index| self.inner.iter().nth(index))
+                .ok_or_else(|| PyIndexError::new_err("model index out of range"))?,
             FormulaKey::Formula(source) => self
                 .inner
-                .get_by_str(&source)
-                .map_err(|error| PySyntaxError::new_err(error.to_string()))?
-                .ok_or_else(|| PyKeyError::new_err(source))?,
+                .get_by_str(source)
+                .map_err(syntax_error)?
+                .ok_or_else(|| PyKeyError::new_err(source.clone()))?,
         };
-
-        Ok(FittedFormula {
-            inner: inner.clone(),
-        })
+        let inner = inner.clone();
+        Ok(FittedFormula { inner })
     }
 
     fn transform(&self, py: Python<'_>, data: PyDataFrame) -> PyResult<Self> {
         py.detach(|| self.inner.transform(&data.0))
             .map(|inner| Self { inner })
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(value_error)
     }
 
     fn select(&self, roles: RoleSelection) -> PyResult<Self> {
@@ -237,24 +217,14 @@ impl FittedFormulas {
         self.inner
             .select(&roles)
             .map(|inner| Self { inner })
-            .map_err(|error| match &error {
-                formulars::SelectionError::EmptySelection => {
-                    PyValueError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::InvalidQuery(_) => {
-                    PySyntaxError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
-            })
+            .map_err(selection_error)
     }
 
     fn is_valid(&self) -> PyResult<PySeries> {
         self.inner
             .is_valid()
             .map(|valid| PySeries(valid.into_series()))
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(value_error)
     }
 }
 
@@ -297,23 +267,20 @@ impl FittedFormula {
     }
 
     fn frame(&self) -> PyResult<PyDataFrame> {
-        self.inner
-            .frame()
-            .map(PyDataFrame)
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+        self.inner.frame().map(PyDataFrame).map_err(value_error)
     }
 
     fn is_valid(&self) -> PyResult<PySeries> {
         self.inner
             .is_valid()
             .map(|valid| PySeries(valid.into_series()))
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(value_error)
     }
 
     fn transform(&self, py: Python<'_>, data: PyDataFrame) -> PyResult<Self> {
         py.detach(|| self.inner.transform(&data.0))
             .map(|inner| Self { inner })
-            .map_err(|error| PyValueError::new_err(error.to_string()))
+            .map_err(value_error)
     }
 
     fn select(&self, roles: RoleSelection) -> PyResult<Self> {
@@ -322,34 +289,14 @@ impl FittedFormula {
         self.inner
             .select(&roles)
             .map(|inner| Self { inner })
-            .map_err(|error| match &error {
-                formulars::SelectionError::EmptySelection => {
-                    PyValueError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::InvalidQuery(_) => {
-                    PySyntaxError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
-            })
+            .map_err(selection_error)
     }
 
     fn select_terms(&self, source: &str, role: Role) -> PyResult<Self> {
         self.inner
             .select_terms(source, role.into())
             .map(|inner| Self { inner })
-            .map_err(|error| match &error {
-                formulars::SelectionError::EmptySelection => {
-                    PyValueError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::InvalidQuery(_) => {
-                    PySyntaxError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
-            })
+            .map_err(selection_error)
     }
 
     fn children(&self, role: Role) -> FittedFormulas {
@@ -359,20 +306,7 @@ impl FittedFormula {
     }
 
     fn columns<'py>(&self, py: Python<'py>, role: Role) -> PyResult<Bound<'py, PyTuple>> {
-        let columns = self
-            .inner
-            .columns(role.into())
-            .map_err(|error| match &error {
-                formulars::SelectionError::EmptySelection => {
-                    PyValueError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::InvalidQuery(_) => {
-                    PySyntaxError::new_err(error.to_string())
-                }
-                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
-            })?;
+        let columns = self.inner.columns(role.into()).map_err(selection_error)?;
 
         PyTuple::new(py, columns.map(FormulaColumn::from).collect::<Vec<_>>())
     }
@@ -454,6 +388,15 @@ impl RoleSelection {
 enum FormulaKey {
     Index(isize),
     Formula(String),
+}
+
+/// The position of a Python index, which counts from the end if it is negative
+fn position(index: isize, length: usize) -> Option<usize> {
+    if index < 0 {
+        length.checked_add_signed(index)
+    } else {
+        Some(index as usize)
+    }
 }
 
 #[pyclass(frozen, skip_from_py_object, module = "formulars")]
@@ -644,14 +587,13 @@ impl FittedTerm {
 
     #[getter]
     fn columns<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let columns = self
-            .inner
-            .columns()
-            .map(FormulaColumn::from)
-            .map(|column| Py::new(py, column))
-            .collect::<PyResult<Vec<_>>>()?;
-
-        PyTuple::new(py, columns)
+        PyTuple::new(
+            py,
+            self.inner
+                .columns()
+                .map(FormulaColumn::from)
+                .collect::<Vec<_>>(),
+        )
     }
 
     #[getter]
@@ -665,7 +607,7 @@ impl FittedTerm {
 #[pyclass(frozen, module = "formulars")]
 struct FormulaColumn {
     data: Column,
-    term: Vec<Factor>,
+    term: formulars::Term,
     contributions: Vec<FactorContribution>,
 }
 
@@ -673,7 +615,7 @@ impl From<formulars::FormulaColumn<'_>> for FormulaColumn {
     fn from(column: formulars::FormulaColumn<'_>) -> Self {
         Self {
             data: column.data().clone(),
-            term: column.term().factors().iter().map(Factor::from).collect(),
+            term: column.term().clone(),
             contributions: column
                 .contributions()
                 .map(|contribution| FactorContribution {
@@ -809,26 +751,12 @@ impl FormulaColumn {
 
     #[getter]
     fn term<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let factors = self
-            .term
-            .iter()
-            .cloned()
-            .map(|factor| Py::new(py, factor))
-            .collect::<PyResult<Vec<_>>>()?;
-
-        PyTuple::new(py, factors)
+        factors_to_python(py, self.term.factors())
     }
 
     #[getter]
     fn contributions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
-        let contributions = self
-            .contributions
-            .iter()
-            .cloned()
-            .map(|contribution| Py::new(py, contribution))
-            .collect::<PyResult<Vec<_>>>()?;
-
-        PyTuple::new(py, contributions)
+        PyTuple::new(py, self.contributions.iter().cloned())
     }
 }
 
@@ -852,6 +780,25 @@ impl FactorContribution {
     #[getter]
     fn key(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         component_key_to_python(py, self.inner.key())
+    }
+}
+
+fn value_error(error: impl ToString) -> PyErr {
+    PyValueError::new_err(error.to_string())
+}
+
+fn syntax_error(error: impl ToString) -> PyErr {
+    PySyntaxError::new_err(error.to_string())
+}
+
+fn selection_error(error: formulars::SelectionError) -> PyErr {
+    use formulars::SelectionError::{
+        EmptySelection, Frame, InvalidQuery, MissingRole, MissingTerm,
+    };
+    match &error {
+        EmptySelection | Frame(_) => value_error(error),
+        InvalidQuery(_) => syntax_error(error),
+        MissingRole(_) | MissingTerm(_) => PyKeyError::new_err(error.to_string()),
     }
 }
 
@@ -882,13 +829,7 @@ fn factors_to_python<'py>(
     py: Python<'py>,
     factors: &[Arc<formulars::Factor>],
 ) -> PyResult<Bound<'py, PyTuple>> {
-    let factors = factors
-        .iter()
-        .map(Factor::from)
-        .map(|factor| Py::new(py, factor))
-        .collect::<PyResult<Vec<_>>>()?;
-
-    PyTuple::new(py, factors)
+    PyTuple::new(py, factors.iter().map(Factor::from))
 }
 
 fn parameter_to_python(py: Python<'_>, value: &formulars::ParameterValue) -> PyResult<Py<PyAny>> {
