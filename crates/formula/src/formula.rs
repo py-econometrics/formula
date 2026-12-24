@@ -807,6 +807,8 @@ impl Expression {
                 None => merged.push(term),
             }
         }
+        // Sort the intercept first
+        merged.sort_by_key(|term| !term.is_intercept());
         Self {
             terms: merged,
             children,
@@ -5005,14 +5007,14 @@ mod tests {
             ("y ~ -1 + x", &["x"]),
             ("y ~ - 1 + x", &["x"]),
             ("y ~ x - 1", &["x"]),
-            ("y ~ x - 1 + 1", &["x", "1"]),
+            ("y ~ x - 1 + 1", &["1", "x"]),
             ("y ~ x - 1 + 1 - 1", &["x"]),
             ("y ~ 0", &[]),
             ("y ~ 0 + x", &["x"]),
             ("y ~ x + 0", &["x"]),
-            ("y ~ x + 0 + 1", &["x", "1"]),
+            ("y ~ x + 0 + 1", &["1", "x"]),
             ("y ~ x - 0", &["1", "x"]),
-            ("y ~ x - 1 - 0", &["x", "1"]),
+            ("y ~ x - 1 - 0", &["1", "x"]),
             ("y ~ -0 + x", &["1", "x"]),
         ];
         for &(source, expected) in cases {
