@@ -1,4 +1,4 @@
-//! `center(x)` and `scale(x)`, which learn the mean (and standard deviation)
+//! `center(x)`, `scale(x)` and `standardize(x)`, which learn the mean (and standard deviation)
 //! of `x` when fitting and reuse them when transforming new data.
 
 use super::input::{PreparedInput, output_column_name, validate_numeric_field};
@@ -8,15 +8,19 @@ use polars::prelude::{DataFrame, Field, IntoLazy, NULL, col, lit, when};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StandardizeDefinition {
-    scale: bool,
+    // The degrees of freedom that the standard deviation loses, `None` for `center(x)`
+    ddof: Option<u8>,
 }
 
 impl StandardizeDefinition {
     /// `center(x)`: subtract the fitted mean.
-    pub(crate) const CENTER: Self = Self { scale: false };
+    pub(crate) const CENTER: Self = Self { ddof: None };
     /// `scale(x)`: subtract the fitted mean and divide by the fitted sample
     /// standard deviation, as R's `scale()`.
-    pub(crate) const SCALE: Self = Self { scale: true };
+    pub(crate) const SCALE: Self = Self { ddof: Some(1) };
+    /// `standardize(x)`: subtract the fitted mean and divide by the fitted
+    /// population standard deviation, as Patsy's `standardize()`.
+    pub(crate) const STANDARDIZE: Self = Self { ddof: Some(0) };
 }
 
 #[derive(Debug)]
@@ -29,7 +33,11 @@ pub(crate) struct StandardizeState {
 
 impl TransformDefinition for StandardizeDefinition {
     fn name(&self) -> &'static str {
-        if self.scale { "scale" } else { "center" }
+        match self.ddof {
+            None => "center",
+            Some(0) => "standardize",
+            Some(_) => "scale",
+        }
     }
 
     fn expands(&self) -> bool {
@@ -60,7 +68,7 @@ impl Definition<StandardizeState> for StandardizeDefinition {
                 "the mean must be finite".into(),
             ));
         }
-        let deviation = if self.scale {
+        let deviation = if let Some(ddof) = self.ddof {
             // Constant columns may end up with non-zero deviation due to rounding
             if values.min_reduce()? == values.max_reduce()? {
                 return Err(TransformError::NumericalError(
@@ -68,7 +76,7 @@ impl Definition<StandardizeState> for StandardizeDefinition {
                 ));
             }
             let deviation = values
-                .std(1)
+                .std(ddof)
                 .filter(|deviation| deviation.is_finite() && *deviation > 0.0)
                 .ok_or_else(|| {
                     TransformError::NumericalError(
@@ -176,6 +184,8 @@ mod tests {
         let (scale, _) =
             Fitted::fit_transform(StandardizeDefinition::SCALE, &prepare(&[1.0, 2.0, 3.0]))?;
         assert_eq!(output(&scale, &[1.0, 2.0, 4.0]), [-1.0, 0.0, 2.0]);
+        let standardize = Fitted::fit(StandardizeDefinition::STANDARDIZE, &prepare(&[1.0, 3.0]))?;
+        assert_eq!(output(&standardize, &[1.0, 3.0, 4.0]), [-1.0, 1.0, 2.0]);
         Ok(())
     }
 

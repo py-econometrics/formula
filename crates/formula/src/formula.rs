@@ -2698,7 +2698,7 @@ mod tests {
             "y ~ C(g, keep='a') + C(h, keep=[1, 2])",
             "y ~ C(g, bin={'ab': ['a', 'b'], 'c': 'c'}, keep='ab')",
             "y ~ C(g, bin={'ab': ['a', 'b']}, ref='ab') + C(h, ref=1)",
-            "`outcome value` ~ log(`1`) + add(x, 2.0)",
+            "`outcome value` ~ log(`1`) + add(x, 2.0) + standardize(x)",
             "y ~ x | firm:year",
             "y ~ sw(x, z) | `firm name`",
             "y ~ x + [a ~ z]",
@@ -4870,6 +4870,7 @@ mod tests {
     fn planning_distinguishes_transform_parameters() {
         for (source, input) in [
             ("C(g, omit='a') + C(g, omit='b')", "g"),
+            ("scale(x) + standardize(x)", "x"),
             ("poly(x) + poly(x, degree=2)", "x"),
             ("poly(x, raw=true) + poly(x, degree=2, raw=true)", "x"),
             (

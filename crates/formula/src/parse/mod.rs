@@ -888,6 +888,10 @@ impl TryFrom<TransformCall> for Factor {
                 keywords.reject_unexpected("scale")?;
                 Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE))
             }
+            "standardize" => {
+                keywords.reject_unexpected("standardize")?;
+                Transform::Standardize(Fit::Unfitted(StandardizeDefinition::STANDARDIZE))
+            }
             "C" => {
                 let omit = keywords.remove(CategoricalDefinition::OMIT_PARAMETER);
                 let keep = keywords.remove(CategoricalDefinition::KEEP_PARAMETER);
