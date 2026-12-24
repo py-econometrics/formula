@@ -53,13 +53,6 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
     type Output = DataFrame;
 
     fn fit(&self, inputs: &PreparedInput) -> Result<IntegerEncodingState, TransformError> {
-        if inputs.fields.is_empty() {
-            return Err(TransformError::InputCountMismatch {
-                expected: self.argument_count(),
-                actual: 0,
-            });
-        }
-
         Ok(IntegerEncodingState {
             fields: inputs.fields.clone(),
             mapping: tuple_codes(&inputs.frame)?,
