@@ -16,6 +16,7 @@ use polars::prelude::{
 };
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and;
+use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Display;
@@ -79,7 +80,7 @@ impl TryFrom<Term> for VariableDefinition {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct VariableState {
     dtype: DataType,
 }
@@ -994,7 +995,7 @@ impl Formula {
         Ok(Self { expressions })
     }
 
-    fn assemble(
+    pub(crate) fn assemble(
         &self,
         factors: &mut [FittedFactor],
         data: &DataFrame,
@@ -1040,20 +1041,26 @@ impl Formula {
             })
             .collect::<Result<BTreeMap<_, _>, ModelError>>()?;
 
-        Ok(FittedFormula::new(self.clone(), expressions, data.height()))
+        Ok(FittedFormula::new(
+            self.clone(),
+            expressions,
+            data.height(),
+            *selection,
+        ))
     }
 
     fn collect_terms<'a>(&'a self, output: &mut Vec<&'a Term>) {
         for expression in self.expressions.values() {
             output.extend(&expression.terms);
-
+        }
+        for expression in self.expressions.values() {
             for child in &expression.children {
                 child.collect_terms(output);
             }
         }
     }
 
-    fn all_terms(&self) -> Vec<&Term> {
+    pub(crate) fn all_terms(&self) -> Vec<&Term> {
         let mut terms = Vec::new();
         self.collect_terms(&mut terms);
         terms
@@ -1593,6 +1600,56 @@ fn fit_and_transform_factors(
         transformed.push(fitted);
     }
     Ok(transformed)
+}
+
+/// Saves the fitted state of each factor in `terms`, in the order `restore_factors` reads them
+pub(crate) fn save_factors(terms: &[&Term], output: &mut Vec<u8>) -> Result<(), ModelError> {
+    for factor in schedule_factors(terms, true) {
+        match &factor.kind {
+            FactorKind::Literal(_) => {}
+            FactorKind::Variable(variable) => variable.save(output)?,
+            FactorKind::Call { transform, .. } => transform.save(output)?,
+        }
+    }
+    Ok(())
+}
+
+/// Restores the fitted state of each factor in `terms` and evaluates them on data without rows
+pub(crate) fn restore_factors(
+    terms: &[&Term],
+    input: &mut &[u8],
+) -> Result<(Vec<FittedFactor>, DataFrame), ModelError> {
+    let mut factors = Vec::<Arc<Factor>>::new();
+    let mut columns = Vec::new();
+    for factor in schedule_factors(terms, true) {
+        let kind = match &factor.kind {
+            FactorKind::Literal(value) => FactorKind::Literal(value.clone()),
+            FactorKind::Variable(variable) => {
+                let variable = variable.restore(input)?;
+                let state = variable.state().expect("a restored variable is fitted");
+                let name = variable.definition().name();
+                columns.push(Column::new_empty(name.into(), &state.dtype));
+                FactorKind::Variable(variable)
+            }
+            FactorKind::Call {
+                transform,
+                arguments,
+            } => FactorKind::Call {
+                transform: transform.restore(input)?,
+                arguments: arguments
+                    .iter()
+                    .map(|argument| {
+                        let factor = factors.iter().find(|factor| *factor == argument);
+                        Arc::clone(factor.expect("arguments are scheduled before their call"))
+                    })
+                    .collect(),
+            },
+        };
+        factors.push(Arc::new(Factor { kind }));
+    }
+    let data = DataFrame::new(0, columns).map_err(TransformError::from)?;
+    let factors = transform_factors(&factors, &data)?;
+    Ok((factors, data))
 }
 
 fn build_factor(

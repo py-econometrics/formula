@@ -3,11 +3,12 @@ mod rank;
 use std::collections::BTreeSet;
 
 use polars::prelude::PlSmallStr;
+use serde::{Deserialize, Serialize};
 
 use crate::formula::{ColumnMetadata, ComponentKey, Factor, FixedEffect, Term};
 use crate::selection::rank::{Absorbed, Function, greedy_basis};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColumnSelection {
     /// Every candidate column
     All,

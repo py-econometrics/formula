@@ -1,8 +1,8 @@
 use formula::ColumnSelection;
 use polars::prelude::{Column, IntoSeries, Scalar};
-use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyIterator, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};
 use pyo3_polars::{PyDataFrame, PySeries};
 use std::sync::Arc;
 
@@ -161,6 +161,24 @@ struct FittedFormulas {
 
 #[pymethods]
 impl FittedFormulas {
+    #[new]
+    fn new(saved: &[u8]) -> PyResult<Self> {
+        formula::FittedFormulas::restore(saved)
+            .map(|inner| Self { inner })
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyType>, (Bound<'py, PyBytes>,))> {
+        let saved = self
+            .inner
+            .save()
+            .map_err(|error| PyTypeError::new_err(error.to_string()))?;
+        Ok((py.get_type::<Self>(), (PyBytes::new(py, &saved),)))
+    }
+
     fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
     }
@@ -245,6 +263,15 @@ struct FittedFormula {
 
 #[pymethods]
 impl FittedFormula {
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyAny>, (FittedFormulas, usize))> {
+        let inner = self.inner.clone().into();
+        let getitem = py.import("operator")?.getattr("getitem")?;
+        Ok((getitem, (FittedFormulas { inner }, 0)))
+    }
+
     fn __copy__(slf: Py<Self>) -> Py<Self> {
         slf
     }

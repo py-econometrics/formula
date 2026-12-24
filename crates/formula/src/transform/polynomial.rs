@@ -9,6 +9,7 @@ use polars::prelude::{
     AnyValue, Column, DataFrame, DataType, Expr, Field, Float64Chunked, IntoColumn, IntoLazy, NULL,
     PlSmallStr, Scalar, col, lit, when,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -115,13 +116,13 @@ impl TransformDefinition for PolynomialDefinition {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 enum PolynomialBasis {
     Raw,
     Orthogonal(OrthogonalBasis),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct OrthogonalBasis {
     // The fitted constant q0 = 1 / sqrt(number of finite training values).
     initial_value: f64,
@@ -129,7 +130,7 @@ struct OrthogonalBasis {
 }
 
 // q_next = ((x - alpha) * q_current - beta * q_previous) / norm.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 struct RecurrenceStep {
     alpha: f64,
     beta: f64,
@@ -305,7 +306,7 @@ impl OrthogonalBasis {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct PolynomialState {
     field: Field,
     basis: PolynomialBasis,

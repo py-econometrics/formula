@@ -2,3 +2,6 @@
 members = ["crates/formula", "crates/formula-py"]
 default-members = ["crates/formula"]
 resolver = "3"
+
+[workspace.package]
+version = "0.1.0"

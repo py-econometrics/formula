@@ -1,3 +1,7 @@
+use rmp_serde::{decode, encode};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
 pub(crate) trait Definition<S> {
     type Input: ?Sized;
     type Output;
@@ -35,6 +39,20 @@ impl<D: Definition<S> + Clone, S> Fit<D, S> {
     pub(crate) fn fit_transform(&self, input: &D::Input) -> Result<(Self, D::Output), D::Error> {
         let (fitted, output) = Fitted::fit_transform(self.definition().clone(), input)?;
         Ok((Self::Fitted(fitted), output))
+    }
+}
+
+impl<D: Clone, S: Serialize + DeserializeOwned> Fit<D, S> {
+    pub(crate) fn save(&self, output: &mut Vec<u8>) -> Result<(), encode::Error> {
+        let state = self.state().expect("only fitted states are saved");
+        encode::write(output, state)
+    }
+
+    pub(crate) fn restore(&self, input: &mut &[u8]) -> Result<Self, decode::Error> {
+        Ok(Self::Fitted(Fitted {
+            definition: self.definition().clone(),
+            state: decode::from_read(input)?,
+        }))
     }
 }
 

@@ -6,11 +6,12 @@ use crate::fit::Definition;
 use crate::transform::codes::{CODE_COLUMN, map_codes, tuple_codes};
 use crate::transform::state::ExportState;
 use polars::prelude::{DataFrame, Field, PlSmallStr};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IntegerEncodingDefinition;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IntegerEncodingState {
     fields: Vec<Field>,
     /// The levels, one column per input, and their codes in `CODE_COLUMN`
