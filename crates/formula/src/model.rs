@@ -536,6 +536,15 @@ mod tests {
             saved.push(0);
             assert!(FittedFormulas::restore(&saved).is_err());
         }
+
+        #[test]
+        fn formulas_that_do_not_parse_are_rejected() {
+            let mut saved = fit("y ~ x").save().unwrap();
+            let tilde = saved.iter().position(|&byte| byte == b'~').unwrap();
+            saved[tilde] = b'(';
+            let error = FittedFormulas::restore(&saved).unwrap_err().to_string();
+            assert!(error.contains("expected a formula operator"), "{error}");
+        }
     }
 
     mod varying_slopes {
