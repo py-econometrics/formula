@@ -499,6 +499,13 @@ fn parse_node<L: ParseLayer>(cursor: &mut &str) -> ModalResult<ast::ExpressionAs
                     ast::ExpressionAst::<L>::binary(ast::BinaryOperator::Nest, left, right).ok(),
                 )
             })),
+            // `x %in% g` is `g/x`
+            "%in%".value(Left(PRODUCT_PRECEDENCE, |cursor, left, right| {
+                construction_result(
+                    cursor,
+                    ast::ExpressionAst::<L>::binary(ast::BinaryOperator::Nest, right, left).ok(),
+                )
+            })),
             ':'.value(Right(INTERACTION_PRECEDENCE, |cursor, left, right| {
                 construction_result(
                     cursor,
@@ -2818,6 +2825,9 @@ mod tests {
             ("a/b", "a + a:b"),
             ("(a+b)/c", "a + b + a:b:c"),
             ("a/(b+c)", "a + a:b + a:c"),
+            ("a %in% b", "b + b:a"),
+            ("(a+b) %in% (c+d)", "c + d + c:d:a + c:d:b"),
+            ("a + b %in% c*d", "a + (c + c:b)*d"),
             ("(a+b)/(c+d)", "a + b + a:b:c + a:b:d"),
             ("a/b/c", "a + a:b + a:b:c"),
             ("a/a", "a"),
