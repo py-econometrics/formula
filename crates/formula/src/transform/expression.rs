@@ -1,7 +1,9 @@
 use super::input::{PreparedInput, output_column_name, validate_numeric_field};
 use super::{ArgumentCount, TransformDefinition, TransformError};
 use polars::error::PolarsError;
-use polars::prelude::{DataFrame, DataType, Expr, Field, IntoLazy, col, lit};
+use polars::prelude::{
+    ChunkApply, DataFrame, DataType, Expr, Field, IntoColumn, IntoLazy, col, lit,
+};
 
 #[derive(Clone, Copy, Debug)]
 enum ExpressionBuilder {
@@ -100,11 +102,34 @@ impl TransformDefinition for ExpressionTransform {
     }
 }
 
+/// Applies `function` to each value; `Expr::log` divides two logarithms, so it is not exact for
+/// powers of the base
+fn map_values(input: &Expr, function: fn(f64) -> f64) -> Expr {
+    input.clone().map(
+        move |column| Ok(column.f64()?.apply_values(function).into_column()),
+        |_, field| Ok(field.clone()),
+    )
+}
+
 impl ExpressionTransform {
     pub(crate) const LOG: Self = Self {
         name: "log",
         input_policy: InputPolicy::NumericFloat64,
         build: ExpressionBuilder::Unary(|x| x.log(lit(std::f64::consts::E))),
+    };
+
+    pub(crate) const LOG2: Self = Self {
+        name: "log2",
+        argument_count: ArgumentCount::Exactly(1),
+        input_policy: InputPolicy::NumericFloat64,
+        build: |inputs| Ok(map_values(&inputs[0], f64::log2)),
+    };
+
+    pub(crate) const LOG10: Self = Self {
+        name: "log10",
+        argument_count: ArgumentCount::Exactly(1),
+        input_policy: InputPolicy::NumericFloat64,
+        build: |inputs| Ok(map_values(&inputs[0], f64::log10)),
     };
 
     pub(crate) const EXP: Self = Self {
@@ -117,6 +142,13 @@ impl ExpressionTransform {
         name: "sqrt",
         input_policy: InputPolicy::NumericFloat64,
         build: ExpressionBuilder::Unary(Expr::sqrt),
+    };
+
+    pub(crate) const ABS: Self = Self {
+        name: "abs",
+        argument_count: ArgumentCount::Exactly(1),
+        input_policy: InputPolicy::NumericFloat64,
+        build: |inputs| Ok(inputs[0].clone().abs()),
     };
 
     pub(crate) const ADD: Self = Self {
@@ -324,6 +356,21 @@ mod tests {
             // A row in which a factor is not finite is null
             &[Some(3.0), Some(1.0), Some(2.0), None, None],
         );
+    }
+
+    #[test]
+    fn logarithms_and_absolute_values_keep_nulls() {
+        let data = polars::df!("x" => [Some(1000), Some(1), None]).unwrap();
+        for (source, expected) in [
+            ("log2(x)", [Some(1000_f64.log2()), Some(0.0), None]),
+            ("log10(x)", [Some(3.0), Some(0.0), None]),
+            ("abs(sub(x, 3))", [Some(997.0), Some(2.0), None]),
+        ] {
+            let output = fit(source, &data);
+            let frame = output.expression(crate::Role::Independent).unwrap().frame();
+            let actual = frame.columns()[0].f64().unwrap().iter().collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{source}");
+        }
     }
 
     #[test]

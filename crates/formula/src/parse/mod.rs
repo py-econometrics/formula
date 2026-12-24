@@ -856,9 +856,21 @@ impl TryFrom<TransformCall> for Factor {
                 keywords.reject_unexpected("exp")?;
                 Transform::Expression(ExpressionTransform::EXP)
             }
+            "log2" => {
+                keywords.reject_unexpected("log2")?;
+                Transform::Expression(ExpressionTransform::LOG2)
+            }
+            "log10" => {
+                keywords.reject_unexpected("log10")?;
+                Transform::Expression(ExpressionTransform::LOG10)
+            }
             "sqrt" => {
                 keywords.reject_unexpected("sqrt")?;
                 Transform::Expression(ExpressionTransform::SQRT)
+            }
+            "abs" => {
+                keywords.reject_unexpected("abs")?;
+                Transform::Expression(ExpressionTransform::ABS)
             }
             "add" => {
                 keywords.reject_unexpected("add")?;
