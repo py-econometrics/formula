@@ -101,6 +101,18 @@ impl TransformDefinition for ExpressionTransform {
 }
 
 impl ExpressionTransform {
+    /// The transforms that formulas can call by name
+    pub(crate) const ALL: [Self; 8] = [
+        Self::LOG,
+        Self::EXP,
+        Self::SQRT,
+        Self::ADD,
+        Self::SUB,
+        Self::MUL,
+        Self::DIV,
+        Self::POW,
+    ];
+
     pub(crate) const LOG: Self = Self {
         name: "log",
         input_policy: InputPolicy::NumericFloat64,

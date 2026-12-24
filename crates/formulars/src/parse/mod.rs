@@ -9,7 +9,7 @@ use crate::parse::ast::{Compose, StepwiseOperator};
 use crate::parse::expand::Expand;
 use crate::transform::{
     CategoricalDefinition, ExpressionTransform, ParameterValue, PolynomialDefinition,
-    StandardizeDefinition, Transform,
+    StandardizeDefinition, Transform, TransformDefinition,
 };
 use polars::prelude::{AnyValue, PlSmallStr, Scalar};
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,12 +35,6 @@ const INTERACTION_PRECEDENCE: i64 = 30;
 const POWER_PRECEDENCE: i64 = 35;
 // `-x^2` is `-(x^2)` and `-a:b` is `-(a:b)`, but `-x*z` is `(-x)*z`
 const PREFIX_PRECEDENCE: i64 = 30;
-
-#[derive(Debug)]
-struct TransformCall {
-    name: String,
-    arguments: Vec<TransformCallArgument>,
-}
 
 #[derive(Debug)]
 enum TransformCallArgument {
@@ -105,6 +99,13 @@ impl std::fmt::Display for TransformCallError {
 }
 
 impl std::error::Error for TransformCallError {}
+
+impl TransformCallError {
+    fn invalid_parameter(transform: &'static str, message: impl ToString) -> Self {
+        let message = message.to_string();
+        Self::InvalidParameter { transform, message }
+    }
+}
 
 pub(crate) fn is_identifier_character(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
@@ -304,14 +305,10 @@ fn parse_i_call(cursor: &mut &str) -> ModalResult<Term> {
 fn parse_transform_call(cursor: &mut &str) -> ModalResult<Factor> {
     let name = terminated(take_while(1.., is_identifier_character), '(').parse_next(cursor)?;
 
-    cut_err(
-        parse_transform_arguments
-            .map(|arguments| TransformCall {
-                name: name.to_owned(),
-                arguments,
-            })
-            .try_map(Factor::try_from),
-    )
+    cut_err(parse_transform_arguments.try_map(|arguments| {
+        let (positional, keywords) = split_arguments(arguments)?;
+        build_call(name, positional, keywords)
+    }))
     .parse_next(cursor)
 }
 
@@ -838,140 +835,71 @@ pub(crate) fn parse_term(source: &str, role: Role) -> ParseResult<'_, Expression
     delimited(multispace0, parser, (multispace0, eof)).parse(source)
 }
 
-impl TryFrom<TransformCall> for Factor {
-    type Error = TransformCallError;
+/// Builds a call of the transform `name`
+fn build_call(
+    name: &str,
+    mut arguments: Vec<Arc<Factor>>,
+    mut keywords: Keywords,
+) -> Result<Factor, TransformCallError> {
+    let transform = match name {
+        "center" => Transform::Standardize(Fit::Unfitted(StandardizeDefinition::CENTER)),
+        "scale" => Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE)),
+        "C" => {
+            let omit = keywords.remove(CategoricalDefinition::OMIT_PARAMETER);
+            let keep = keywords.remove(CategoricalDefinition::KEEP_PARAMETER);
+            let bins = keywords.remove(CategoricalDefinition::BIN_PARAMETER);
+            let reference = keywords.remove(CategoricalDefinition::REFERENCE_PARAMETER);
+            keywords.reject_unexpected("C")?;
+            let definition = CategoricalDefinition::from_parameters(omit, keep, bins, reference)
+                .map_err(|error| TransformCallError::invalid_parameter("C", error))?;
 
-    fn try_from(call: TransformCall) -> Result<Self, Self::Error> {
-        let CallArguments {
-            positional: mut arguments,
-            mut keywords,
-        } = split_arguments(call.arguments)?;
+            Transform::C(Fit::Unfitted(definition))
+        }
+        "poly" => {
+            let mut degree = keywords.remove(PolynomialDefinition::DEGREE_PARAMETER);
+            // A literal after the input is the degree
+            if let [_, second] = arguments.as_slice()
+                && let Some(value) = second.literal().cloned()
+            {
+                if degree.is_some() {
+                    let message = "the degree is given both by position and as `degree`";
+                    return Err(TransformCallError::invalid_parameter("poly", message));
+                }
+                degree = Some(ParameterValue::Scalar(value));
+                arguments.pop();
+            }
+            if arguments.len() != 1 {
+                let message = "expected one input and an optional positive integer degree";
+                return Err(TransformCallError::invalid_parameter("poly", message));
+            }
+            let raw = keywords.remove(PolynomialDefinition::RAW_PARAMETER);
+            keywords.reject_unexpected("poly")?;
+            let definition = PolynomialDefinition::from_parameters(degree, raw)
+                .map_err(|error| TransformCallError::invalid_parameter("poly", error))?;
 
-        let transform = match call.name.as_str() {
-            "log" => {
-                keywords.reject_unexpected("log")?;
-                Transform::Expression(ExpressionTransform::LOG)
-            }
-            "exp" => {
-                keywords.reject_unexpected("exp")?;
-                Transform::Expression(ExpressionTransform::EXP)
-            }
-            "sqrt" => {
-                keywords.reject_unexpected("sqrt")?;
-                Transform::Expression(ExpressionTransform::SQRT)
-            }
-            "add" => {
-                keywords.reject_unexpected("add")?;
-                Transform::Expression(ExpressionTransform::ADD)
-            }
-            "sub" => {
-                keywords.reject_unexpected("sub")?;
-                Transform::Expression(ExpressionTransform::SUB)
-            }
-            "mul" => {
-                keywords.reject_unexpected("mul")?;
-                Transform::Expression(ExpressionTransform::MUL)
-            }
-            "div" => {
-                keywords.reject_unexpected("div")?;
-                Transform::Expression(ExpressionTransform::DIV)
-            }
-            "pow" => {
-                keywords.reject_unexpected("pow")?;
-                Transform::Expression(ExpressionTransform::POW)
-            }
-            "center" => {
-                keywords.reject_unexpected("center")?;
-                Transform::Standardize(Fit::Unfitted(StandardizeDefinition::CENTER))
-            }
-            "scale" => {
-                keywords.reject_unexpected("scale")?;
-                Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE))
-            }
-            "C" => {
-                let omit = keywords.remove(CategoricalDefinition::OMIT_PARAMETER);
-                let keep = keywords.remove(CategoricalDefinition::KEEP_PARAMETER);
-                let bins = keywords.remove(CategoricalDefinition::BIN_PARAMETER);
-                let reference = keywords.remove(CategoricalDefinition::REFERENCE_PARAMETER);
-                keywords.reject_unexpected("C")?;
-                let definition = CategoricalDefinition::from_parameters(
-                    omit, keep, bins, reference,
-                )
-                .map_err(|error| TransformCallError::InvalidParameter {
-                    transform: "C",
-                    message: error.to_string(),
-                })?;
+            Transform::Poly(Fit::Unfitted(definition))
+        }
+        // `i` is lowered where a term is parsed, so here it is nested in a transform
+        "i" => {
+            return Err(TransformCallError::invalid_parameter(
+                "i",
+                "`i` can only be used as a term",
+            ));
+        }
+        _ => ExpressionTransform::ALL
+            .into_iter()
+            .find(|transform| transform.name() == name)
+            .map(Transform::Expression)
+            .ok_or_else(|| TransformCallError::UnknownTransform(name.to_owned()))?,
+    };
+    keywords.reject_unexpected(transform.name())?;
 
-                Transform::C(Fit::Unfitted(definition))
-            }
-            "poly" => {
-                let keyword = keywords.remove(PolynomialDefinition::DEGREE_PARAMETER);
-                let positional = match arguments.as_slice() {
-                    // No positional argument
-                    [_] => None,
-                    // A single positional literal can be interpreted as degree
-                    [_, second] if second.literal().is_some() => second.literal().cloned(),
-                    // All other cases (e.g., positional non-literal arguments) are not supported
-                    _ => {
-                        return Err(TransformCallError::InvalidParameter {
-                            transform: "poly",
-                            message: "expected one input and an optional positive integer degree"
-                                .into(),
-                        });
-                    }
-                };
-                let degree = match (positional, keyword) {
-                    // Cannot specify degree both positionally and as keyword
-                    (Some(_), Some(_)) => {
-                        return Err(TransformCallError::InvalidParameter {
-                            transform: "poly",
-                            message: "the degree is given both by position and as `degree`".into(),
-                        });
-                    }
-                    // Degree is specified positionally
-                    (Some(value), None) => {
-                        arguments.pop();
-                        Some(ParameterValue::Scalar(value))
-                    }
-                    // Degree is specified as keyword
-                    (None, keyword) => keyword,
-                };
-
-                let raw = keywords.remove(PolynomialDefinition::RAW_PARAMETER);
-                keywords.reject_unexpected("poly")?;
-
-                let definition =
-                    PolynomialDefinition::from_parameters(degree, raw).map_err(|error| {
-                        TransformCallError::InvalidParameter {
-                            transform: "poly",
-                            message: error.to_string(),
-                        }
-                    })?;
-
-                Transform::Poly(Fit::Unfitted(definition))
-            }
-            // `i` is lowered where a term is parsed, so here it is nested in a transform
-            "i" => {
-                return Err(TransformCallError::InvalidParameter {
-                    transform: "i",
-                    message: "`i` can only be used as a term".into(),
-                });
-            }
-            _ => return Err(TransformCallError::UnknownTransform(call.name)),
-        };
-
-        Ok(Self::from_call(transform, arguments))
-    }
-}
-
-struct CallArguments {
-    positional: Vec<Arc<Factor>>,
-    keywords: Keywords,
+    Ok(Factor::from_call(transform, arguments))
 }
 
 fn split_arguments(
     arguments: Vec<TransformCallArgument>,
-) -> Result<CallArguments, TransformCallError> {
+) -> Result<(Vec<Arc<Factor>>, Keywords), TransformCallError> {
     let mut positional = Vec::new();
     let mut keywords = Keywords::default();
     let mut saw_keyword = false;
@@ -993,18 +921,12 @@ fn split_arguments(
         }
     }
 
-    Ok(CallArguments {
-        positional,
-        keywords,
-    })
+    Ok((positional, keywords))
 }
 
 /// Lowers fixest's `i` syntax into native categorical interactions
 fn lower_i_call(arguments: Vec<TransformCallArgument>) -> Result<Term, TransformCallError> {
-    let CallArguments {
-        positional,
-        keywords,
-    } = split_arguments(arguments)?;
+    let (positional, keywords) = split_arguments(arguments)?;
     let mut first = BTreeMap::new();
     let mut second = BTreeMap::new();
     for (name, value) in keywords.mapping {
@@ -1014,10 +936,7 @@ fn lower_i_call(arguments: Vec<TransformCallArgument>) -> Result<Term, Transform
             None => first.insert(name, value),
         };
     }
-    let invalid = |message: String| TransformCallError::InvalidParameter {
-        transform: "i",
-        message,
-    };
+    let invalid = |message: String| TransformCallError::invalid_parameter("i", message);
 
     match positional.as_slice() {
         [factor] => {
@@ -1052,39 +971,30 @@ fn categorical(
     factor: Arc<Factor>,
     keywords: BTreeMap<String, ParameterValue>,
 ) -> Result<Factor, TransformCallError> {
-    let (inputs, parameters) = match &factor.kind {
+    let mut parameters = Keywords::default();
+    let inputs = match &factor.kind {
         FactorKind::Call {
             transform: transform @ Transform::C(_),
             arguments,
-        } => (arguments.clone(), transform.parameters()),
-        _ => (vec![Arc::clone(&factor)], BTreeMap::new()),
+        } => {
+            for (name, value) in transform.parameters() {
+                parameters.insert(name.to_owned(), value)?;
+            }
+            arguments.clone()
+        }
+        _ => vec![factor],
     };
-    let arguments = inputs
-        .into_iter()
-        .map(TransformCallArgument::Positional)
-        .chain(
-            parameters
-                .into_iter()
-                .map(|(name, value)| TransformCallArgument::Keyword {
-                    name: name.to_owned(),
-                    value,
-                }),
-        )
-        .chain(keywords.into_iter().map(|(name, value)| {
-            // The `ref` keyword in `i` means omit that level for consistency with `fixest`
-            let name = if name == CategoricalDefinition::REFERENCE_PARAMETER {
-                CategoricalDefinition::OMIT_PARAMETER.to_owned()
-            } else {
-                name
-            };
-            TransformCallArgument::Keyword { name, value }
-        }))
-        .collect();
+    for (name, value) in keywords {
+        // The `ref` keyword in `i` means omit that level for consistency with `fixest`
+        let name = if name == CategoricalDefinition::REFERENCE_PARAMETER {
+            CategoricalDefinition::OMIT_PARAMETER.to_owned()
+        } else {
+            name
+        };
+        parameters.insert(name, value)?;
+    }
 
-    Factor::try_from(TransformCall {
-        name: "C".to_owned(),
-        arguments,
-    })
+    build_call("C", inputs, parameters)
 }
 
 #[derive(Default)]
@@ -1105,13 +1015,13 @@ impl Keywords {
         self.mapping.remove(name)
     }
 
-    fn reject_unexpected(self, transform: &'static str) -> Result<(), TransformCallError> {
+    fn reject_unexpected(&self, transform: &'static str) -> Result<(), TransformCallError> {
         if self.mapping.is_empty() {
             Ok(())
         } else {
             Err(TransformCallError::UnexpectedKeywords {
                 transform,
-                keywords: self.mapping.into_keys().collect(),
+                keywords: self.mapping.keys().cloned().collect(),
             })
         }
     }
