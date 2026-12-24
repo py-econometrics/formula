@@ -2,8 +2,8 @@ use super::TransformError;
 use super::input::output_column_name;
 use polars::prelude::{
     BooleanChunked, Column, DataFrame, DataType, IntoColumn, IntoLazy, JoinType, MaintainOrderJoin,
-    NULL, PolarsResult, Scalar, Series, UniqueKeepStrategy, all_horizontal, col, dtype_cols, lit,
-    when,
+    NULL, NamedFrom, PolarsResult, Scalar, Series, UniqueKeepStrategy, all_horizontal, col,
+    dtype_cols, lit, when,
 };
 use polars_arrow::array::BooleanArray;
 use polars_arrow::bitmap::MutableBitmap;
@@ -18,23 +18,51 @@ pub(super) const CODE_COLUMN: &str = "__code";
 /// The result has one row per tuple: `frame`'s columns, and the tuple's code in `CODE_COLUMN`.
 /// Tuples containing a null or NaN are omitted.
 pub(super) fn tuple_codes(frame: &DataFrame) -> PolarsResult<DataFrame> {
-    // Prevent encoding NaN as a category
-    let not_nan = dtype_cols([DataType::Float32, DataType::Float64])
-        .as_selector()
-        .as_expr()
-        .is_not_nan();
-    frame
-        .clone()
-        .lazy()
-        .drop_nulls(None)
-        .filter(all_horizontal([not_nan])?)
-        .unique_stable(None, UniqueKeepStrategy::First)
+    let tuples = if let [input] = frame.columns()
+        && (input.dtype().is_categorical() || input.dtype().is_enum())
+    {
+        input.drop_nulls().unique_stable()?.into_frame().lazy()
+    } else {
+        // Prevent encoding NaN as a category
+        let not_nan = dtype_cols([DataType::Float32, DataType::Float64])
+            .as_selector()
+            .as_expr()
+            .is_not_nan();
+        frame
+            .clone()
+            .lazy()
+            .drop_nulls(None)
+            .filter(all_horizontal([not_nan])?)
+            .unique_stable(None, UniqueKeepStrategy::First)
+    };
+    tuples
         .with_row_index(CODE_COLUMN, None)
         .with_columns([col(CODE_COLUMN).strict_cast(DataType::UInt32)])
         .collect()
 }
 
 pub(super) fn map_codes(frame: &DataFrame, mapping: &DataFrame) -> PolarsResult<Column> {
+    if let [input] = frame.columns()
+        && (input.dtype().is_categorical() || input.dtype().is_enum())
+        && let levels = mapping.column(input.name())?
+        && levels.dtype() == input.dtype()
+    {
+        let codes = mapping.column(CODE_COLUMN)?;
+        // Each level's internal code is indexed by its physical code
+        let mut table = vec![None; input.dtype().cat_mapping()?.num_cats_upper_bound()];
+        let physical_levels = levels.to_physical_repr().cast(&DataType::UInt32)?;
+        for (level, code) in physical_levels
+            .u32()?
+            .into_no_null_iter()
+            .zip(codes.u32()?.iter())
+        {
+            table[level as usize] = code;
+        }
+        let physical_input = input.to_physical_repr().cast(&DataType::UInt32)?;
+        let codes = Series::new(CODE_COLUMN.into(), table).take(physical_input.u32()?)?;
+        return Ok(codes.into_column());
+    }
+
     // A join is slower when a column contains nulls; join on columns without nulls and use
     // the validity mask to nullify later which works because it's an n:1 left join
     let validity = frame
@@ -241,7 +269,7 @@ impl Codes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use polars::prelude::NamedFrom;
+    use polars::prelude::{Categories, FrozenCategories};
     use polars_arrow::bitmap::Bitmap;
 
     #[test]
@@ -279,6 +307,31 @@ mod tests {
             codes.u32().unwrap().iter().collect::<Vec<_>>(),
             [Some(0), None, Some(2), None, None]
         );
+    }
+
+    #[test]
+    fn map_codes_reads_the_codes_of_the_mapping() {
+        let labels = ["a", "b", "c", "d"];
+        for dtype in [
+            DataType::String,
+            DataType::from_categories(Categories::global()),
+            DataType::from_frozen_categories(FrozenCategories::new(labels).unwrap()),
+        ] {
+            let column = |values: &[Option<&str>]| {
+                let column = Column::new("x".into(), values);
+                column.cast(&dtype).unwrap()
+            };
+            let mut mapping = column(&[Some("c"), Some("a")]).into_frame();
+            let codes = Column::new(CODE_COLUMN.into(), [7_u32, 3]);
+            mapping.with_column(codes).unwrap();
+            let x = column(&[Some("a"), Some("b"), None, Some("c")]);
+            let codes = map_codes(&x.into_frame(), &mapping).unwrap();
+            assert_eq!(
+                codes.u32().unwrap().iter().collect::<Vec<_>>(),
+                [Some(3), None, None, Some(7)],
+                "{dtype}"
+            );
+        }
     }
 
     #[test]
