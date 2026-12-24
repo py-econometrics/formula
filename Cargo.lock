@@ -651,7 +651,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "formula"
+name = "formulars"
 version = "0.1.0"
 dependencies = [
  "polars",
@@ -663,10 +663,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "formula-py"
+name = "formulars-py"
 version = "0.1.0"
 dependencies = [
- "formula",
+ "formulars",
  "polars",
  "pyo3",
  "pyo3-polars",

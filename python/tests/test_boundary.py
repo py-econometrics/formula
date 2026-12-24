@@ -16,9 +16,9 @@ import polars.datatypes
 import pytest
 from polars.testing import assert_frame_equal
 
-from formula import _formula
+from formulars import _formulars
 
-_roundtrip: Callable[[polars.DataFrame], polars.DataFrame] = _formula._roundtrip  # ty: ignore[unresolved-attribute]
+_roundtrip: Callable[[polars.DataFrame], polars.DataFrame] = _formulars._roundtrip  # ty: ignore[unresolved-attribute]
 
 
 def _floats(dtype: type[polars.DataType] | polars.DataType) -> polars.Series:

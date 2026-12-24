@@ -1,7 +1,7 @@
 [workspace]
 authors = ["leostimpfle <leonardstimpfle@icloud.com>"]
 channels = ["conda-forge"]
-name = "formula"
+name = "formulars"
 platforms = ["linux-64", "win-64", "osx-arm64", "osx-64"]
 version = "0.1.0"
 

@@ -73,12 +73,12 @@ jobs:
         shell: bash
         run: |
           revisions="candidate"
-          base_schema="base/crates/formula/benches/results/mod.rs"
+          base_schema="base/crates/formulars/benches/results/mod.rs"
           if [[ ! -f "$base_schema" ]]; then
             base_schema="base/benches/results/mod.rs"
           fi
-          if [[ -f base/benches/benchmark.rs || -f base/crates/formula/benches/benchmark.rs ]] &&
-             cmp -s "$base_schema" candidate/crates/formula/benches/results/mod.rs; then
+          if [[ -f base/benches/benchmark.rs || -f base/crates/formulars/benches/benchmark.rs ]] &&
+             cmp -s "$base_schema" candidate/crates/formulars/benches/results/mod.rs; then
             revisions="base candidate"
           fi
           echo "BENCH_REVISIONS=$revisions" >> "$GITHUB_ENV"

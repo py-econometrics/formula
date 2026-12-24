@@ -1,5 +1,5 @@
 [package]
-name = "formula"
+name = "formulars"
 version.workspace = true
 edition = "2024"
 

@@ -1,6 +1,6 @@
 import polars
 
-import formula
+import formulars
 
 data = polars.DataFrame(
     {
@@ -15,7 +15,7 @@ data = polars.DataFrame(
 
 # Parsing formula strings returns a collection of `Formula` objects
 source = "y ~ sw(log(x1)*sqrt(x2), C(category, omit='a')) | firm[x1] + year"
-formulas = formula.parse(source)  # Parse and expand formulas
+formulas = formulars.parse(source)  # Parse and expand formulas
 first_formula = formulas[0]  # Parsed formulas are an indexable collection
 same_formula = formulas[str(first_formula)]  # Look-up by formula-string also work
 
@@ -28,23 +28,25 @@ same_fit = fits[fit.formula]  # Look up a fitted formula by its formula string
 frame = fit.frame()
 
 # Select specific `Role`s, e.g., dependent variables, independent variables, and fixed effects
-dependent = fit.select(formula.Role.Dependent).frame()
-independent = fit.select(formula.Role.Independent).frame()
-fixed_effects = fit.select(formula.Role.FixedEffect).frame()
+dependent = fit.select(formulars.Role.Dependent).frame()
+independent = fit.select(formulars.Role.Independent).frame()
+fixed_effects = fit.select(formulars.Role.FixedEffect).frame()
 
 # Select terms by their formula strings
-interaction_terms = fit.select_terms("log(x1)*sqrt(x2)", role=formula.Role.Independent)
+interaction_terms = fit.select_terms(
+    "log(x1)*sqrt(x2)", role=formulars.Role.Independent
+)
 # Select the categorical term in the second formula
 categorical_terms = fits["y ~ C(category, omit='a') | firm + year"].select_terms(
-    "C(category, omit='a')", role=formula.Role.Independent
+    "C(category, omit='a')", role=formulars.Role.Independent
 )
 
 # Inspect metadata of materialized columns
-for term in interaction_terms.terms(role=formula.Role.Independent):
+for term in interaction_terms.terms(role=formulars.Role.Independent):
     print("Factors:", term.factors)
     print("Columns:", [column.data.name for column in term.columns])
 
-for term in categorical_terms.terms(role=formula.Role.Independent):
+for term in categorical_terms.terms(role=formulars.Role.Independent):
     for factor in term.factors:
         print(factor)
 
@@ -53,7 +55,7 @@ for term in categorical_terms.terms(role=formula.Role.Independent):
             print(contribution.key, column.data)
 
 # Select roles before transforming data that has no dependent column.
-predictors = fits.select(roles=[formula.Role.Independent, formula.Role.FixedEffect])
+predictors = fits.select(roles=[formulars.Role.Independent, formulars.Role.FixedEffect])
 new_data = polars.DataFrame(
     {
         "x1": [8.0],

@@ -1,4 +1,4 @@
-use formula::ColumnSelection;
+use formulars::ColumnSelection;
 use polars::prelude::{Column, IntoSeries, Scalar};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -7,7 +7,7 @@ use pyo3_polars::{PyDataFrame, PySeries};
 use std::sync::Arc;
 
 #[pymodule]
-mod _formula {
+mod _formulars {
     #[pymodule_export]
     use super::{
         Factor, FactorContribution, FittedFixedEffect, FittedFormula, FittedFormulas, FittedTerm,
@@ -27,27 +27,27 @@ mod _formula {
 
 #[pyfunction]
 fn parse(formulas: &str) -> PyResult<Formulas> {
-    formula::parse(formulas)
+    formulars::parse(formulas)
         .map(|inner| Formulas { inner })
         .map_err(|error| PySyntaxError::new_err(error.to_string()))
 }
 
 #[pyfunction]
 fn parse_many(formulas: Vec<String>) -> PyResult<Formulas> {
-    formula::parse_many(formulas.iter().map(String::as_str))
+    formulars::parse_many(formulas.iter().map(String::as_str))
         .map(|inner| Formulas { inner })
         .map_err(|error| PySyntaxError::new_err(error.to_string()))
 }
 
-#[pyclass(frozen, module = "formula")]
+#[pyclass(frozen, module = "formulars")]
 struct Formula {
-    inner: formula::Formula,
+    inner: formulars::Formula,
 }
 
 impl Formula {
     fn fixed_effect_terms(&self) -> impl Iterator<Item = FixedEffect> {
         self.inner
-            .terms(formula::Role::FixedEffect)
+            .terms(formulars::Role::FixedEffect)
             .iter()
             .filter_map(FixedEffect::new)
     }
@@ -91,16 +91,16 @@ impl Formula {
     }
 }
 
-#[pyclass(frozen, module = "formula")]
+#[pyclass(frozen, module = "formulars")]
 struct Formulas {
-    inner: formula::Formulas,
+    inner: formulars::Formulas,
 }
 
 #[pymethods]
 impl Formulas {
     fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Vec<String>,))> {
         let sources = self.inner.iter().map(ToString::to_string).collect();
-        Ok((py.import("formula")?.getattr("parse")?, (sources,)))
+        Ok((py.import("formulars")?.getattr("parse")?, (sources,)))
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
@@ -154,16 +154,16 @@ impl Formulas {
     }
 }
 
-#[pyclass(frozen, module = "formula")]
+#[pyclass(frozen, module = "formulars")]
 struct FittedFormulas {
-    inner: formula::FittedFormulas,
+    inner: formulars::FittedFormulas,
 }
 
 #[pymethods]
 impl FittedFormulas {
     #[new]
     fn new(saved: &[u8]) -> PyResult<Self> {
-        formula::FittedFormulas::restore(saved)
+        formulars::FittedFormulas::restore(saved)
             .map(|inner| Self { inner })
             .map_err(|error| PyValueError::new_err(error.to_string()))
     }
@@ -238,13 +238,15 @@ impl FittedFormulas {
             .select(&roles)
             .map(|inner| Self { inner })
             .map_err(|error| match &error {
-                formula::SelectionError::EmptySelection => PyValueError::new_err(error.to_string()),
-                formula::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::InvalidQuery(_) => {
+                formulars::SelectionError::EmptySelection => {
+                    PyValueError::new_err(error.to_string())
+                }
+                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::InvalidQuery(_) => {
                     PySyntaxError::new_err(error.to_string())
                 }
-                formula::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
+                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
             })
     }
 
@@ -256,9 +258,9 @@ impl FittedFormulas {
     }
 }
 
-#[pyclass(frozen, module = "formula")]
+#[pyclass(frozen, module = "formulars")]
 struct FittedFormula {
-    inner: formula::FittedFormula,
+    inner: formulars::FittedFormula,
 }
 
 #[pymethods]
@@ -321,13 +323,15 @@ impl FittedFormula {
             .select(&roles)
             .map(|inner| Self { inner })
             .map_err(|error| match &error {
-                formula::SelectionError::EmptySelection => PyValueError::new_err(error.to_string()),
-                formula::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::InvalidQuery(_) => {
+                formulars::SelectionError::EmptySelection => {
+                    PyValueError::new_err(error.to_string())
+                }
+                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::InvalidQuery(_) => {
                     PySyntaxError::new_err(error.to_string())
                 }
-                formula::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
+                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
             })
     }
 
@@ -336,13 +340,15 @@ impl FittedFormula {
             .select_terms(source, role.into())
             .map(|inner| Self { inner })
             .map_err(|error| match &error {
-                formula::SelectionError::EmptySelection => PyValueError::new_err(error.to_string()),
-                formula::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::InvalidQuery(_) => {
+                formulars::SelectionError::EmptySelection => {
+                    PyValueError::new_err(error.to_string())
+                }
+                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::InvalidQuery(_) => {
                     PySyntaxError::new_err(error.to_string())
                 }
-                formula::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
+                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
             })
     }
 
@@ -357,13 +363,15 @@ impl FittedFormula {
             .inner
             .columns(role.into())
             .map_err(|error| match &error {
-                formula::SelectionError::EmptySelection => PyValueError::new_err(error.to_string()),
-                formula::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::InvalidQuery(_) => {
+                formulars::SelectionError::EmptySelection => {
+                    PyValueError::new_err(error.to_string())
+                }
+                formulars::SelectionError::MissingRole(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::InvalidQuery(_) => {
                     PySyntaxError::new_err(error.to_string())
                 }
-                formula::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
-                formula::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
+                formulars::SelectionError::MissingTerm(_) => PyKeyError::new_err(error.to_string()),
+                formulars::SelectionError::Frame(_) => PyValueError::new_err(error.to_string()),
             })?;
 
         PyTuple::new(py, columns.map(FormulaColumn::from).collect::<Vec<_>>())
@@ -391,14 +399,14 @@ impl FittedFormula {
 impl FittedFormula {
     fn iter_fixed_effects(&self) -> impl Iterator<Item = FittedFixedEffect> {
         self.inner
-            .terms(formula::Role::FixedEffect)
+            .terms(formulars::Role::FixedEffect)
             .iter()
-            .filter_map(formula::FittedTerm::as_fixed_effect)
+            .filter_map(formulars::FittedTerm::as_fixed_effect)
             .map(|inner| FittedFixedEffect { inner })
     }
 }
 
-#[pyclass(frozen, eq, from_py_object, module = "formula")]
+#[pyclass(frozen, eq, from_py_object, module = "formulars")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
     Dependent,
@@ -417,7 +425,7 @@ impl Role {
     }
 }
 
-impl From<Role> for formula::Role {
+impl From<Role> for formulars::Role {
     fn from(role: Role) -> Self {
         match role {
             Role::Dependent => Self::Dependent,
@@ -434,7 +442,7 @@ enum RoleSelection {
 }
 
 impl RoleSelection {
-    fn into_roles(self) -> Vec<formula::Role> {
+    fn into_roles(self) -> Vec<formulars::Role> {
         match self {
             Self::Single(role) => vec![role.into()],
             Self::Multiple(roles) => roles.into_iter().map(Into::into).collect(),
@@ -448,14 +456,14 @@ enum FormulaKey {
     Formula(String),
 }
 
-#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[pyclass(frozen, skip_from_py_object, module = "formulars")]
 #[derive(Clone, Debug)]
 struct TransformCall {
-    factor: Arc<formula::Factor>,
+    factor: Arc<formulars::Factor>,
 }
 
 impl TransformCall {
-    fn call(&self) -> formula::TransformCall<'_> {
+    fn call(&self) -> formulars::TransformCall<'_> {
         self.factor
             .call()
             .expect("a transform call wraps a factor that calls a transform")
@@ -498,10 +506,10 @@ impl TransformCall {
     }
 }
 
-#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[pyclass(frozen, skip_from_py_object, module = "formulars")]
 #[derive(Clone, Debug)]
 struct TransformState {
-    inner: formula::TransformState,
+    inner: formulars::TransformState,
 }
 
 #[pymethods]
@@ -522,8 +530,8 @@ impl TransformState {
             .ok_or_else(|| PyKeyError::new_err(name.to_owned()))?;
 
         match value {
-            formula::StateValue::Scalar(value) => scalar_to_python(py, value),
-            formula::StateValue::DataFrame(frame) => {
+            formulars::StateValue::Scalar(value) => scalar_to_python(py, value),
+            formulars::StateValue::DataFrame(frame) => {
                 Ok(PyDataFrame(frame.clone()).into_pyobject(py)?.unbind())
             }
         }
@@ -539,14 +547,14 @@ impl TransformState {
     }
 }
 
-#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[pyclass(frozen, skip_from_py_object, module = "formulars")]
 #[derive(Clone, Debug)]
 struct Factor {
-    inner: Arc<formula::Factor>,
+    inner: Arc<formulars::Factor>,
 }
 
-impl From<&Arc<formula::Factor>> for Factor {
-    fn from(factor: &Arc<formula::Factor>) -> Self {
+impl From<&Arc<formulars::Factor>> for Factor {
+    fn from(factor: &Arc<formulars::Factor>) -> Self {
         Self {
             inner: Arc::clone(factor),
         }
@@ -580,13 +588,13 @@ impl Factor {
     }
 }
 
-#[pyclass(frozen, module = "formula")]
+#[pyclass(frozen, module = "formulars")]
 struct Term {
-    inner: formula::Term,
+    inner: formulars::Term,
 }
 
-impl From<&formula::Term> for Term {
-    fn from(term: &formula::Term) -> Self {
+impl From<&formulars::Term> for Term {
+    fn from(term: &formulars::Term) -> Self {
         Self {
             inner: term.clone(),
         }
@@ -610,13 +618,13 @@ impl Term {
     }
 }
 
-#[pyclass(frozen, module = "formula")]
+#[pyclass(frozen, module = "formulars")]
 struct FittedTerm {
-    inner: formula::FittedTerm,
+    inner: formulars::FittedTerm,
 }
 
-impl From<&formula::FittedTerm> for FittedTerm {
-    fn from(term: &formula::FittedTerm) -> Self {
+impl From<&formulars::FittedTerm> for FittedTerm {
+    fn from(term: &formulars::FittedTerm) -> Self {
         Self {
             inner: term.clone(),
         }
@@ -654,15 +662,15 @@ impl FittedTerm {
     }
 }
 
-#[pyclass(frozen, module = "formula")]
+#[pyclass(frozen, module = "formulars")]
 struct FormulaColumn {
     data: Column,
     term: Vec<Factor>,
     contributions: Vec<FactorContribution>,
 }
 
-impl From<formula::FormulaColumn<'_>> for FormulaColumn {
-    fn from(column: formula::FormulaColumn<'_>) -> Self {
+impl From<formulars::FormulaColumn<'_>> for FormulaColumn {
+    fn from(column: formulars::FormulaColumn<'_>) -> Self {
         Self {
             data: column.data().clone(),
             term: column.term().factors().iter().map(Factor::from).collect(),
@@ -676,20 +684,20 @@ impl From<formula::FormulaColumn<'_>> for FormulaColumn {
     }
 }
 
-#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[pyclass(frozen, skip_from_py_object, module = "formulars")]
 #[derive(Clone, Debug)]
 struct FixedEffect {
-    term: formula::Term,
+    term: formulars::Term,
 }
 
 impl FixedEffect {
-    fn new(term: &formula::Term) -> Option<Self> {
+    fn new(term: &formulars::Term) -> Option<Self> {
         term.as_fixed_effect()
             .is_some()
             .then(|| Self { term: term.clone() })
     }
 
-    fn effect(&self) -> formula::FixedEffect<'_> {
+    fn effect(&self) -> formulars::FixedEffect<'_> {
         self.term
             .as_fixed_effect()
             .expect("`new` only accepts fixed-effect terms")
@@ -718,10 +726,10 @@ impl FixedEffect {
     }
 }
 
-#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[pyclass(frozen, skip_from_py_object, module = "formulars")]
 #[derive(Clone, Debug)]
 struct FittedFixedEffect {
-    inner: formula::FittedFixedEffect,
+    inner: formulars::FittedFixedEffect,
 }
 
 #[pymethods]
@@ -760,10 +768,10 @@ impl FittedFixedEffect {
     }
 }
 
-#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[pyclass(frozen, skip_from_py_object, module = "formulars")]
 #[derive(Clone, Debug)]
 struct FixedEffectEncoding {
-    inner: formula::IntegerEncodingState,
+    inner: formulars::IntegerEncodingState,
 }
 
 #[pymethods]
@@ -824,10 +832,10 @@ impl FormulaColumn {
     }
 }
 
-#[pyclass(frozen, skip_from_py_object, module = "formula")]
+#[pyclass(frozen, skip_from_py_object, module = "formulars")]
 #[derive(Clone, Debug)]
 struct FactorContribution {
-    inner: formula::FactorContribution,
+    inner: formulars::FactorContribution,
 }
 
 #[pymethods]
@@ -872,7 +880,7 @@ fn repr(
 
 fn factors_to_python<'py>(
     py: Python<'py>,
-    factors: &[Arc<formula::Factor>],
+    factors: &[Arc<formulars::Factor>],
 ) -> PyResult<Bound<'py, PyTuple>> {
     let factors = factors
         .iter()
@@ -883,17 +891,17 @@ fn factors_to_python<'py>(
     PyTuple::new(py, factors)
 }
 
-fn parameter_to_python(py: Python<'_>, value: &formula::ParameterValue) -> PyResult<Py<PyAny>> {
+fn parameter_to_python(py: Python<'_>, value: &formulars::ParameterValue) -> PyResult<Py<PyAny>> {
     match value {
-        formula::ParameterValue::Scalar(value) => scalar_to_python(py, value),
-        formula::ParameterValue::List(values) => {
+        formulars::ParameterValue::Scalar(value) => scalar_to_python(py, value),
+        formulars::ParameterValue::List(values) => {
             let values = values
                 .iter()
                 .map(|value| scalar_to_python(py, value))
                 .collect::<PyResult<Vec<_>>>()?;
             Ok(PyList::new(py, values)?.into_any().unbind())
         }
-        formula::ParameterValue::Map(entries) => {
+        formulars::ParameterValue::Map(entries) => {
             let map = PyDict::new(py);
             for (name, value) in entries {
                 map.set_item(name.as_str(), parameter_to_python(py, value)?)?;
@@ -910,11 +918,11 @@ fn scalar_to_python(py: Python<'_>, value: &Scalar) -> PyResult<Py<PyAny>> {
         .map(Bound::unbind)
 }
 
-fn component_key_to_python(py: Python<'_>, key: &formula::ComponentKey) -> PyResult<Py<PyAny>> {
+fn component_key_to_python(py: Python<'_>, key: &formulars::ComponentKey) -> PyResult<Py<PyAny>> {
     match key {
-        formula::ComponentKey::None => Ok(py.None()),
-        formula::ComponentKey::Scalar(value) => scalar_to_python(py, value),
-        formula::ComponentKey::Tuple(keys) => {
+        formulars::ComponentKey::None => Ok(py.None()),
+        formulars::ComponentKey::Scalar(value) => scalar_to_python(py, value),
+        formulars::ComponentKey::Tuple(keys) => {
             let items = keys
                 .iter()
                 .map(|key| component_key_to_python(py, key))

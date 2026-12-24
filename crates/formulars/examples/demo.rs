@@ -1,4 +1,4 @@
-use formula::{ColumnSelection, Role, parse};
+use formulars::{ColumnSelection, Role, parse};
 use polars::df;
 use polars::prelude::{DataFrame, Float64Chunked, NamedFrom, PolarsResult, Series};
 

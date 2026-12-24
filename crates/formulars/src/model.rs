@@ -256,7 +256,7 @@ impl FittedFormulas {
         let version: String = decode::from_read(&mut input)?;
         if version != VERSION {
             return Err(ModelError::Saved(format!(
-                "saved with formula {version}, but this is formula {VERSION}; fit the formula again"
+                "saved with formulars {version}, but this is formulars {VERSION}; fit the formula again"
             )));
         }
         let formulas: Vec<(String, ColumnSelection)> = decode::from_read(&mut input)?;
@@ -508,7 +508,7 @@ mod tests {
         fn other_versions_and_damaged_bytes_are_rejected() {
             let other = rmp_serde::to_vec("0.0.0").unwrap();
             let error = FittedFormulas::restore(&other).unwrap_err().to_string();
-            assert!(error.contains("saved with formula 0.0.0"), "{error}");
+            assert!(error.contains("saved with formulars 0.0.0"), "{error}");
 
             let mut saved = fit("y ~ poly(x, degree=2) + C(year) | firm")
                 .save()

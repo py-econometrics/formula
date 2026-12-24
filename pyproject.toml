@@ -1,5 +1,5 @@
 [project]
-name = "formula-py"
+name = "formulars"
 dynamic = ["version"]
 description = "Wilkinson formulas powered by Polars"
 readme = "README.md"
@@ -13,8 +13,8 @@ build-backend = "maturin"
 
 [tool.maturin]
 python-source = "python"
-module-name = "formula._formula"
-manifest-path = "crates/formula-py/Cargo.toml"
+module-name = "formulars._formulars"
+manifest-path = "crates/formulars-py/Cargo.toml"
 features = ["pyo3/extension-module"]
 
 [tool.ruff]
