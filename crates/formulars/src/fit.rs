@@ -9,8 +9,6 @@ pub(crate) trait Definition<S> {
 
     fn fit(&self, input: &Self::Input) -> Result<S, Self::Error>;
 
-    fn validate(&self, state: &S, input: &Self::Input) -> Result<(), Self::Error>;
-
     fn transform(&self, state: &S, input: &Self::Input) -> Result<Self::Output, Self::Error>;
 
     fn fit_transform(&self, input: &Self::Input) -> Result<(S, Self::Output), Self::Error> {
@@ -30,7 +28,6 @@ impl<D: Definition<S>, S> Fitted<D, S> {
     }
 
     pub(crate) fn transform(&self, input: &D::Input) -> Result<D::Output, D::Error> {
-        self.definition.validate(&self.state, input)?;
         self.definition.transform(&self.state, input)
     }
 }
