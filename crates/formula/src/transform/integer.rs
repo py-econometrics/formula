@@ -5,7 +5,7 @@ use crate::fit::Definition;
 
 use crate::transform::codes::{CODE_COLUMN, map_codes, tuple_codes};
 use crate::transform::state::ExportState;
-use polars::prelude::{Column, DataFrame, DataType, Field, NamedFrom, PlSmallStr, Series};
+use polars::prelude::{DataFrame, Field, PlSmallStr};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct IntegerEncodingDefinition;
@@ -13,13 +13,8 @@ pub(crate) struct IntegerEncodingDefinition;
 #[derive(Clone, Debug)]
 pub struct IntegerEncodingState {
     fields: Vec<Field>,
-    encoding: IntegerEncoding,
-}
-
-#[derive(Clone, Debug)]
-enum IntegerEncoding {
-    Mapping(DataFrame),
-    Positional(Series),
+    /// The levels, one column per input, and their codes in `CODE_COLUMN`
+    mapping: DataFrame,
 }
 
 impl TransformDefinition for IntegerEncodingDefinition {
@@ -109,27 +104,10 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
                 actual: 0,
             });
         }
-        // Use native codes to look up a single column in Polars' Categorical/Enum dtype
-        if let [input] = inputs.frame.columns()
-            && matches!(
-                input.dtype(),
-                DataType::Categorical(_, _) | DataType::Enum(_, _)
-            )
-        {
-            return Ok(IntegerEncodingState {
-                fields: inputs.fields.clone(),
-                encoding: IntegerEncoding::Positional(
-                    input
-                        .drop_nulls()
-                        .unique_stable()?
-                        .take_materialized_series(),
-                ),
-            });
-        }
 
         Ok(IntegerEncodingState {
             fields: inputs.fields.clone(),
-            encoding: IntegerEncoding::Mapping(tuple_codes(&inputs.frame)?),
+            mapping: tuple_codes(&inputs.frame)?,
         })
     }
 
@@ -138,27 +116,8 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
         state: &IntegerEncodingState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
-        let output_name = output_column_name(0);
-        let frame = match &state.encoding {
-            IntegerEncoding::Positional(levels) => {
-                let input = inputs.frame.column(&argument_column_name(0))?;
-                // Use physical codes for the lookup (Categorical codes don't persist between processes)
-                let mut positions = vec![None; input.dtype().cat_mapping()?.num_cats_upper_bound()];
-                let physical_levels = levels.to_physical_repr().cast(&DataType::UInt32)?;
-                for (position, code) in (0_u32..).zip(physical_levels.u32()?.into_no_null_iter()) {
-                    positions[code as usize] = Some(position);
-                }
-                let physical_input = input.to_physical_repr().cast(&DataType::UInt32)?;
-                Series::new(output_name, positions)
-                    .take(physical_input.u32()?)?
-                    .into_frame()
-            }
-            IntegerEncoding::Mapping(mapping) => map_codes(&inputs.frame, mapping)?
-                .with_name(output_name)
-                .into_frame(),
-        };
-
-        Ok(frame)
+        let codes = map_codes(&inputs.frame, &state.mapping)?;
+        Ok(codes.with_name(output_column_name(0)).into_frame())
     }
 }
 
@@ -168,28 +127,19 @@ impl IntegerEncodingState {
     }
 
     pub fn codes(&self) -> DataFrame {
-        let codes = match &self.encoding {
-            IntegerEncoding::Mapping(mapping) => mapping
-                .column(CODE_COLUMN)
-                .expect("fitted mapping contains its code column")
-                .clone(),
-
-            IntegerEncoding::Positional(levels) => {
-                Column::new("code".into(), (0..levels.len() as u32).collect::<Vec<_>>())
-            }
-        };
-
-        codes.with_name("code".into()).into_frame()
+        self.mapping
+            .column(CODE_COLUMN)
+            .expect("fitted mapping contains its code column")
+            .clone()
+            .with_name("code".into())
+            .into_frame()
     }
 
     pub fn levels(&self) -> DataFrame {
-        let mut levels = match &self.encoding {
-            IntegerEncoding::Mapping(mapping) => mapping
-                .select((0..self.fields.len()).map(argument_column_name))
-                .expect("fitted mapping contains each input column"),
-
-            IntegerEncoding::Positional(levels) => levels.clone().into_frame(),
-        };
+        let mut levels = self
+            .mapping
+            .select((0..self.fields.len()).map(argument_column_name))
+            .expect("fitted mapping contains each input column");
 
         let names = self
             .fields
@@ -222,7 +172,7 @@ mod tests {
     use crate::transform::codes::CODE_COLUMN;
     use crate::transform::{FactorData, Transform};
     use polars::error::PolarsError;
-    use polars::prelude::{CategoricalPhysical, Categories, Column, FrozenCategories};
+    use polars::prelude::{CategoricalPhysical, Categories, Column, DataType, FrozenCategories};
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
         PreparedInput::new(inputs, true).unwrap()
@@ -490,9 +440,7 @@ mod tests {
         let definition = IntegerEncodingDefinition;
         let transform = definition.fit(&training)?;
         let fitted_fields = transform.fields.clone();
-        let IntegerEncoding::Mapping(mapping) = &transform.encoding else {
-            panic!("expected combination mapping");
-        };
+        let mapping = &transform.mapping;
         let fitted_mapping = mapping.clone();
 
         for _ in 0..2 {
@@ -514,11 +462,9 @@ mod tests {
                         .cast(&dtype)?,
                 ]);
             let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-            let IntegerEncoding::Positional(levels) = &fitted.state.encoding else {
-                panic!("expected native encoding");
-            };
-            assert_eq!(levels.len(), 2);
-            assert_eq!(levels.null_count(), 0);
+            let levels = fitted.state.levels();
+            assert_eq!(levels.height(), 2);
+            assert_eq!(levels.columns()[0].null_count(), 0);
 
             let input = prepare(&[Column::new(
                 "x".into(),
