@@ -28,25 +28,31 @@ impl ColumnSelection {
     }
 }
 
+/// The names of the columns that are linearly independent of the columns before them
+///
+/// Terms with fewer factors come first, and terms with as many factors in the order in which they
+/// are written. Within a term, the columns of reference levels come last.
 fn full_rank<'a>(
     columns: impl Iterator<Item = (&'a Term, &'a ColumnMetadata)>,
     fixed_effects: &[FixedEffect],
 ) -> BTreeSet<PlSmallStr> {
     let mut variables = Variables::default();
+    let mut terms = Vec::new();
     let mut candidates = columns
         .enumerate()
-        .map(|(position, (term, metadata))| {
+        .map(|(column_position, (term, metadata))| {
+            let term_position = position(&mut terms, term, |other| std::ptr::eq(*other, term));
             let (function, reference_levels) = variables.function(metadata);
             let priority = (
                 term.factors().len(),
-                term.render(),
+                term_position,
                 reference_levels,
-                position,
+                column_position,
             );
             (priority, &metadata.name, function)
         })
         .collect::<Vec<_>>();
-    candidates.sort_unstable_by(|(left, ..), (right, ..)| left.cmp(right));
+    candidates.sort_unstable_by_key(|(priority, ..)| *priority);
     let absorbed = fixed_effects
         .iter()
         .map(|effect| variables.absorbed(effect))
@@ -171,6 +177,21 @@ mod tests {
             (
                 "y ~ C(a) + C(b)",
                 &["1", "C(a)[`q`]", "C(a)[`r`]", "C(b)[`v`]"],
+            ),
+            // The term that is written last loses a level
+            (
+                "y ~ C(b) + C(a) - 1",
+                &["C(b)[`u`]", "C(b)[`v`]", "C(a)[`q`]", "C(a)[`r`]"],
+            ),
+            (
+                "y ~ C(b):x + C(a):x",
+                &[
+                    "1",
+                    "C(b)[`u`]:x",
+                    "C(b)[`v`]:x",
+                    "C(a)[`q`]:x",
+                    "C(a)[`r`]:x",
+                ],
             ),
             // `C(a)` and `C(a, omit='p')` share the variable `a`
             (
