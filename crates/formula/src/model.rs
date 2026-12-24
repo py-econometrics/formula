@@ -18,7 +18,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct FittedFormula {
     formula: Formula,
     expressions: BTreeMap<Role, FittedExpression>,
-    height: usize,
     selection: ColumnSelection,
 }
 
@@ -26,20 +25,18 @@ impl FittedFormula {
     pub(crate) fn new(
         formula: Formula,
         expressions: BTreeMap<Role, FittedExpression>,
-        height: usize,
         selection: ColumnSelection,
     ) -> Self {
-        debug_assert!(
-            expressions
-                .values()
-                .all(|expression| expression.frame().height() == height)
-        );
         Self {
             formula,
             expressions,
-            height,
             selection,
         }
+    }
+
+    fn height(&self) -> usize {
+        let expression = self.expressions.values().next();
+        expression.map_or(0, |expression| expression.frame().height())
     }
 
     pub fn formula(&self) -> &Formula {
@@ -54,12 +51,12 @@ impl FittedFormula {
             .cloned()
             .collect();
 
-        DataFrame::new(self.height, columns)
+        DataFrame::new(self.height(), columns)
     }
 
     /// Boolean mask indicating if all materialized values in a row are not null and finite
     pub fn is_valid(&self) -> PolarsResult<BooleanChunked> {
-        validity([self], self.height)
+        validity([self], self.height())
     }
 
     pub fn columns(
@@ -94,12 +91,7 @@ impl FittedFormula {
             })
             .collect::<Result<BTreeMap<_, _>, ModelError>>()?;
 
-        Ok(Self::new(
-            self.formula.clone(),
-            expressions,
-            data.height(),
-            self.selection,
-        ))
+        Ok(Self::new(self.formula.clone(), expressions, self.selection))
     }
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
@@ -130,12 +122,7 @@ impl FittedFormula {
             })
             .collect::<Result<BTreeMap<_, _>, _>>()?;
 
-        Ok(Self::new(
-            self.formula.clone(),
-            expressions,
-            self.height,
-            self.selection,
-        ))
+        Ok(Self::new(self.formula.clone(), expressions, self.selection))
     }
 
     pub fn select_terms(&self, source: &str, role: Role) -> Result<Self, SelectionError> {
@@ -151,7 +138,6 @@ impl FittedFormula {
         Ok(Self::new(
             self.formula.clone(),
             BTreeMap::from([(role, selected)]),
-            self.height,
             self.selection,
         ))
     }
@@ -306,7 +292,7 @@ impl FittedFormulas {
             .iter()
             .next()
             .ok_or_else(|| PolarsError::NoData("no fitted formulas to check".into()))?;
-        validity(self, first.height)
+        validity(self, first.height())
     }
 }
 

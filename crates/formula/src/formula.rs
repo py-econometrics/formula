@@ -1041,12 +1041,7 @@ impl Formula {
             })
             .collect::<Result<BTreeMap<_, _>, ModelError>>()?;
 
-        Ok(FittedFormula::new(
-            self.clone(),
-            expressions,
-            data.height(),
-            *selection,
-        ))
+        Ok(FittedFormula::new(self.clone(), expressions, *selection))
     }
 
     fn collect_terms<'a>(&'a self, output: &mut Vec<&'a Term>) {
