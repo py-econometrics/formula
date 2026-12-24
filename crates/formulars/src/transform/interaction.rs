@@ -265,8 +265,7 @@ impl Fit<InteractionDefinition, InteractionState> {
 
 impl Definition<InteractionState> for InteractionDefinition {
     type Input = [FactorData];
-    type Output = Option<Codes>;
-    type Error = TransformError;
+    type Output = FactorData;
 
     fn fit(&self, inputs: &[FactorData]) -> Result<InteractionState, TransformError> {
         let [left, right] = arguments(inputs)?;
@@ -302,10 +301,11 @@ impl Definition<InteractionState> for InteractionDefinition {
                         .codes()
                         .expect("the arguments of a categorical interaction have codes")
                 });
-                let codes = combination_codes(left_codes, right_codes, observed, *kept)?;
-                Ok(Some(codes))
+                Ok(combination_codes(left_codes, right_codes, observed, *kept)?.into())
             }
-            InteractionState::Mixed { .. } => Ok(None),
+            InteractionState::Mixed { .. } => {
+                Ok(FactorData::unbuilt(None, state.argument_columns().count()))
+            }
         }
     }
 }
@@ -417,11 +417,11 @@ mod tests {
     fn interact(left: FactorData, right: FactorData) -> (DataFrame, Option<Codes>) {
         let inputs = [left, right];
         let state = InteractionDefinition.fit(&inputs).unwrap();
-        let codes = InteractionDefinition.transform(&state, &inputs).unwrap();
+        let output = InteractionDefinition.transform(&state, &inputs).unwrap();
         let columns = (0..state.argument_columns().count()).collect();
         (
             state.products(&inputs[0], &inputs[1], &columns).unwrap(),
-            codes,
+            output.codes().cloned(),
         )
     }
 

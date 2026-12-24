@@ -1,4 +1,4 @@
-use crate::fit::{Definition, Fit, FitError};
+use crate::fit::{Definition, Fit, FitError, Mode};
 use crate::model::{FittedFormula, FittedFormulas, ModelError};
 use crate::parse::{
     FORMULA_SEPARATOR, PIPE_SEPARATOR, ParseResult, is_identifier_character, parse_scalar,
@@ -88,7 +88,6 @@ pub(crate) struct VariableState {
 impl Definition<VariableState> for VariableDefinition {
     type Input = Column;
     type Output = Column;
-    type Error = TransformError;
 
     fn fit(&self, input: &Column) -> Result<VariableState, TransformError> {
         Ok(VariableState {
@@ -1154,13 +1153,12 @@ impl Formulas {
             .flat_map(Formula::all_terms)
             .collect::<Vec<_>>();
 
-        let data = nullify_invalid_inputs(&terms, data)?;
         // Fit factors once across every formula
-        let mut factors = fit_term_factors(&terms, &data)?;
+        let mut factors = evaluate_terms(&terms, data, Mode::Fit)?;
 
         let entries = lowered
             .iter()
-            .map(|formula| formula.assemble(&mut factors, &data, &selection))
+            .map(|formula| formula.assemble(&mut factors, data, &selection))
             .collect::<Result<Vec<_>, ModelError>>()?;
 
         Ok(FittedFormulas::new(entries))
@@ -1557,28 +1555,30 @@ impl<'a> FormulaColumn<'a> {
     }
 }
 
-fn fit_and_transform_factors(
+fn evaluate_factors(
     scheduled: &[Arc<Factor>],
     data: &DataFrame,
+    mode: Mode,
 ) -> Result<Vec<FittedFactor>, ModelError> {
-    let mut transformed = Vec::with_capacity(scheduled.len());
+    let mut evaluated = Vec::with_capacity(scheduled.len());
 
     for factor in scheduled {
-        let fitted = match &factor.kind {
+        let (fitted, arguments, output) = match &factor.kind {
             FactorKind::Literal(value) => {
                 let column =
                     Column::new_scalar(factor.render().into(), value.clone(), data.height());
-                FittedFactor::new(Arc::clone(factor), &[], column.into())?
+                (None, Vec::new(), column.into())
             }
             FactorKind::Variable(variable) => {
                 let column = data
-                    .column(&variable.definition().name)
+                    .column(variable.definition().name())
                     .map_err(TransformError::from)?;
-                let (variable, column) = variable.fit_transform(column)?;
-                let factor = Arc::new(Factor {
-                    kind: FactorKind::Variable(variable),
-                });
-                FittedFactor::new(factor, &[], column.into())?
+                let (variable, column) = variable.evaluate(column, mode)?;
+                (
+                    variable.map(FactorKind::Variable),
+                    Vec::new(),
+                    column.into(),
+                )
             }
             FactorKind::Call {
                 transform,
@@ -1586,28 +1586,30 @@ fn fit_and_transform_factors(
             } => {
                 let arguments = arguments
                     .iter()
-                    .map(|argument| lookup_factor(&transformed, argument))
+                    .map(|argument| lookup_factor(&evaluated, argument))
                     .collect::<Vec<_>>();
                 let inputs = arguments
                     .iter()
                     .map(|argument| &argument.output)
                     .collect::<Vec<_>>();
-                let (transform, output) = call_result(factor, transform.fit_transform(&inputs))?;
-                let factor = Arc::new(Factor {
-                    kind: FactorKind::Call {
-                        transform,
-                        arguments: arguments
-                            .iter()
-                            .map(|argument| Arc::clone(&argument.factor))
-                            .collect(),
-                    },
+                let (transform, output) = call_result(factor, transform.evaluate(&inputs, mode))?;
+                let fitted = transform.map(|transform| FactorKind::Call {
+                    transform,
+                    arguments: arguments
+                        .iter()
+                        .map(|argument| Arc::clone(&argument.factor))
+                        .collect(),
                 });
-                FittedFactor::new(factor, &arguments, output)?
+                (fitted, arguments, output)
             }
         };
-        transformed.push(fitted);
+        let factor = match fitted {
+            Some(kind) => Arc::new(Factor { kind }),
+            None => Arc::clone(factor),
+        };
+        evaluated.push(FittedFactor::new(factor, &arguments, output)?);
     }
-    Ok(transformed)
+    Ok(evaluated)
 }
 
 /// Saves the fitted state of each factor in `terms`, in the order `restore_factors` reads them
@@ -1656,7 +1658,7 @@ pub(crate) fn restore_factors(
         factors.push(Arc::new(Factor { kind }));
     }
     let data = DataFrame::new(0, columns).map_err(TransformError::from)?;
-    let factors = transform_factors(&factors, &data)?;
+    let factors = evaluate_factors(&factors, &data, Mode::Transform)?;
     Ok((factors, data))
 }
 
@@ -1699,46 +1701,6 @@ fn call_result<T>(factor: &Factor, result: Result<T, impl Display>) -> Result<T,
     result.map_err(|error| ModelError::TransformCall(format!("{}: {error}", factor.render())))
 }
 
-fn transform_factors(
-    scheduled: &[Arc<Factor>],
-    data: &DataFrame,
-) -> Result<Vec<FittedFactor>, ModelError> {
-    let mut transformed = Vec::with_capacity(scheduled.len());
-
-    for factor in scheduled {
-        let (arguments, output) = match &factor.kind {
-            FactorKind::Call {
-                transform,
-                arguments,
-            } => {
-                let arguments = arguments
-                    .iter()
-                    .map(|argument| lookup_factor(&transformed, argument))
-                    .collect::<Vec<_>>();
-                let inputs = arguments
-                    .iter()
-                    .map(|argument| &argument.output)
-                    .collect::<Vec<_>>();
-                let output = call_result(factor, transform.transform(&inputs))?;
-                (arguments, output)
-            }
-            FactorKind::Literal(value) => {
-                let column =
-                    Column::new_scalar(factor.render().into(), value.clone(), data.height());
-                (Vec::new(), column.into())
-            }
-            FactorKind::Variable(variable) => {
-                let column = data
-                    .column(&variable.definition().name)
-                    .map_err(TransformError::from)?;
-                (Vec::new(), variable.transform(column)?.into())
-            }
-        };
-        transformed.push(FittedFactor::new(Arc::clone(factor), &arguments, output)?);
-    }
-    Ok(transformed)
-}
-
 fn schedule_factors(terms: &[&Term]) -> Vec<Arc<Factor>> {
     fn schedule(factor: &Arc<Factor>, scheduled: &mut Vec<Arc<Factor>>) {
         // Skip a factor that is already scheduled.
@@ -1766,18 +1728,38 @@ fn schedule_factors(terms: &[&Term]) -> Vec<Arc<Factor>> {
     scheduled
 }
 
-pub(crate) fn transform_term_factors(
+/// Evaluates the factors of `terms`
+///
+/// A row that is invalid in any input or factor of a term is null in all factors.
+pub(crate) fn evaluate_terms(
     terms: &[&Term],
     data: &DataFrame,
+    mode: Mode,
 ) -> Result<Vec<FittedFactor>, ModelError> {
-    let factors = transform_factors(&schedule_factors(terms), data)?;
-    let valid_inputs = input_columns(terms, data)
-        .and_then(|inputs| input_validity(terms, &inputs))
-        .map_err(TransformError::from)?;
-    let valid_factors = factor_validity(terms, &factors)?;
-    let validity = combine_validities_and(valid_inputs.as_ref(), valid_factors.as_ref());
-
-    Ok(nullify_factors(factors, validity))
+    let scheduled = schedule_factors(terms);
+    let data = nullify_invalid_inputs(terms, &scheduled, data)?;
+    if mode == Mode::Fit {
+        // Lowering encodes each bare variable of a term whose column is a string, categorical, enum
+        // or Boolean as `C`, so the remaining ones must be numeric. Transforming needs no check,
+        // since a fitted variable rejects any dtype other than the one it was fitted with
+        for factor in terms.iter().flat_map(|term| term.factors()) {
+            if let FactorKind::Variable(variable) = &factor.kind {
+                let name = variable.definition().name();
+                let column = data.column(name).map_err(TransformError::from)?;
+                validate_numeric_field(&Field::new(
+                    render_column_name(name).into(),
+                    column.dtype().clone(),
+                ))?;
+            }
+        }
+    }
+    let mut factors = evaluate_factors(&scheduled, &data, mode)?;
+    if let Some(valid) = factor_validity(terms, &factors)? {
+        for factor in &mut factors {
+            factor.output.nullify_rows(&valid);
+        }
+    }
+    Ok(factors)
 }
 
 fn factor_validity(
@@ -1804,24 +1786,22 @@ fn factor_validity(
     Ok(valid_columns
         .into_iter()
         .chain(valid_codes)
-        .reduce(|left, right| &left & &right))
+        .reduce(|left, right| &left & &right)
+        .filter(|valid| valid.unset_bits() > 0))
 }
 
-fn nullify_factors(mut factors: Vec<FittedFactor>, validity: Option<Bitmap>) -> Vec<FittedFactor> {
-    if let Some(valid) = validity.filter(|valid| valid.unset_bits() > 0) {
-        for factor in &mut factors {
-            factor.output.nullify_rows(&valid);
-        }
-    }
-    factors
-}
-
-pub(crate) fn nullify_invalid_inputs<'a>(
+fn nullify_invalid_inputs<'a>(
     terms: &[&Term],
+    scheduled: &[Arc<Factor>],
     data: &'a DataFrame,
 ) -> Result<Cow<'a, DataFrame>, TransformError> {
-    let inputs = input_columns(terms, data)?;
-    let Some(valid) = input_validity(terms, &inputs)? else {
+    let inputs = scheduled
+        .iter()
+        .filter_map(|factor| factor.column())
+        .map(|name| data.column(name).cloned())
+        .collect::<PolarsResult<_>>()?;
+    let inputs = DataFrame::new(data.height(), inputs)?;
+    let Some(valid) = input_validity(terms, scheduled, &inputs)? else {
         return Ok(Cow::Borrowed(data));
     };
     let columns = inputs
@@ -1836,16 +1816,11 @@ pub(crate) fn nullify_invalid_inputs<'a>(
     Ok(Cow::Owned(DataFrame::new(data.height(), columns)?))
 }
 
-fn input_columns(terms: &[&Term], data: &DataFrame) -> PolarsResult<DataFrame> {
-    let names = schedule_factors(terms)
-        .iter()
-        .filter_map(|factor| factor.column().map(PlSmallStr::from))
-        .collect::<BTreeSet<_>>();
-    data.select(names)
-}
-
-fn input_validity(terms: &[&Term], inputs: &DataFrame) -> PolarsResult<Option<Bitmap>> {
-    let scheduled = schedule_factors(terms);
+fn input_validity(
+    terms: &[&Term],
+    scheduled: &[Arc<Factor>],
+    inputs: &DataFrame,
+) -> PolarsResult<Option<Bitmap>> {
     let arguments = scheduled
         .iter()
         .filter_map(|factor| factor.call())
@@ -1931,27 +1906,6 @@ fn float_validity(column: &Column, infinite: bool) -> PolarsResult<Bitmap> {
         Bitmap::from_trusted_len_iter(values.iter().map(|value| value.is_finite()))
     };
     Ok(valid)
-}
-
-fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFactor>, ModelError> {
-    // Lowering encodes each bare variable of a term whose column is a string, categorical, enum or
-    // Boolean as `C`, so the remaining ones must be numeric. Transforming needs no check, since a
-    // fitted variable rejects any dtype other than the one it was fitted with
-    for factor in terms.iter().flat_map(|term| term.factors()) {
-        if let FactorKind::Variable(variable) = &factor.kind {
-            let name = variable.definition().name();
-            let column = data.column(name).map_err(TransformError::from)?;
-            validate_numeric_field(&Field::new(
-                render_column_name(name).into(),
-                column.dtype().clone(),
-            ))?;
-        }
-    }
-    let scheduled = schedule_factors(terms);
-    let factors = fit_and_transform_factors(&scheduled, data)?;
-    let validity = factor_validity(terms, &factors)?;
-
-    Ok(nullify_factors(factors, validity))
 }
 
 fn lookup_factor<'a>(transformed: &'a [FittedFactor], factor: &Arc<Factor>) -> &'a FittedFactor {
@@ -2129,7 +2083,7 @@ mod tests {
         });
         let term = Term::from_iter([factor]);
         let data = polars::df!("firm" => [1_u32], "time" => [2], "exposure" => [3]).unwrap();
-        let factors = fit_and_transform_factors(&schedule_factors(&[&term]), &data).unwrap();
+        let factors = evaluate_factors(&schedule_factors(&[&term]), &data, Mode::Fit).unwrap();
         let fitted = factors.last().unwrap();
         let contributions = fitted
             .metadata
@@ -3147,7 +3101,7 @@ mod tests {
         let expression = expressions.first().unwrap();
         let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
         let training = polars::df!("x" => [1.0, 2.0]).unwrap();
-        let mut fitted = fit_and_transform_factors(&scheduled, &training).unwrap();
+        let mut fitted = evaluate_factors(&scheduled, &training, Mode::Fit).unwrap();
         // Building the outermost call builds every factor
         build_factor(&mut fitted, scheduled.last().unwrap(), &BTreeSet::from([0])).unwrap();
         let fitted_factors = fitted
@@ -3157,7 +3111,8 @@ mod tests {
 
         for height in [0, 1, 4] {
             let input = polars::df!("x" => vec![4.0; height]).unwrap();
-            let mut transformed = transform_factors(&fitted_factors, &input).unwrap();
+            let mut transformed =
+                evaluate_factors(&fitted_factors, &input, Mode::Transform).unwrap();
             build_factor(
                 &mut transformed,
                 fitted_factors.last().unwrap(),
@@ -3671,7 +3626,7 @@ mod tests {
         data: &DataFrame,
         selection: ColumnSelection,
     ) -> (FittedFormula, Vec<FittedFactor>) {
-        let mut factors = fit_term_factors(&formula.all_terms(), data).unwrap();
+        let mut factors = evaluate_terms(&formula.all_terms(), data, Mode::Fit).unwrap();
         let model = formula.assemble(&mut factors, data, &selection).unwrap();
         (model, factors)
     }
@@ -3683,7 +3638,7 @@ mod tests {
             .flat_map(|role| model.terms(role))
             .map(FittedTerm::term)
             .collect::<Vec<_>>();
-        let mut factors = transform_term_factors(&terms, data).unwrap();
+        let mut factors = evaluate_terms(&terms, data, Mode::Transform).unwrap();
         model.assemble(&mut factors, data).unwrap();
         factors
     }
@@ -3884,7 +3839,7 @@ mod tests {
                 .iter()
                 .flat_map(Formula::all_terms)
                 .collect::<Vec<_>>();
-            let mut factors = fit_term_factors(&terms, &data).unwrap();
+            let mut factors = evaluate_terms(&terms, &data, Mode::Fit).unwrap();
             for (formula, source) in formulas.iter().zip(sources) {
                 let model = formula
                     .assemble(&mut factors, &data, &ColumnSelection::FullRank)
@@ -3916,7 +3871,7 @@ mod tests {
             .iter()
             .flat_map(Formula::all_terms)
             .collect::<Vec<_>>();
-        let mut factors = fit_term_factors(&terms, &data).unwrap();
+        let mut factors = evaluate_terms(&terms, &data, Mode::Fit).unwrap();
         // The first formula keeps the products for `b` and `c`, and the second adds the one for
         // `a`, which takes its place in the interaction's column order
         for ((formula, source), levels) in formulas
@@ -5058,7 +5013,7 @@ mod tests {
             .iter()
             .map(FittedTerm::term)
             .collect::<Vec<_>>();
-        let mut factors = transform_term_factors(&terms, &input).unwrap();
+        let mut factors = evaluate_terms(&terms, &input, Mode::Transform).unwrap();
         let applied = expression.assemble(&mut factors, &input).unwrap();
         let frame = applied.frame();
         assert_eq!(frame.get_column_names(), names.iter().collect::<Vec<_>>());

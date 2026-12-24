@@ -44,7 +44,6 @@ impl TransformDefinition for StandardizeDefinition {
 impl Definition<StandardizeState> for StandardizeDefinition {
     type Input = PreparedInput;
     type Output = DataFrame;
-    type Error = TransformError;
 
     fn fit(&self, inputs: &PreparedInput) -> Result<StandardizeState, TransformError> {
         let (field, input) = inputs.single()?;

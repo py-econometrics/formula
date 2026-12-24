@@ -1,7 +1,7 @@
-use crate::fit::FitError;
+use crate::fit::{FitError, Mode};
 use crate::formula::{
     FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, column_validity,
-    parse_one, restore_factors, save_factors, transform_term_factors,
+    evaluate_terms, parse_one, restore_factors, save_factors,
 };
 use crate::parse::{ParseResult, parse_term};
 use crate::selection::ColumnSelection;
@@ -96,7 +96,7 @@ impl FittedFormula {
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms = self.all_terms();
-        let mut factors = transform_term_factors(&terms, data)?;
+        let mut factors = evaluate_terms(&terms, data, Mode::Transform)?;
 
         self.assemble(&mut factors, data)
     }
@@ -209,7 +209,7 @@ impl FittedFormulas {
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
         let terms: Vec<&Term> = self.iter().flat_map(FittedFormula::all_terms).collect();
-        let mut factors = transform_term_factors(&terms, data)?;
+        let mut factors = evaluate_terms(&terms, data, Mode::Transform)?;
 
         let entries = self
             .iter()

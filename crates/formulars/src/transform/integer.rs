@@ -51,7 +51,6 @@ impl TransformDefinition for IntegerEncodingDefinition {
 impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
     type Input = PreparedInput;
     type Output = DataFrame;
-    type Error = TransformError;
 
     fn fit(&self, inputs: &PreparedInput) -> Result<IntegerEncodingState, TransformError> {
         if inputs.fields.is_empty() {

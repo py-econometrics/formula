@@ -429,7 +429,6 @@ impl TransformDefinition for CategoricalDefinition {
 impl Definition<CategoricalState> for CategoricalDefinition {
     type Input = PreparedInput;
     type Output = Codes;
-    type Error = TransformError;
 
     fn fit(&self, inputs: &PreparedInput) -> Result<CategoricalState, TransformError> {
         let (_, input) = inputs.single()?;
