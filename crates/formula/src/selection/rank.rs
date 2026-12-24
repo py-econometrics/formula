@@ -1,15 +1,11 @@
 //! Greedy selection of linearly independent columns
 //!
 //! A column is a product of factors. A categorical factor is a function of one variable's levels,
-//! and a numeric factor is an unknown. [`Function`] writes such a product as a linear combination
-//! of basis elements. Each variable has a reference level. A basis element is a product of the
-//! indicators of levels other than the reference, at most one per variable, and of unknowns. These
-//! products are a basis because the indicator of a variable's reference level is 1 minus the
-//! indicators of its other levels.
+//! and a numeric factor is an unknown. The functions of a variable with n levels have the basis
+//! 1, e_1, …, e_{n-1}, where e_i is the indicator of level i, and e_0 = 1 − e_1 − … − e_{n-1}. The
+//! tensor product of these bases and the monomials in the unknowns is a basis for all columns.
 //!
-//! The reference levels do not affect which functions are linearly independent. The elimination is
-//! fastest if the function of a variable's reference level comes after those of its other levels,
-//! because it is the only one of them that has more than one basis element.
+//! Level 0 is unrelated to the reference level, which only affects the order of the functions.
 //!
 //! [`greedy_basis`] keeps each function that is linearly independent of the functions it kept
 //! before it, by Gaussian elimination. This is the greedy algorithm for the matroid of linear
@@ -27,17 +23,18 @@
 //! which is less than p for n ≤ 25.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroUsize;
 use std::ops::Mul;
 
 /// The prime that the arithmetic is modulo
 const PRIME: u64 = (1 << 61) - 1;
 
-/// A basis element, which is a product of level indicators and unknowns
+/// An element of the tensor product of the variables' bases and the monomials in the unknowns
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct BasisElement {
-    /// The level of each variable whose indicator is a factor. The level is never the first.
-    levels: BTreeMap<usize, usize>,
-    /// The unknowns that are factors, sorted, each repeated as often as it is a factor
+    /// The i of each variable's basis element e_i, without the variables whose basis element is 1
+    levels: BTreeMap<usize, NonZeroUsize>,
+    /// The unknowns of the monomial, sorted and with repeats
     unknowns: Vec<usize>,
 }
 
@@ -73,28 +70,22 @@ impl Function {
 
     /// The function of `variable`, which has `count` levels, that is 1 at the distinct levels
     /// `held` and 0 at its other levels
-    ///
-    /// If `held` doesn't contain the level `reference`, the function is the sum of the indicators
-    /// of the levels in `held`. Otherwise, it is 1 minus the sum of the indicators of the levels
-    /// that `held` doesn't contain. Every function of `variable` must have the same `reference`.
-    pub(super) fn levels(variable: usize, count: usize, reference: usize, held: &[usize]) -> Self {
+    pub(super) fn levels(variable: usize, count: usize, held: &[usize]) -> Self {
         let indicator = |level| BasisElement {
             levels: BTreeMap::from([(variable, level)]),
             unknowns: Vec::new(),
         };
         let mut function = Self::default();
-        if held.contains(&reference) {
-            let mut is_held = vec![false; count];
-            for &level in held {
-                is_held[level] = true;
-            }
-            function.add(&BasisElement::default(), 1);
-            for level in (0..count).filter(|&level| !is_held[level]) {
-                function.add(&indicator(level), subtract(0, 1));
-            }
-        } else {
-            for &level in held {
-                function.add(&indicator(level), 1);
+        for &level in held {
+            match NonZeroUsize::new(level) {
+                Some(level) => function.add(&indicator(level), 1),
+                // e_0 = 1 − e_1 − … − e_{n-1}
+                None => {
+                    function.add(&BasisElement::default(), 1);
+                    for other in (1..count).filter_map(NonZeroUsize::new) {
+                        function.add(&indicator(other), subtract(0, 1));
+                    }
+                }
             }
         }
         function
@@ -113,10 +104,8 @@ impl Function {
 
     /// Multiplies every coefficient by the nonzero `factor`
     fn scale(&mut self, factor: u64) {
-        if factor != 1 {
-            for value in self.coefficients.values_mut() {
-                *value = multiply(*value, factor);
-            }
+        for value in self.coefficients.values_mut() {
+            *value = multiply(*value, factor);
         }
     }
 
@@ -193,17 +182,7 @@ impl Absorbed {
 /// absorbed basis elements. Of all smallest subsets of `functions` with this property, the kept
 /// functions are the one that is first in the order of `functions`.
 pub(super) fn greedy_basis(functions: &[Function], absorbed: &[Absorbed]) -> Vec<usize> {
-    eliminate(functions, absorbed).0
-}
-
-/// The indices that [`greedy_basis`] keeps, and the rows of the elimination
-///
-/// The rows span the kept functions. Each row is under the smallest basis element with a nonzero
-/// coefficient in it, and that coefficient is 1.
-fn eliminate(
-    functions: &[Function],
-    absorbed: &[Absorbed],
-) -> (Vec<usize>, BTreeMap<BasisElement, Function>) {
+    // Rows that span the kept functions, by largest basis element, which keeps them short
     let mut rows: BTreeMap<BasisElement, Function> = BTreeMap::new();
     let mut kept = Vec::new();
     for (index, function) in functions.iter().enumerate() {
@@ -211,31 +190,28 @@ fn eliminate(
         remainder
             .coefficients
             .retain(|element, _| !absorbed.iter().any(|effect| effect.contains(element)));
-        while let Some((smallest, &coefficient)) = remainder.coefficients.first_key_value() {
-            let Some(row) = rows.get_mut(smallest) else {
-                let smallest = smallest.clone();
+        while let Some((largest, &coefficient)) = remainder.coefficients.last_key_value() {
+            let Some(row) = rows.get_mut(largest) else {
+                let largest = largest.clone();
                 remainder.scale(invert(coefficient));
-                rows.insert(smallest, remainder);
+                rows.insert(largest, remainder);
                 kept.push(index);
                 break;
             };
-            // Either of the two can be the row: both have `smallest`, and the other one is reduced
-            // by it. The one with fewer basis elements becomes the row, because a row gives its
-            // basis elements to every later remainder that it reduces. Otherwise the function of a
-            // reference level that comes before those of the other levels would leave a row with
-            // most of the levels for each of them.
-            let mut coefficient = coefficient;
-            if row.coefficients.len() > remainder.coefficients.len() {
+            // The shorter one becomes the row, which keeps later remainders short
+            let factor = if row.coefficients.len() > remainder.coefficients.len() {
                 remainder.scale(invert(coefficient));
                 std::mem::swap(row, &mut remainder);
-                coefficient = 1;
-            }
+                1
+            } else {
+                coefficient
+            };
             for (element, &value) in &row.coefficients {
-                remainder.add(element, subtract(0, multiply(coefficient, value)));
+                remainder.add(element, subtract(0, multiply(factor, value)));
             }
         }
     }
-    (kept, rows)
+    kept
 }
 
 /// `a - b` modulo [`PRIME`], for `a` and `b` less than [`PRIME`]
@@ -267,7 +243,7 @@ mod tests {
 
     /// The indicator of `level` of `variable`, which has `count` levels
     fn indicator(variable: usize, level: usize, count: usize) -> Function {
-        Function::levels(variable, count, 0, &[level])
+        Function::levels(variable, count, &[level])
     }
 
     #[test]
@@ -350,47 +326,25 @@ mod tests {
     fn functions_held_at_several_levels() {
         let functions = [
             Function::one(),
-            Function::levels(0, 3, 0, &[1, 2]),
-            Function::levels(0, 3, 0, &[0, 1]),
+            Function::levels(0, 3, &[1, 2]),
+            Function::levels(0, 3, &[0, 1]),
             // 1 minus the function held at levels 0 and 1
-            Function::levels(0, 3, 0, &[2]),
+            Function::levels(0, 3, &[2]),
         ];
         assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
     }
 
     #[test]
-    fn only_the_reference_level_has_several_basis_elements() {
-        for reference in 0..3 {
-            let levels = [0, 1, 2].map(|level| Function::levels(0, 3, reference, &[level]));
-            for (level, function) in levels.iter().enumerate() {
-                let expected = if level == reference { 3 } else { 1 };
-                assert_eq!(function.coefficients.len(), expected);
-            }
-            // The reference doesn't affect which functions are kept
-            let functions = [&[Function::one()], levels.as_slice()].concat();
-            assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
-        }
+    fn only_level_0_has_several_basis_elements() {
+        let lengths = [0, 1, 2].map(|level| indicator(0, level, 3).coefficients.len());
+        assert_eq!(lengths, [3, 1, 1]);
     }
 
     #[test]
-    fn a_function_with_many_basis_elements_does_not_fill_the_rows() {
-        // Level 0 is the reference, so its product with `x` has a basis element for every level
-        let (x, count) = (Function::unknown(0), 6);
-        let mut functions = vec![x.clone()];
-        functions.extend((0..count).map(|level| &x * &indicator(0, level, count)));
-        assert_eq!(functions[1].coefficients.len(), count);
-
-        let (kept, rows) = eliminate(&functions, &[]);
-        assert_eq!(kept, (0..count).collect::<Vec<_>>());
-        assert!(rows.values().all(|row| row.coefficients.len() == 1));
-    }
-
-    #[test]
-    fn a_remainder_with_another_leading_coefficient_becomes_the_row() {
+    fn a_function_can_have_any_leading_coefficient() {
         let mut two = Function::one();
-        two.scale(2);
-        // `two` has fewer basis elements than the row of the reference level and replaces it
-        assert_eq!(greedy_basis(&[indicator(0, 0, 3), two], &[]), [0, 1]);
+        two.add(&BasisElement::default(), 1);
+        assert_eq!(greedy_basis(&[two, Function::one()], &[]), vec![0]);
     }
 
     #[test]
