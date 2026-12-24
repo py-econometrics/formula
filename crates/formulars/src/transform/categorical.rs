@@ -101,66 +101,46 @@ impl CategoricalDefinition {
         // a non-empty `keep` with an `empty` omit
         let omit =
             omit.filter(|omit| !matches!(omit, ParameterValue::List(levels) if levels.is_empty()));
+        let invalid = |message: String| TransformError::InvalidParameter(message);
+        let levels = |parameter: &str, value: ParameterValue| {
+            Levels::try_from(value)
+                .map_err(|_| invalid(format!("{parameter} must be a scalar or a list")))
+        };
         let bins = match bins {
             None => None,
             Some(ParameterValue::Map(bins)) => Some(
                 bins.into_iter()
-                    .map(|(name, members)| match Levels::try_from(members) {
+                    .map(|(name, members)| {
+                        let members = levels(&format!("bin '{name}'"), members)?;
                         // An empty bin would encode a column without any levels
-                        Ok(Levels::List(levels)) if levels.is_empty() => {
-                            Err(TransformError::InvalidParameter(format!(
-                                "bin '{name}' must name at least one level"
-                            )))
+                        if members.as_slice().is_empty() {
+                            let message = format!("bin '{name}' must name at least one level");
+                            return Err(invalid(message));
                         }
-                        Ok(members) => Ok((name, members)),
-                        Err(_) => Err(TransformError::InvalidParameter(format!(
-                            "bin '{name}' must be a scalar or a list"
-                        ))),
+                        Ok((name, members))
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             ),
-            Some(_) => {
-                return Err(TransformError::InvalidParameter(
-                    "`bin` must be a dict".into(),
-                ));
-            }
+            Some(_) => return Err(invalid("`bin` must be a dict".into())),
         };
         let selection = match (omit, keep, reference) {
             (None, None, None) => None,
-            (Some(omit), None, None) => match Levels::try_from(omit) {
-                Ok(omit) => Some(LevelSelection::Omit(omit)),
-                Err(_) => {
-                    return Err(TransformError::InvalidParameter(
-                        "`omit` must be a scalar or a list".into(),
-                    ));
-                }
-            },
-            (None, Some(keep), None) => match Levels::try_from(keep) {
+            (Some(omit), None, None) => Some(LevelSelection::Omit(levels("`omit`", omit)?)),
+            (None, Some(keep), None) => {
+                let keep = levels("`keep`", keep)?;
                 // Keeping no levels would leave a term without columns
-                Ok(Levels::List(levels)) if levels.is_empty() => {
-                    return Err(TransformError::InvalidParameter(
-                        "`keep` must name at least one level".into(),
-                    ));
+                if keep.as_slice().is_empty() {
+                    return Err(invalid("`keep` must name at least one level".into()));
                 }
-                Ok(keep) => Some(LevelSelection::Keep(keep)),
-                Err(_) => {
-                    return Err(TransformError::InvalidParameter(
-                        "`keep` must be a scalar or a list".into(),
-                    ));
-                }
-            },
-            (None, None, Some(reference)) => match reference {
-                ParameterValue::Scalar(level) => Some(LevelSelection::Reference(level)),
-                _ => {
-                    return Err(TransformError::InvalidParameter(
-                        "`ref` must be a scalar".into(),
-                    ));
-                }
-            },
+                Some(LevelSelection::Keep(keep))
+            }
+            (None, None, Some(ParameterValue::Scalar(level))) => {
+                Some(LevelSelection::Reference(level))
+            }
+            (None, None, Some(_)) => return Err(invalid("`ref` must be a scalar".into())),
             _ => {
-                return Err(TransformError::InvalidParameter(
-                    "`omit`, `keep` and `ref` are mutually exclusive".into(),
-                ));
+                let message = "`omit`, `keep` and `ref` are mutually exclusive";
+                return Err(invalid(message.into()));
             }
         };
         Ok(Self::new(selection, bins))
