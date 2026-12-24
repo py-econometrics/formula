@@ -11,6 +11,7 @@ use polars::prelude::{
 };
 use polars_arrow::array::{Array, PrimitiveArray, View};
 use polars_arrow::datatypes::ArrowDataType;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -600,7 +601,7 @@ fn distinct_strings(
     Ok((Column::new(name, distinct), positions))
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 enum EncodedColumn {
     Level(usize),
     Bin {
@@ -625,7 +626,7 @@ impl EncodedColumn {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct CategoricalState {
     levels: Series,
     /// The kept columns with their key

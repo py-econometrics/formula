@@ -34,6 +34,7 @@ use crate::transform::state::ExportState;
 use polars::error::PolarsError;
 use polars::prelude::{Column, DataFrame, IntoColumn, PlSmallStr, Scalar};
 use polars_arrow::bitmap::Bitmap;
+use rmp_serde::{decode, encode};
 
 fn call_name<'a>(name: &str, arguments: impl IntoIterator<Item = &'a str>) -> PlSmallStr {
     let arguments = arguments.into_iter().collect::<Vec<_>>().join(", ");
@@ -343,6 +344,29 @@ impl Transform {
                 .into(),
         };
         Ok(output)
+    }
+
+    pub(crate) fn save(&self, output: &mut Vec<u8>) -> Result<(), encode::Error> {
+        match self {
+            Self::C(categorical) => categorical.save(output),
+            Self::Interaction(interaction) => interaction.save(output),
+            Self::Poly(polynomial) => polynomial.save(output),
+            Self::Standardize(standardize) => standardize.save(output),
+            Self::F(integer) => integer.save(output),
+            Self::Expression(_) | Self::G(_) => Ok(()),
+        }
+    }
+
+    pub(crate) fn restore(&self, input: &mut &[u8]) -> Result<Self, decode::Error> {
+        Ok(match self {
+            Self::C(categorical) => Self::C(categorical.restore(input)?),
+            Self::Interaction(interaction) => Self::Interaction(interaction.restore(input)?),
+            Self::Poly(polynomial) => Self::Poly(polynomial.restore(input)?),
+            Self::Standardize(standardize) => Self::Standardize(standardize.restore(input)?),
+            Self::F(integer) => Self::F(integer.restore(input)?),
+            Self::Expression(expression) => Self::Expression(expression.clone()),
+            Self::G(grouped) => Self::G(grouped.clone()),
+        })
     }
 
     /// The number of a fitted transform's columns

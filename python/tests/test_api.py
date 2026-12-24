@@ -1,7 +1,10 @@
 import copy
+import importlib.metadata
 import math
 import operator
 import pickle
+import subprocess
+import sys
 
 import polars
 import pytest
@@ -679,3 +682,68 @@ def test_unfitted_formulas_pickle_roundtrip(source):
 )
 def test_roles_pickle_roundtrip(role):
     assert pickle.loads(pickle.dumps(role)) is role
+
+
+@pytest.mark.parametrize("full_rank", [True, False])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "y ~ scale(x) + firm",
+        "y ~ x + [z ~ x + firm] | firm",
+        ["y ~ x", "y ~ poly(x, degree=2)"],
+        [],
+    ],
+)
+def test_fitted_formulas_pickle_roundtrip(source, full_rank, data):
+    models = formula.parse(source).fit(data, full_rank=full_rank)
+    loaded = pickle.loads(pickle.dumps(models))
+    assert repr(loaded) == repr(models)
+    for index in range(len(models)):
+        model = models[index]
+        for restored in [loaded[index], pickle.loads(pickle.dumps(model))]:
+            assert restored.frame().height == 0
+            assert_frame_equal(restored.transform(data).frame(), model.frame())
+
+
+def test_selections_do_not_pickle(data):
+    models = formula.parse("y ~ x | firm").fit(data)
+    for value in [
+        models.select(formula.Role.Independent),
+        models[0].select(formula.Role.Independent),
+        models[0].select_terms("x", formula.Role.Independent),
+    ]:
+        with pytest.raises(TypeError, match="select after loading"):
+            pickle.dumps(value)
+
+
+def test_fitted_formulas_of_another_version_do_not_load(data):
+    pickled = pickle.dumps(formula.parse("y ~ x").fit(data))
+    version = importlib.metadata.version("formula-py")
+    other = "9" * len(version)
+    with pytest.raises(ValueError, match=f"saved with formula {other}"):
+        pickle.loads(pickled.replace(version.encode(), other.encode()))
+
+
+def test_categorical_codes_are_the_same_in_another_process():
+    data = polars.DataFrame(
+        {
+            "y": [1.0, 2.0, 3.0],
+            "firm": polars.Series(["c", "a", "b"], dtype=polars.Categorical),
+        }
+    )
+    model = formula.parse("y ~ 1 | firm").fit(data)[0]
+    # The other process has seen the categories in a different order
+    script = """
+import pickle, sys, polars
+firm = polars.Series("firm", ["b", "a", "c"], dtype=polars.Categorical)
+model = pickle.load(sys.stdin.buffer)
+data = polars.DataFrame({"y": [1.0, 2.0, 3.0], "firm": firm})
+print(model.transform(data).fixed_effects[0].codes.to_list())
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        input=pickle.dumps(model),
+        capture_output=True,
+        check=True,
+    )
+    assert result.stdout.decode().strip() == "[2, 1, 0]"

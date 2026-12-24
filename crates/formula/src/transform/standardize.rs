@@ -5,6 +5,7 @@ use super::input::{PreparedInput, output_column_name, validate_numeric_field};
 use super::{ArgumentCount, TransformDefinition, TransformError};
 use crate::fit::Definition;
 use polars::prelude::{DataFrame, Field, IntoLazy, NULL, col, lit, when};
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct StandardizeDefinition {
@@ -19,7 +20,7 @@ impl StandardizeDefinition {
     pub(crate) const SCALE: Self = Self { scale: true };
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct StandardizeState {
     field: Field,
     mean: f64,
