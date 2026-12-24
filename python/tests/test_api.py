@@ -1,6 +1,7 @@
 import copy
 import math
 import operator
+import pickle
 
 import polars
 import pytest
@@ -655,3 +656,26 @@ def test_copies_of_fitted_formulas_are_the_object_itself(data):
     for value in [models, models[0], models[0].select(formula.Role.Independent)]:
         assert copy.copy(value) is value
         assert copy.deepcopy(value) is value
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "y ~ x - 1 + 1",
+        "y ~ x + [z ~ x - 1] | firm",
+        ["y ~ x", "y ~ sw(x, z)"],
+        [],
+    ],
+)
+def test_unfitted_formulas_pickle_roundtrip(source):
+    formulas = formula.parse(source)
+    for value in [formulas, *formulas]:
+        assert repr(pickle.loads(pickle.dumps(value))) == repr(value)
+
+
+@pytest.mark.parametrize(
+    "role",
+    [formula.Role.Dependent, formula.Role.Independent, formula.Role.FixedEffect],
+)
+def test_roles_pickle_roundtrip(role):
+    assert pickle.loads(pickle.dumps(role)) is role

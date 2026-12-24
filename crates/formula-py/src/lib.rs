@@ -55,6 +55,12 @@ impl Formula {
 
 #[pymethods]
 impl Formula {
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Formulas, usize))> {
+        let inner = std::iter::once(self.inner.clone()).collect();
+        let getitem = py.import("operator")?.getattr("getitem")?;
+        Ok((getitem, (Formulas { inner }, 0)))
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         repr(py, "Formula", [self.inner.to_string()], false)
     }
@@ -92,6 +98,11 @@ struct Formulas {
 
 #[pymethods]
 impl Formulas {
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (Vec<String>,))> {
+        let sources = self.inner.iter().map(ToString::to_string).collect();
+        Ok((py.import("formula")?.getattr("parse")?, (sources,)))
+    }
+
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {
         repr(
             py,
@@ -366,6 +377,17 @@ enum Role {
     Dependent,
     Independent,
     FixedEffect,
+}
+
+#[pymethods]
+impl Role {
+    fn __reduce__(&self) -> &'static str {
+        match self {
+            Self::Dependent => "Role.Dependent",
+            Self::Independent => "Role.Independent",
+            Self::FixedEffect => "Role.FixedEffect",
+        }
+    }
 }
 
 impl From<Role> for formula::Role {
