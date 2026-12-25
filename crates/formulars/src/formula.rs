@@ -278,8 +278,7 @@ impl Factor {
         }
     }
 
-    /// Whether `other` is this factor. Equal factors from separate fits differ in their state, so
-    /// fitted factors are compared by identity.
+    /// Whether `other` is this factor; fitted factors have state and are compared by identity
     fn is_same(self: &Arc<Self>, other: &Arc<Self>) -> bool {
         if self.is_fitted() {
             Arc::ptr_eq(self, other)
