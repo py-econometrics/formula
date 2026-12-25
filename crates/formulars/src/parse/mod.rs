@@ -9,7 +9,7 @@ use crate::parse::ast::{Compose, StepwiseOperator};
 use crate::parse::expand::Expand;
 use crate::transform::{
     CategoricalDefinition, ExpressionTransform, ParameterValue, PolynomialDefinition,
-    StandardizeDefinition, Transform, TransformDefinition,
+    StandardizeDefinition, Transform,
 };
 use polars::prelude::{AnyValue, PlSmallStr, Scalar};
 use std::collections::{BTreeMap, BTreeSet};
@@ -842,6 +842,14 @@ fn build_call(
     mut keywords: Keywords,
 ) -> Result<Factor, TransformCallError> {
     let transform = match name {
+        "log" => Transform::Expression(ExpressionTransform::LOG),
+        "exp" => Transform::Expression(ExpressionTransform::EXP),
+        "sqrt" => Transform::Expression(ExpressionTransform::SQRT),
+        "add" => Transform::Expression(ExpressionTransform::ADD),
+        "sub" => Transform::Expression(ExpressionTransform::SUB),
+        "mul" => Transform::Expression(ExpressionTransform::MUL),
+        "div" => Transform::Expression(ExpressionTransform::DIV),
+        "pow" => Transform::Expression(ExpressionTransform::POW),
         "center" => Transform::Standardize(Fit::Unfitted(StandardizeDefinition::CENTER)),
         "scale" => Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE)),
         "C" => {
@@ -849,7 +857,6 @@ fn build_call(
             let keep = keywords.remove(CategoricalDefinition::KEEP_PARAMETER);
             let bins = keywords.remove(CategoricalDefinition::BIN_PARAMETER);
             let reference = keywords.remove(CategoricalDefinition::REFERENCE_PARAMETER);
-            keywords.reject_unexpected("C")?;
             let definition = CategoricalDefinition::from_parameters(omit, keep, bins, reference)
                 .map_err(|error| TransformCallError::invalid_parameter("C", error))?;
 
@@ -873,7 +880,6 @@ fn build_call(
                 return Err(TransformCallError::invalid_parameter("poly", message));
             }
             let raw = keywords.remove(PolynomialDefinition::RAW_PARAMETER);
-            keywords.reject_unexpected("poly")?;
             let definition = PolynomialDefinition::from_parameters(degree, raw)
                 .map_err(|error| TransformCallError::invalid_parameter("poly", error))?;
 
@@ -886,11 +892,7 @@ fn build_call(
                 "`i` can only be used as a term",
             ));
         }
-        _ => ExpressionTransform::ALL
-            .into_iter()
-            .find(|transform| transform.name() == name)
-            .map(Transform::Expression)
-            .ok_or_else(|| TransformCallError::UnknownTransform(name.to_owned()))?,
+        _ => return Err(TransformCallError::UnknownTransform(name.to_owned())),
     };
     keywords.reject_unexpected(transform.name())?;
 
