@@ -1,4 +1,4 @@
-use crate::fit::{FitError, Mode};
+use crate::fit::Mode;
 use crate::formula::{
     FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, column_validity,
     evaluate_terms, parse_one, restore_factors, save_factors,
@@ -357,7 +357,6 @@ impl<'a> IntoIterator for &'a FittedFormulas {
 pub enum ModelError {
     Validation(ValidationError),
     Transform(TransformError),
-    Fit(FitError<TransformError>),
     TransformCall(String),
     Saved(String),
 }
@@ -371,12 +370,6 @@ impl From<ValidationError> for ModelError {
 impl From<TransformError> for ModelError {
     fn from(error: TransformError) -> Self {
         Self::Transform(error)
-    }
-}
-
-impl From<FitError<TransformError>> for ModelError {
-    fn from(error: FitError<TransformError>) -> Self {
-        Self::Fit(error)
     }
 }
 
@@ -397,7 +390,6 @@ impl std::fmt::Display for ModelError {
         match self {
             Self::Validation(error) => error.fmt(f),
             Self::Transform(error) => error.fmt(f),
-            Self::Fit(error) => error.fmt(f),
             Self::TransformCall(message) | Self::Saved(message) => f.write_str(message),
         }
     }

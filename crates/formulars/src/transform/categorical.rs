@@ -1098,7 +1098,7 @@ mod tests {
 
         assert!(matches!(
             transform.transform(&input),
-            Err(crate::FitError::NotFitted)
+            Err(TransformError::NotFitted)
         ));
         assert!(matches!(
             transform.fit_transform(&input),
@@ -1106,7 +1106,7 @@ mod tests {
         ));
         assert!(matches!(
             transform.transform(&input),
-            Err(crate::FitError::NotFitted)
+            Err(TransformError::NotFitted)
         ));
     }
 

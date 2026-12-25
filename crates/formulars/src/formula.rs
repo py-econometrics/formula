@@ -1,4 +1,4 @@
-use crate::fit::{Definition, Fit, FitError, Mode};
+use crate::fit::{Definition, Fit, Mode};
 use crate::model::{FittedFormula, FittedFormulas, ModelError};
 use crate::parse::{
     FORMULA_SEPARATOR, PIPE_SEPARATOR, ParseResult, is_identifier_character, parse_scalar,
@@ -344,7 +344,7 @@ impl Factor {
     fn column_metadata(
         self: &Arc<Self>,
         arguments: &[&FittedFactor],
-    ) -> Result<Vec<ColumnMetadata>, FitError<TransformError>> {
+    ) -> Result<Vec<ColumnMetadata>, TransformError> {
         let (transform, keys) = match &self.kind {
             FactorKind::Literal(_) | FactorKind::Variable(_) => {
                 return Ok(vec![ColumnMetadata {
@@ -360,7 +360,7 @@ impl Factor {
                 transform: Transform::Interaction(interaction),
                 ..
             } => {
-                let state = interaction.state().ok_or(FitError::NotFitted)?;
+                let state = interaction.fitted_state()?;
                 let [left, right] = arguments else {
                     unreachable!("an interaction has two arguments");
                 };
@@ -4001,11 +4001,11 @@ mod tests {
                         DataType::Int32,
                         input.column("x").unwrap().dtype(),
                     );
-                    // Check the public ModelError, including its FitError wrapper.
+                    // Check the public ModelError
                     assert_eq!(result.as_ref().unwrap_err().to_string(), expected_message);
-                    let Err(ModelError::Fit(crate::FitError::Transform(
+                    let Err(ModelError::Transform(
                         error @ TransformError::InputTypeMismatch { .. },
-                    ))) = result
+                    )) = result
                     else {
                         panic!("expected InputTypeMismatch for `{source}`");
                     };
