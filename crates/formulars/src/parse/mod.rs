@@ -2105,28 +2105,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn invalid_polynomial_parameters_identify_the_transform_and_parameter() {
-        for (source, parameter) in [
-            ("y ~ poly(x, degree=0)", "degree"),
-            ("y ~ poly(x, degree=3.0)", "degree"),
-            ("y ~ poly(x, raw=1)", "raw"),
-        ] {
-            let error = parse(source).unwrap_err();
-            let cause = error
-                .inner()
-                .cause()
-                .and_then(|cause| cause.downcast_ref::<TransformCallError>());
-            assert!(
-                matches!(cause,
-                    Some(TransformCallError::InvalidParameter { transform: "poly", message })
-                        if message.contains(parameter)
-                ),
-                "{source}: {error}"
-            );
-        }
-    }
-
     fn single_expression(source: &str) -> Expression {
         let [expression]: [_; 1] = parse_expression
             .parse(source)

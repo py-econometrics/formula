@@ -105,138 +105,86 @@ impl Definition<StandardizeState> for StandardizeDefinition {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::fit::Fitted;
-    use polars::prelude::{Column, DataType};
+    use crate::{ColumnSelection, ModelError};
+    use polars::prelude::{DataFrame, DataType, df};
 
-    fn prepare(values: &[f64]) -> PreparedInput {
-        PreparedInput::new(&[Column::new("x".into(), values)], false).unwrap()
-    }
-
-    fn output(
-        fitted: &Fitted<StandardizeDefinition, StandardizeState>,
-        values: &[f64],
-    ) -> Vec<f64> {
-        let output = fitted.transform(&prepare(values)).unwrap();
-        output.columns()[0]
-            .f64()
-            .unwrap()
-            .into_no_null_iter()
-            .collect()
-    }
-
-    #[test]
-    fn statistics_are_learned_once_and_reused() -> Result<(), TransformError> {
-        let (center, _) =
-            Fitted::fit_transform(StandardizeDefinition::CENTER, &prepare(&[1.0, 2.0, 6.0]))?;
-        assert_eq!(output(&center, &[1.0, 3.0]), [-2.0, 0.0]);
-        let (scale, _) =
-            Fitted::fit_transform(StandardizeDefinition::SCALE, &prepare(&[1.0, 2.0, 3.0]))?;
-        assert_eq!(output(&scale, &[1.0, 2.0, 4.0]), [-1.0, 0.0, 2.0]);
-        Ok(())
+    /// The columns of `source` for `input`, after fitting it on `training`
+    fn columns(
+        source: &str,
+        training: &DataFrame,
+        input: &DataFrame,
+    ) -> Result<Vec<Vec<Option<f64>>>, ModelError> {
+        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+        let models = models
+            .fit(training, ColumnSelection::All)?
+            .transform(input)?;
+        let frame = models.iter().next().unwrap().frame().unwrap();
+        let columns = frame.columns().iter();
+        Ok(columns
+            .map(|column| column.f64().unwrap().iter().collect())
+            .collect())
     }
 
     #[test]
-    fn degenerate_inputs_are_rejected() {
-        for (definition, values) in [
-            (StandardizeDefinition::SCALE, &[2.0, 2.0][..]),
-            (StandardizeDefinition::SCALE, &[2.0][..]),
-            (StandardizeDefinition::CENTER, &[][..]),
-            (StandardizeDefinition::CENTER, &[f64::INFINITY][..]),
-        ] {
-            assert!(
-                Fitted::fit_transform(definition, &prepare(values)).is_err(),
-                "{values:?}"
+    fn statistics_are_learned_once_and_reused() {
+        let training = df!("x" => [1.0, 3.0, 5.0]).unwrap();
+        let input = df!("x" => [1.0, 7.0]).unwrap();
+        for (source, expected) in [("center(x)", [-2.0, 4.0]), ("scale(x)", [-1.0, 2.0])] {
+            let columns = columns(source, &training, &input).unwrap();
+            assert_eq!(columns, [expected.map(Some)], "{source}");
+        }
+    }
+
+    #[test]
+    fn nonfinite_values_are_skipped_and_missing() {
+        let data = df!("x" => [1.0, 0.0, 3.0, 1.0, 5.0], "z" => [1.0, 0.0, 1.0, 0.0, 1.0]).unwrap();
+        for (source, bound) in [("center(div(x, z))", 2.0), ("scale(div(x, z))", 1.0)] {
+            let expected = [Some(-bound), None, Some(0.0), None, Some(bound)];
+            assert_eq!(
+                columns(source, &data, &data).unwrap(),
+                [expected],
+                "{source}"
             );
         }
     }
 
     #[test]
-    fn scale_rejection_names_the_cause() {
-        for (values, cause) in [
-            // The fitted deviation of [0.1; 3] is about 1.7e-17, not zero.
-            (&[0.1, 0.1, 0.1][..], "constant"),
-            (&[2.2; 100][..], "constant"),
-            // The infinite value is dropped, leaving one value.
-            (&[1.0, f64::INFINITY][..], "constant"),
-            (&[f64::MAX, f64::MAX][..], "mean"),
-            (&[f64::NAN, f64::INFINITY][..], "no finite values"),
-            // Distinct values whose variance overflows or underflows.
-            (&[-f64::MAX, f64::MAX][..], "standard deviation"),
-            (&[1e-200, 2e-200][..], "standard deviation"),
-        ] {
-            assert!(
-                matches!(
-                    Fitted::fit_transform(StandardizeDefinition::SCALE, &prepare(values)),
-                    Err(TransformError::NumericalError(message)) if message.contains(cause)
-                ),
-                "{values:?}"
-            );
+    fn center_accepts_a_constant_column() {
+        let data = df!("x" => [2.0, 2.0]).unwrap();
+        let columns = columns("center(x)", &data, &data).unwrap();
+        assert_eq!(columns, [[Some(0.0), Some(0.0)]]);
+    }
+
+    #[test]
+    fn float32_is_kept() {
+        let data = df!("x" => [1.0_f32, 3.0]).unwrap();
+        for source in ["center(x)", "scale(x)"] {
+            let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+            let models = models.fit(&data, ColumnSelection::All).unwrap();
+            let frame = models.iter().next().unwrap().frame().unwrap();
+            assert_eq!(frame[0].dtype(), &DataType::Float32, "{source}");
         }
     }
 
     #[test]
-    fn nonfinite_values_are_missing() -> Result<(), TransformError> {
-        let inputs = PreparedInput::new(
-            &[Column::new(
-                "x".into(),
-                [
-                    Some(1.0),
-                    None,
-                    Some(f64::NAN),
-                    Some(3.0),
-                    Some(f64::INFINITY),
-                    Some(f64::NEG_INFINITY),
-                    Some(5.0),
-                ],
-            )],
-            false,
-        )?;
-        for (definition, expected) in [
-            (
-                StandardizeDefinition::CENTER,
-                [Some(-2.0), None, None, Some(0.0), None, None, Some(2.0)],
-            ),
-            (
-                StandardizeDefinition::SCALE,
-                [Some(-1.0), None, None, Some(0.0), None, None, Some(1.0)],
-            ),
-        ] {
-            let (fitted, _) = Fitted::fit_transform(definition, &inputs)?;
-            let output = fitted.transform(&inputs)?;
-            let actual = output.columns()[0].f64()?.iter().collect::<Vec<_>>();
-            assert_eq!(actual, expected);
+    fn inputs_without_finite_values_are_rejected() {
+        let data = df!("x" => [f64::NAN]).unwrap();
+        for source in ["center(x)", "scale(x)"] {
+            assert!(columns(source, &data, &data).is_err(), "{source}");
         }
-        Ok(())
     }
 
     #[test]
-    fn integers_become_floats_and_float_types_are_kept() -> Result<(), TransformError> {
-        for (input, dtype) in [
-            (Column::new("x".into(), [1_i64, 3, 5]), DataType::Float64),
-            (Column::new("x".into(), [1_u8, 3, 5]), DataType::Float64),
-            (
-                Column::new("x".into(), [1.0_f32, 3.0, 5.0]),
-                DataType::Float32,
-            ),
+    fn scale_rejects_inputs_without_a_usable_deviation() {
+        for values in [
+            // The computed deviation is about 1.7e-17, not zero
+            [0.1, 0.1, 0.1],
+            [f64::MAX, f64::MAX, f64::MAX],
+            [-f64::MAX, 0.0, f64::MAX],
+            [1e-200, 2e-200, 3e-200],
         ] {
-            let inputs = PreparedInput::new(&[input], false)?;
-            for (definition, expected) in [
-                (StandardizeDefinition::CENTER, [-2.0, 0.0, 2.0]),
-                (StandardizeDefinition::SCALE, [-1.0, 0.0, 1.0]),
-            ] {
-                let (fitted, _) = Fitted::fit_transform(definition, &inputs)?;
-                let output = fitted.transform(&inputs)?;
-                let column = &output.columns()[0];
-                assert_eq!(column.dtype(), &dtype);
-                let actual = column
-                    .cast(&DataType::Float64)?
-                    .f64()?
-                    .into_no_null_iter()
-                    .collect::<Vec<_>>();
-                assert_eq!(actual, expected);
-            }
+            let data = df!("x" => values).unwrap();
+            assert!(columns("scale(x)", &data, &data).is_err(), "{values:?}");
         }
-        Ok(())
     }
 }

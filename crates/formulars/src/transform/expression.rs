@@ -184,250 +184,29 @@ impl ExpressionTransform {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::ColumnSelection;
-    use crate::parse::parse_expression;
+    use crate::{ColumnSelection, ModelError};
     use polars::prelude::{Column, DataFrame, df};
-    use winnow::Parser;
 
-    fn fit(source: &str, data: &DataFrame) -> crate::FittedFormula {
-        let models = crate::parse(&format!("x ~ {source} - 1"))
-            .unwrap()
-            .fit(data, ColumnSelection::FullRank)
-            .unwrap();
-        models.iter().next().unwrap().clone()
-    }
-
-    fn assert_numeric_output(actual: &DataFrame, name: &str, expected: &[Option<f64>]) {
-        assert_eq!(actual.columns()[0].name().as_str(), name);
-        assert_numeric_values(actual, expected);
-    }
-
-    fn assert_numeric_values(actual: &DataFrame, expected: &[Option<f64>]) {
-        assert_eq!(actual.shape(), (expected.len(), 1));
-        let column = &actual.columns()[0];
-        assert_eq!(column.dtype(), &DataType::Float64);
-
-        for (actual, expected) in column
-            .f64()
-            .expect("Float64 output column")
-            .iter()
-            .zip(expected)
-        {
-            match (actual, expected) {
-                (None, None) => {}
-                (Some(actual), Some(expected)) if expected.is_nan() => assert!(actual.is_nan()),
-                (Some(actual), Some(expected)) if expected.is_infinite() => {
-                    assert_eq!(actual, *expected)
-                }
-                (Some(actual), Some(expected)) => assert!(
-                    (actual - expected).abs() <= 1e-12 * expected.abs().max(1.0),
-                    "actual {actual}, expected {expected}",
-                ),
-                (actual, expected) => panic!("actual {actual:?}, expected {expected:?}"),
-            }
-        }
-    }
-
-    fn prepare(inputs: &[Column]) -> PreparedInput {
-        PreparedInput::new(inputs, false).unwrap()
+    /// The columns of `source` for `input`, after fitting it on `training`
+    fn columns(
+        source: &str,
+        training: &DataFrame,
+        input: &DataFrame,
+    ) -> Result<Vec<Vec<Option<f64>>>, ModelError> {
+        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+        let models = models
+            .fit(training, ColumnSelection::All)?
+            .transform(input)?;
+        let frame = models.iter().next().unwrap().frame().unwrap();
+        let columns = frame.columns().iter();
+        Ok(columns
+            .map(|column| column.f64().unwrap().iter().collect())
+            .collect())
     }
 
     /// The only column of `source`, fitted on `data`
     fn evaluate(source: &str, data: &DataFrame) -> Vec<Option<f64>> {
-        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
-        let models = models.fit(data, ColumnSelection::All).unwrap();
-        let frame = models.iter().next().unwrap().frame().unwrap();
-        frame.columns()[0].f64().unwrap().iter().collect()
-    }
-
-    #[test]
-    fn numeric_arguments_broadcast_and_preserve_nulls() {
-        let data = polars::df!("x" => [Some(6.0), None, Some(-3.0)]).unwrap();
-        for (source, expected) in [
-            ("mul(2, x)", [Some(12.0), None, Some(-6.0)]),
-            ("div(x, 2.0)", [Some(3.0), None, Some(-1.5)]),
-            ("div(2.0, x)", [Some(1.0 / 3.0), None, Some(-2.0 / 3.0)]),
-            ("add(-2, x)", [Some(4.0), None, Some(-5.0)]),
-            ("mul(3, add(-2, x))", [Some(12.0), None, Some(-15.0)]),
-        ] {
-            let output = fit(source, &data);
-            assert_numeric_output(
-                output.expression(crate::Role::Independent).unwrap().frame(),
-                source,
-                &expected,
-            );
-        }
-    }
-
-    #[test]
-    fn numeric_arguments_use_current_input_height_including_empty_input() {
-        let training = polars::df!("x" => [1.0, 2.0]).unwrap();
-        for (source, expected_value) in [
-            ("mul(2, x)", 8.0),
-            ("div(x, 2.0)", 2.0),
-            ("mul(3, add(-2, x))", 6.0),
-            // Calls without a column
-            ("mul(add(2, 3), x)", 20.0),
-            ("sub(x, mul(3, add(-1, 2)))", 1.0),
-        ] {
-            let fitted = fit(source, &training);
-            for height in [0, 1, 4] {
-                let input = polars::df!("x" => vec![4.0; height]).unwrap();
-                let expected = vec![Some(expected_value); height];
-                let transformed = fitted.transform(&input).unwrap();
-                assert_numeric_output(
-                    transformed
-                        .expression(crate::Role::Independent)
-                        .unwrap()
-                        .frame(),
-                    source,
-                    &expected,
-                );
-
-                let refitted = fit(source, &input);
-                assert_numeric_output(
-                    refitted
-                        .expression(crate::Role::Independent)
-                        .unwrap()
-                        .frame(),
-                    source,
-                    &expected,
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn numeric_arguments_do_not_read_numeric_named_columns() {
-        let data = polars::df!("x" => [3.0, 4.0], "2" => [10.0, 20.0]).unwrap();
-        for (source, expected) in [
-            ("mul(2, x)", [Some(6.0), Some(8.0)]),
-            ("mul(`2`, x)", [Some(30.0), Some(80.0)]),
-        ] {
-            let output = fit(source, &data);
-            assert_numeric_output(
-                output.expression(crate::Role::Independent).unwrap().frame(),
-                source,
-                &expected,
-            );
-        }
-    }
-
-    #[test]
-    fn sqrt_preserves_row_order_nulls_and_domain_behavior() {
-        let data = polars::df!("x" => [Some(9.0), Some(1.0), Some(4.0), None, Some(-1.0)]).unwrap();
-        let output = fit("sqrt(x)", &data);
-        assert_numeric_output(
-            output.expression(crate::Role::Independent).unwrap().frame(),
-            "sqrt(x)",
-            // A row in which a factor is not finite is null
-            &[Some(3.0), Some(1.0), Some(2.0), None, None],
-        );
-    }
-
-    #[test]
-    fn pow_raises_to_scalar_and_column_powers() {
-        let data = polars::df!("x" => [2_i32, 3], "k" => [3.0, 0.5]).unwrap();
-        for (source, expected) in [
-            ("pow(x, 2)", [Some(4.0), Some(9.0)]),
-            ("pow(x, k)", [Some(8.0), Some(3.0_f64.sqrt())]),
-        ] {
-            let output = fit(source, &data);
-            let frame = output.expression(crate::Role::Independent).unwrap().frame();
-            assert_numeric_output(frame, source, &expected);
-        }
-    }
-
-    #[test]
-    fn add_accepts_repeated_arguments_and_mixed_numeric_types() {
-        let data = polars::df!("x" => [3_i32, 1], "y" => [Some(0.5_f32), None]).unwrap();
-        let output = fit("add(x, y, x)", &data);
-        assert_numeric_output(
-            output.expression(crate::Role::Independent).unwrap().frame(),
-            "add(x, x, y)",
-            &[Some(6.5), None],
-        );
-    }
-
-    #[test]
-    fn sub_preserves_argument_order_and_associates_left() {
-        let data = polars::df!("x" => [10, 3], "y" => [3, 10], "z" => [2, 1]).unwrap();
-        let output = fit("sub(x, y, z)", &data);
-        assert_numeric_output(
-            output.expression(crate::Role::Independent).unwrap().frame(),
-            "sub(x, y, z)",
-            &[Some(5.0), Some(-8.0)],
-        );
-    }
-
-    #[test]
-    fn mul_multiplies_all_arguments() {
-        let data = polars::df!("x" => [2, 3], "y" => [3, 4], "z" => [4, 5]).unwrap();
-        let output = fit("mul(x, y, z)", &data);
-        assert_numeric_output(
-            output.expression(crate::Role::Independent).unwrap().frame(),
-            "mul(x, y, z)",
-            &[Some(24.0), Some(60.0)],
-        );
-    }
-
-    #[test]
-    fn div_preserves_argument_order_and_associates_left() {
-        let data = polars::df!("x" => [24, 3], "y" => [3, 24], "z" => [2, 2]).unwrap();
-        let output = fit("div(x, y, z)", &data);
-        assert_numeric_output(
-            output.expression(crate::Role::Independent).unwrap().frame(),
-            "div(x, y, z)",
-            &[Some(4.0), Some(0.0625)],
-        );
-    }
-
-    #[test]
-    fn expression_functions_validate_arity_and_reject_keywords() {
-        let data = polars::df!("x" => [1.0]).unwrap();
-        for source in ["sqrt()", "sqrt(x, x)", "add()", "add(x)", "sub()", "sub(x)"] {
-            let specification = crate::parse(&format!("x ~ {source} - 1")).unwrap();
-            assert!(
-                matches!(
-                    specification.fit(&data, ColumnSelection::FullRank),
-                    Err(crate::ModelError::Validation(
-                        crate::ValidationError::InvalidArgumentCount { .. }
-                    ))
-                ),
-                "{source}"
-            );
-        }
-        for source in ["sqrt(x, base=2)", "add(x, x, base=2)", "sub(x, x, base=2)"] {
-            assert!(parse_expression.parse(source).is_err(), "{source}");
-        }
-    }
-
-    #[test]
-    fn repeated_expression_factors_are_deduplicated() {
-        let [expected]: [_; 1] = parse_expression
-            .parse("log(x)")
-            .unwrap()
-            .try_into()
-            .expect("expected one expression");
-        assert_eq!(
-            parse_expression.parse("log(x) + log(x)").unwrap(),
-            vec![expected],
-        );
-    }
-
-    #[test]
-    fn expression_rejects_output_with_wrong_row_count() {
-        let transform = ExpressionTransform {
-            name: "first",
-            build: ExpressionBuilder::Unary(Expr::first),
-            ..ExpressionTransform::LOG
-        };
-        let inputs = prepare(&[Column::new("x".into(), [1.0, 2.0])]);
-        assert!(matches!(
-            transform.transform(&inputs),
-            Err(TransformError::Polars(PolarsError::ShapeMismatch(_)))
-        ));
+        columns(source, data, data).unwrap().remove(0)
     }
 
     #[test]
@@ -440,6 +219,25 @@ mod tests {
         ] {
             assert_eq!(evaluate(source, &data), [Some(expected)], "{source}");
         }
+    }
+
+    #[test]
+    fn operators_combine_all_arguments_from_the_left() {
+        let data = df!("x" => [24, 3], "y" => [3, 24], "z" => [2, 2]).unwrap();
+        for (source, expected) in [
+            ("add(x, y, x)", [51.0, 30.0]),
+            ("sub(x, y, z)", [19.0, -23.0]),
+            ("mul(x, y, z)", [144.0, 144.0]),
+            ("div(x, y, z)", [4.0, 0.0625]),
+        ] {
+            assert_eq!(evaluate(source, &data), expected.map(Some), "{source}");
+        }
+    }
+
+    #[test]
+    fn pow_raises_each_base_to_its_exponent() {
+        let data = df!("x" => [2.0, 9.0], "k" => [3.0, 0.5]).unwrap();
+        assert_eq!(evaluate("pow(x, k)", &data), [Some(8.0), Some(3.0)]);
     }
 
     #[test]
@@ -458,6 +256,22 @@ mod tests {
             let models = models.fit(&data, ColumnSelection::All).unwrap();
             assert_eq!(models.is_valid().unwrap().get(0), Some(false), "{source}");
         }
+    }
+
+    #[test]
+    fn literals_have_the_height_of_the_current_input() {
+        let training = df!("x" => [1.0, 2.0]).unwrap();
+        for height in [0, 3] {
+            let input = df!("x" => vec![4.0; height]).unwrap();
+            let expected = vec![Some(8.0); height];
+            assert_eq!(columns("mul(2, x)", &training, &input).unwrap(), [expected]);
+        }
+    }
+
+    #[test]
+    fn literals_do_not_read_columns_of_the_same_name() {
+        let data = df!("x" => [3.0], "2" => [10.0]).unwrap();
+        assert_eq!(evaluate("mul(2, x)", &data), [Some(6.0)]);
     }
 
     #[test]

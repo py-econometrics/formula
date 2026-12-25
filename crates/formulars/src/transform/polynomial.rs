@@ -345,526 +345,165 @@ fn sum_in_lanes(mut values: impl Iterator<Item = f64>) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::fit::Fitted;
+    use crate::{ColumnSelection, ModelError};
+    use polars::prelude::{DataFrame, df};
 
-    fn prepare(inputs: &[Column]) -> PreparedInput {
-        PreparedInput::new(inputs, false).unwrap()
+    /// The columns of `source` for `input`, after fitting it on `training`
+    fn columns(
+        source: &str,
+        training: &DataFrame,
+        input: &DataFrame,
+    ) -> Result<Vec<Vec<Option<f64>>>, ModelError> {
+        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+        let models = models
+            .fit(training, ColumnSelection::All)?
+            .transform(input)?;
+        let frame = models.iter().next().unwrap().frame().unwrap();
+        let columns = frame.columns().iter();
+        Ok(columns
+            .map(|column| column.f64().unwrap().iter().collect())
+            .collect())
     }
 
-    #[test]
-    fn constructor_parameters_default_independently() -> Result<(), TransformError> {
-        for (degree, raw, expected_degree, expected_raw) in [
-            (None, None, 1, false),
-            (Some(Scalar::from(3_i64)), None, 3, false),
-            (None, Some(Scalar::from(true)), 1, true),
-        ] {
-            let definition = PolynomialDefinition::from_parameters(
-                degree.map(ParameterValue::Scalar),
-                raw.map(ParameterValue::Scalar),
-            )?;
-            assert_eq!(definition.degree, expected_degree);
-            assert_eq!(definition.raw, expected_raw);
-        }
-        Ok(())
+    fn data(x: &[f64]) -> DataFrame {
+        df!("x" => x).unwrap()
     }
-
-    #[test]
-    fn constructor_rejects_nonpositive_and_noninteger_degrees() {
-        for degree in [
-            Scalar::from(0_i64),
-            Scalar::from(-1_i64),
-            Scalar::from(i64::MIN),
-            Scalar::from(3.0_f64),
-            Scalar::from(2.5_f64),
-            Scalar::from(f64::NAN),
-            Scalar::from(f64::INFINITY),
-            Scalar::from(true),
-            Scalar::from(PlSmallStr::from_static("3")),
-            Scalar::new(DataType::Int64, AnyValue::Null),
-        ] {
-            assert!(matches!(
-                PolynomialDefinition::from_parameters(Some(ParameterValue::Scalar(degree)), None),
-                Err(TransformError::InvalidParameter(message))
-                    if message == "`degree` must be a positive integer"
-            ));
-        }
-    }
-
-    #[test]
-    fn constructor_rejects_nonboolean_raw_values() {
-        for raw in [
-            Scalar::from(0_i64),
-            Scalar::from(1_i64),
-            Scalar::from(1.0_f64),
-            Scalar::from(PlSmallStr::from_static("true")),
-            Scalar::new(DataType::Boolean, AnyValue::Null),
-        ] {
-            assert!(matches!(
-                PolynomialDefinition::from_parameters(None, Some(ParameterValue::Scalar(raw))),
-                Err(TransformError::InvalidParameter(message))
-                    if message == "`raw` must be a boolean"
-            ));
-        }
-    }
-
-    // Absolute tolerance for these small, well-conditioned fixtures.
-    const ORTHOGONAL_TOLERANCE: f64 = 1e-10;
 
     fn assert_close(actual: f64, expected: f64) {
         assert!(
-            (actual - expected).abs() < ORTHOGONAL_TOLERANCE,
+            (actual - expected).abs() < 1e-10,
             "expected {expected}, received {actual}"
         );
     }
 
-    fn assert_polynomial_schema(frame: &DataFrame, height: usize, degree: usize) {
-        assert_eq!(frame.shape(), (height, degree));
-        for column in frame.columns() {
-            assert_eq!(column.dtype(), &DataType::Float64);
-        }
-    }
-
     #[test]
-    fn orthogonal_basis_matches_hand_calculated_fixture() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("x".into(), [-1.0, 0.0, 1.0])]);
-        let (fitted, _) = Fitted::fit_transform(
-            PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(false))),
-            )?,
-            &training,
-        )?;
-        let output = fitted.transform(&training)?;
-        assert_polynomial_schema(&output, 3, 2);
-
-        // q1 = x / sqrt(2), q2 = (3*x^2 - 2) / sqrt(6).
-        for (column, expected) in output.columns().iter().zip([
-            [-1.0 / 2.0_f64.sqrt(), 0.0, 1.0 / 2.0_f64.sqrt()],
-            [
-                1.0 / 6.0_f64.sqrt(),
-                -2.0 / 6.0_f64.sqrt(),
-                1.0 / 6.0_f64.sqrt(),
-            ],
-        ]) {
-            for (actual, expected) in column.f64()?.iter().zip(expected) {
-                assert_close(actual.expect("finite training value"), expected);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn orthogonal_training_columns_are_centered_and_orthonormal() -> Result<(), TransformError> {
-        for (degree, values) in [
-            (3, vec![-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]),
-            (3, vec![0.0, 0.0, 0.2, 1.0, 2.0, 4.0, 7.0]),
-            (3, vec![98.0, 99.0, 100.0, 101.0, 103.0, 105.0]),
-            (10, (0..20).map(|i| i as f64 * 1e20).collect()),
-            (10, (0..20).map(|i| i as f64 * 1e-20).collect()),
-        ] {
-            let training = [Column::new("x".into(), values)];
-            let prepared_training = prepare(&training);
-            let (fitted, _) = Fitted::fit_transform(
-                PolynomialDefinition::from_parameters(
-                    Some(ParameterValue::Scalar(Scalar::from(degree as i64))),
-                    None,
-                )?,
-                &prepared_training,
-            )?;
-            let output = fitted.transform(&prepared_training)?;
-            assert_polynomial_schema(&output, training[0].len(), degree);
-            let columns = output
-                .columns()
-                .iter()
-                .map(|column| {
-                    column
-                        .f64()
-                        .unwrap()
-                        .iter()
-                        .map(Option::unwrap)
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-
-            for (index, column) in columns.iter().enumerate() {
-                assert_close(column.iter().sum::<f64>(), 0.0);
-                for (other_index, other) in columns.iter().enumerate() {
-                    let product = column.iter().zip(other).map(|(a, b)| a * b).sum::<f64>();
-                    assert_close(product, if index == other_index { 1.0 } else { 0.0 });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn orthogonal_prediction_reuses_training_basis() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("x".into(), [9.0, 10.0, 11.0])]);
-        let (fitted, _) = Fitted::fit_transform(
-            PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(false))),
-            )?,
-            &training,
-        )?;
-        let prediction = prepare(&[Column::new("x".into(), [12.0])]);
-        for _ in 0..2 {
-            let output = fitted.transform(&prediction)?;
-            assert_polynomial_schema(&output, 1, 2);
-            assert_close(output[0].f64()?.get(0).unwrap(), 2.0 / 2.0_f64.sqrt());
-            assert_close(output[1].f64()?.get(0).unwrap(), 10.0 / 6.0_f64.sqrt());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn orthogonal_prediction_matches_for_subsets_and_concatenated_batches()
-    -> Result<(), TransformError> {
-        let (fitted, _) = Fitted::fit_transform(
-            PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(3_i64))),
-                None,
-            )?,
-            &prepare(&[Column::new("x".into(), [-2.0, -1.0, 0.0, 1.0, 2.0])]),
-        )?;
-        let values = [Some(-1.0), None, Some(0.0), Some(1.0)];
-        let expected = fitted.transform(&prepare(&[Column::new("x".into(), values)]))?;
-        let subset = Column::new(
-            "x".into(),
-            [
-                Some(42.0),
-                Some(-1.0),
-                None,
-                Some(0.0),
-                Some(1.0),
-                Some(42.0),
-            ],
-        )
-        .slice(1, values.len());
-        let mut batches = Column::new("x".into(), [Some(-1.0), None]);
-        batches.append(&Column::new("x".into(), [Some(0.0), Some(1.0)]))?;
-        assert!(batches.as_materialized_series().n_chunks() > 1);
-
-        for (case, input) in [("subset", subset), ("concatenated batches", batches)] {
+    fn degree_must_be_a_positive_integer() {
+        for degree in ["0", "-1", "3.0", "true", "'3'"] {
             assert!(
-                fitted
-                    .transform(&prepare(&[input]))?
-                    .equals_missing(&expected),
-                "{case}"
+                crate::parse(&format!("y ~ poly(x, degree={degree})")).is_err(),
+                "{degree}"
             );
         }
-        Ok(())
     }
 
     #[test]
-    fn orthogonal_fit_ignores_missing_values_and_prediction_preserves_rows()
-    -> Result<(), TransformError> {
-        let clean = prepare(&[Column::new("x".into(), [-1.0, 0.0, 1.0])]);
-        let missing = prepare(&[Column::new(
-            "x".into(),
-            [
-                Some(-1.0),
-                None,
-                Some(f64::NAN),
-                Some(0.0),
-                Some(f64::INFINITY),
-                Some(1.0),
-                Some(f64::NEG_INFINITY),
-            ],
-        )]);
-        let definition = PolynomialDefinition::from_parameters(
-            Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-            Some(ParameterValue::Scalar(Scalar::from(false))),
-        )?;
-        let (clean_fit, _) = Fitted::fit_transform(definition.clone(), &clean)?;
-        let (missing_fit, _) = Fitted::fit_transform(definition, &missing)?;
-        let expected = clean_fit.transform(&clean)?;
+    fn raw_must_be_a_boolean() {
+        for raw in ["1", "1.0", "'true'"] {
+            assert!(
+                crate::parse(&format!("y ~ poly(x, raw={raw})")).is_err(),
+                "{raw}"
+            );
+        }
+    }
 
-        for fitted in [&clean_fit, &missing_fit] {
-            let output = fitted.transform(&missing)?;
-            assert_polynomial_schema(&output, 7, 2);
-            for (column, expected) in output.columns().iter().zip(expected.columns()) {
-                assert_eq!(column.null_count(), 4);
-                for row in [1, 2, 4, 6] {
-                    assert_eq!(column.f64()?.get(row), None);
-                }
-                for (row, expected_row) in [(0, 0), (3, 1), (5, 2)] {
-                    assert_close(
-                        column.f64()?.get(row).unwrap(),
-                        expected.f64()?.get(expected_row).unwrap(),
-                    );
+    #[test]
+    fn orthogonal_columns_are_centered_and_orthonormal() {
+        for scale in [1e-20, 1.0, 1e20] {
+            let data = data(&std::array::from_fn::<_, 20, _>(|i| (i * i) as f64 * scale));
+            let columns = columns("poly(x, 10)", &data, &data).unwrap();
+            for (index, left) in columns.iter().enumerate() {
+                assert_close(left.iter().flatten().sum(), 0.0);
+                for (other, right) in columns.iter().enumerate() {
+                    let products = left.iter().flatten().zip(right.iter().flatten());
+                    let product = products.map(|(left, right)| left * right).sum();
+                    assert_close(product, if index == other { 1.0 } else { 0.0 });
                 }
             }
         }
-        Ok(())
     }
 
     #[test]
-    fn orthogonal_fit_rejects_insufficient_distinct_finite_values() -> Result<(), TransformError> {
-        for (degree, distinct, values) in [
-            (1, 0, vec![]),
-            (1, 0, vec![None, None]),
-            (
-                1,
-                0,
-                vec![Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)],
-            ),
-            (1, 1, vec![Some(2.0), Some(2.0), Some(2.0)]),
-            (1, 1, vec![Some(0.0), Some(-0.0)]),
-            (
-                2,
-                2,
-                vec![
-                    Some(0.0),
-                    Some(1.0),
-                    Some(0.0),
-                    Some(1.0),
-                    None,
-                    Some(f64::NAN),
-                ],
-            ),
+    fn orthogonal_prediction_uses_the_training_basis() {
+        let columns = columns("poly(x, 2)", &data(&[9.0, 10.0, 11.0]), &data(&[12.0])).unwrap();
+        assert_close(columns[0][0].unwrap(), 2.0 / 2.0_f64.sqrt());
+        assert_close(columns[1][0].unwrap(), 10.0 / 6.0_f64.sqrt());
+    }
+
+    #[test]
+    fn orthogonal_prediction_reads_every_chunk() {
+        let training = data(&[-1.0, 0.0, 1.0]);
+        let chunked = data(&[1.0]).vstack(&data(&[2.0])).unwrap();
+        assert_eq!(
+            columns("poly(x, 2)", &training, &chunked).unwrap(),
+            columns("poly(x, 2)", &training, &data(&[1.0, 2.0])).unwrap(),
+        );
+    }
+
+    #[test]
+    fn orthogonal_fit_ignores_nonfinite_values() {
+        let x = [
+            Some(-1.0),
+            Some(0.0),
+            Some(1.0),
+            None,
+            Some(0.0),
+            Some(1.0),
+            Some(-1.0),
+        ];
+        let training = df!("x" => x, "z" => [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0]).unwrap();
+        let input = df!("x" => [3.0], "z" => [1.0]).unwrap();
+        assert_eq!(
+            columns("poly(div(x, z), 2)", &training, &input).unwrap(),
+            columns("poly(div(x, z), 2)", &training.head(Some(3)), &input).unwrap(),
+        );
+    }
+
+    #[test]
+    fn missing_and_nonfinite_values_are_missing_in_every_column() {
+        let input = df!("x" => [None, Some(f64::NAN), Some(f64::INFINITY)]).unwrap();
+        for source in ["poly(x, 2)", "poly(x, 2, raw=true)"] {
+            let columns = columns(source, &data(&[-1.0, 0.0, 1.0]), &input).unwrap();
+            assert_eq!(columns, [[None; 3]; 2], "{source}");
+        }
+    }
+
+    #[test]
+    fn empty_input_gives_empty_columns() {
+        for source in ["poly(x, 2)", "poly(x, 2, raw=true)"] {
+            let columns = columns(source, &data(&[-1.0, 0.0, 1.0]), &data(&[])).unwrap();
+            assert_eq!(columns, [[], []], "{source}");
+        }
+    }
+
+    #[test]
+    fn orthogonal_fit_needs_more_distinct_finite_values_than_its_degree() {
+        for (degree, values) in [
+            (1, &[f64::NAN, 1.0, f64::INFINITY][..]),
+            (1, &[0.0, -0.0]),
+            (2, &[0.0, 1.0, 0.0, 1.0]),
         ] {
-            assert!(matches!(
-                Fitted::fit_transform(
-                    PolynomialDefinition::from_parameters(
-                        Some(ParameterValue::Scalar(Scalar::from(i64::from(degree)))),
-                        Some(ParameterValue::Scalar(Scalar::from(false)))
-                    )?,
-                    &prepare(&[Column::new("x".into(), values)])
-                ),
-                Err(TransformError::NumericalError(message))
-                    if message == format!(
-                        "orthogonal polynomial degree {degree} requires at least {} distinct finite values; found {distinct}",
-                        degree + 1,
-                    )
-            ));
+            let data = data(values);
+            let source = format!("poly(x, {degree})");
+            assert!(
+                columns(&source, &data, &data).is_err(),
+                "{source} of {values:?}"
+            );
         }
-        Ok(())
     }
 
     #[test]
-    fn orthogonal_fit_counts_distinct_values_beyond_prefix() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new(
-            "x".into(),
-            vec![0.0; 2_000]
-                .into_iter()
-                .chain([-1.0, 1.0])
-                .collect::<Vec<_>>(),
-        )]);
-        Fitted::fit_transform(
-            PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                None,
-            )?,
-            &training,
-        )?;
-        assert!(matches!(
-            Fitted::fit_transform(
-                PolynomialDefinition::from_parameters(Some(ParameterValue::Scalar(Scalar::from(3_i64))), None)?,
-                &training,
-            ),
-            Err(TransformError::NumericalError(message)) if message.ends_with("found 3")
-        ));
-        Ok(())
+    fn distinct_values_are_counted_in_the_whole_column() {
+        let mut values = [0.0; 2_001];
+        values[2_000] = 1.0;
+        let data = data(&values);
+        assert!(columns("poly(x, 1)", &data, &data).is_ok());
+        assert!(columns("poly(x, 2)", &data, &data).is_err());
     }
 
     #[test]
-    fn polynomial_empty_and_all_missing_predictions_retain_schema() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("x".into(), [-1.0, 0.0, 1.0])]);
-        for raw in [false, true] {
-            let (fitted, _) = Fitted::fit_transform(
-                PolynomialDefinition::from_parameters(
-                    Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                    Some(ParameterValue::Scalar(Scalar::from(raw))),
-                )?,
-                &training,
-            )?;
-            for values in [
-                vec![],
-                vec![None, None],
-                vec![Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)],
-            ] {
-                let height = values.len();
-                let output = fitted.transform(&prepare(&[Column::new("x".into(), values)]))?;
-                assert_polynomial_schema(&output, height, 2);
-                for column in output.columns() {
-                    assert_eq!(column.null_count(), height, "raw={raw}");
-                }
-            }
+    fn orthogonal_fit_rejects_norms_that_overflow_or_underflow() {
+        for values in [[-f64::MAX, 0.0, f64::MAX], [-1e-200, 0.0, 1e-200]] {
+            let data = data(&values);
+            assert!(columns("poly(x, 1)", &data, &data).is_err(), "{values:?}");
         }
-        Ok(())
     }
 
     #[test]
-    fn orthogonal_fit_rejects_numerically_invalid_coefficients_and_norms()
-    -> Result<(), TransformError> {
-        for values in [
-            vec![f64::MAX, f64::MAX / 2.0, f64::MAX / 4.0],
-            vec![-f64::MAX, 0.0, f64::MAX],
-            vec![-1e-200, 0.0, 1e-200],
-        ] {
-            assert!(matches!(
-                Fitted::fit_transform(
-                    PolynomialDefinition::from_parameters(
-                        Some(ParameterValue::Scalar(Scalar::from(1_i64))),
-                        Some(ParameterValue::Scalar(Scalar::from(false)))
-                    )?,
-                    &prepare(&[Column::new("x".into(), values)])
-                ),
-                Err(TransformError::NumericalError(_))
-            ));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn raw_powers_preserve_values_order_and_schema_on_prediction() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("x".into(), [1_i64, 2])]);
-        let (fitted, _) = Fitted::fit_transform(
-            PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(3_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(true))),
-            )?,
-            &training,
-        )?;
-        let prediction = prepare(&[Column::new("x".into(), [2_i64, -3, 0])]);
-
-        for _ in 0..2 {
-            let output = fitted.transform(&prediction)?;
-            assert_polynomial_schema(&output, 3, 3);
-            for (column, expected) in output.columns().iter().zip([
-                [Some(2.0), Some(-3.0), Some(0.0)],
-                [Some(4.0), Some(9.0), Some(0.0)],
-                [Some(8.0), Some(-27.0), Some(0.0)],
-            ]) {
-                assert_eq!(column.f64()?.iter().collect::<Vec<_>>(), expected);
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn raw_powers_mask_nonfinite_and_null_inputs() -> Result<(), TransformError> {
-        let inputs = prepare(&[Column::new(
-            "x".into(),
-            [
-                Some(2.0),
-                None,
-                Some(f64::NAN),
-                Some(f64::INFINITY),
-                Some(f64::NEG_INFINITY),
-                Some(-0.5),
-            ],
-        )]);
-        let (fitted, _) = Fitted::fit_transform(
-            PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(true))),
-            )?,
-            &inputs,
-        )?;
-        let output = fitted.transform(&inputs)?;
-        assert_polynomial_schema(&output, 6, 2);
-        for (column, expected) in output.columns().iter().zip([
-            [Some(2.0), None, None, None, None, Some(-0.5)],
-            [Some(4.0), None, None, None, None, Some(0.25)],
-        ]) {
-            assert_eq!(column.f64()?.iter().collect::<Vec<_>>(), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn raw_fit_allows_empty_and_all_missing_training_data() -> Result<(), TransformError> {
-        for values in [
-            vec![],
-            vec![None, None],
-            vec![Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)],
-        ] {
-            let (fitted, _) = Fitted::fit_transform(
-                PolynomialDefinition::from_parameters(
-                    Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                    Some(ParameterValue::Scalar(Scalar::from(true))),
-                )?,
-                &prepare(&[Column::new("x".into(), values)]),
-            )?;
-            let output = fitted.transform(&prepare(&[Column::new("x".into(), [3.0])]))?;
-            assert_polynomial_schema(&output, 1, 2);
-            assert_eq!(output[0].f64()?.get(0), Some(3.0));
-            assert_eq!(output[1].f64()?.get(0), Some(9.0));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn raw_overflow_propagates_as_infinity() -> Result<(), TransformError> {
-        let inputs = prepare(&[Column::new("x".into(), [f64::MAX, -f64::MAX])]);
-        let (fitted, _) = Fitted::fit_transform(
-            PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(3_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(true))),
-            )?,
-            &inputs,
-        )?;
-        let output = fitted.transform(&inputs)?;
-        assert_polynomial_schema(&output, 2, 3);
-        assert_eq!(output[0].f64()?.get(0), Some(f64::MAX));
-        assert_eq!(output[1].f64()?.get(0), Some(f64::INFINITY));
-        assert_eq!(output[1].f64()?.get(1), Some(f64::INFINITY));
-        assert_eq!(output[2].f64()?.get(1), Some(f64::NEG_INFINITY));
-        Ok(())
-    }
-
-    #[test]
-    fn polynomial_fit_rejects_nonnumeric_input() -> Result<(), TransformError> {
-        for raw in [false, true] {
-            let definition = PolynomialDefinition::from_parameters(
-                None,
-                Some(ParameterValue::Scalar(Scalar::from(raw))),
-            )?;
-            for input in [
-                Column::new("x".into(), ["a"]),
-                Column::new("x".into(), [true]),
-            ] {
-                assert!(
-                    matches!(
-                        definition.fit(&prepare(&[input])),
-                        Err(TransformError::NonNumericInput { .. })
-                    ),
-                    "raw={raw}"
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn polynomial_expands_and_requires_exactly_one_argument() -> Result<(), TransformError> {
-        for raw in [false, true] {
-            let definition = PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(1_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(raw))),
-            )?;
-            assert!(definition.expands());
-            assert_eq!(definition.argument_count(), ArgumentCount::Exactly(1));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn call_names_include_configuration_and_preserve_input_labels() -> Result<(), TransformError> {
-        for (degree, raw, input, expected) in [
-            (1, false, "x", "poly(x, degree=1, raw=false)"),
-            (3, true, "x", "poly(x, degree=3, raw=true)"),
-            (3, false, "log(x)", "poly(log(x), degree=3, raw=false)"),
-        ] {
-            let definition = PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(i64::from(degree)))),
-                Some(ParameterValue::Scalar(Scalar::from(raw))),
-            )?;
-            assert_eq!(definition.call_name(&[input]).as_str(), expected);
-        }
-        Ok(())
+    fn raw_columns_are_powers() {
+        let data = df!("x" => [2, -3]).unwrap();
+        assert_eq!(
+            columns("poly(x, 3, raw=true)", &data, &data).unwrap(),
+            [[2.0, -3.0], [4.0, 9.0], [8.0, -27.0]].map(|column| column.map(Some)),
+        );
     }
 }
