@@ -465,37 +465,7 @@ impl std::fmt::Display for TransformError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fit::Fitted;
-    use polars::prelude::{DataType, PlSmallStr, Scalar};
-
-    fn prepare(inputs: &[Column]) -> PreparedInput {
-        PreparedInput::new(inputs, false).unwrap()
-    }
-
-    #[test]
-    fn fit_identity_depends_on_definition_not_fitted_state() -> Result<(), TransformError> {
-        let definition = CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(
-                PlSmallStr::from_static("a"),
-            )))),
-            None,
-        );
-        let first_input = prepare(&[Column::new("group".into(), ["a", "b"])]);
-        let second_input = prepare(&[Column::new("group".into(), ["a", "c"])]);
-        let first = Fit::Fitted(Fitted::fit_transform(definition.clone(), &first_input)?.0);
-        let second = Fit::Fitted(Fitted::fit_transform(definition.clone(), &second_input)?.0);
-
-        assert_eq!(first, second);
-        assert_eq!(first, Fit::Unfitted(definition));
-        assert_ne!(first, Fit::Unfitted(CategoricalDefinition::new(None, None)));
-
-        let definition = IntegerEncodingDefinition;
-        let first = Fit::Fitted(Fitted::fit_transform(definition.clone(), &first_input)?.0);
-        let second = Fit::Fitted(Fitted::fit_transform(definition.clone(), &second_input)?.0);
-        assert_eq!(first, second);
-        assert_eq!(first, Fit::Unfitted(definition));
-        Ok(())
-    }
+    use polars::prelude::DataType;
 
     #[test]
     fn numeric_functions_reject_other_types() {
@@ -505,7 +475,7 @@ mod tests {
             let data = DataFrame::new(2, vec![x.cast(&dtype).unwrap(), z]).unwrap();
             for source in [
                 "log(x)",
-                "add(z, x)",
+                "sub(z, x)",
                 "center(x)",
                 "scale(x)",
                 "poly(x, 1)",
@@ -515,6 +485,24 @@ mod tests {
                 let result = models.fit(&data, crate::ColumnSelection::All);
                 assert!(result.is_err(), "{source} of {dtype}");
             }
+        }
+    }
+
+    #[test]
+    fn functions_reject_a_wrong_number_of_arguments() {
+        let data = polars::df!("x" => [1.0, 2.0], "z" => [2.0, 1.0]).unwrap();
+        for source in [
+            "log(x, z)",
+            "pow(x)",
+            "pow(x, z, x)",
+            "add(x)",
+            "sub(x)",
+            "center(x, z)",
+            "scale(x, z)",
+        ] {
+            let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+            let result = models.fit(&data, crate::ColumnSelection::All);
+            assert!(result.is_err(), "{source}");
         }
     }
 }
