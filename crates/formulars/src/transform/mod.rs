@@ -26,7 +26,7 @@ use standardize::StandardizeState;
 pub use state::{StateValue, TransformState};
 use std::collections::BTreeMap;
 
-use crate::fit::{Definition, Fit, FitError, Mode};
+use crate::fit::{Fit, FitError, Mode};
 use crate::formula::ComponentKey;
 pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
@@ -275,19 +275,6 @@ impl Transform {
         arguments: &[&FactorData],
         mode: Mode,
     ) -> Result<(Option<Self>, FactorData), FitError<TransformError>> {
-        fn evaluate<D, S>(
-            fit: &Fit<D, S>,
-            input: &D::Input,
-            mode: Mode,
-            transform: fn(Fit<D, S>) -> Transform,
-        ) -> Result<(Option<Transform>, FactorData), FitError<TransformError>>
-        where
-            D: Definition<S, Output: Into<FactorData>> + Clone,
-        {
-            let (fitted, output) = fit.evaluate(input, mode)?;
-            Ok((fitted.map(transform), output.into()))
-        }
-
         #[cfg(test)]
         if mode == Mode::Fit {
             FIT_CALLS.set(FIT_CALLS.get() + 1);
@@ -295,20 +282,31 @@ impl Transform {
 
         let inputs = || self.input(arguments).map_err(FitError::Transform);
         match self {
-            Self::C(categorical) => evaluate(categorical, &inputs()?, mode, Self::C),
+            Self::C(categorical) => {
+                let (fitted, output) = categorical.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::C), output.into()))
+            }
             Self::Interaction(interaction) => {
                 // A `Definition`'s input can't borrow, so the interaction gets clones of the data
                 let inputs = arguments
                     .iter()
                     .map(|&argument| argument.clone())
                     .collect::<Vec<_>>();
-                evaluate(interaction, &inputs, mode, Self::Interaction)
+                let (fitted, output) = interaction.evaluate(&inputs, mode)?;
+                Ok((fitted.map(Self::Interaction), output))
             }
-            Self::Poly(polynomial) => evaluate(polynomial, &inputs()?, mode, Self::Poly),
+            Self::Poly(polynomial) => {
+                let (fitted, output) = polynomial.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::Poly), output.into()))
+            }
             Self::Standardize(standardize) => {
-                evaluate(standardize, &inputs()?, mode, Self::Standardize)
+                let (fitted, output) = standardize.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::Standardize), output.into()))
             }
-            Self::F(integer) => evaluate(integer, &inputs()?, mode, Self::F),
+            Self::F(integer) => {
+                let (fitted, output) = integer.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::F), output.into()))
+            }
             Self::Expression(expression) => {
                 let output = expression.transform(&inputs()?);
                 let fitted = (mode == Mode::Fit).then(|| Self::Expression(expression.clone()));
