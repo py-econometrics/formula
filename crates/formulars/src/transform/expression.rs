@@ -193,9 +193,7 @@ mod tests {
     use super::*;
     use crate::ColumnSelection;
     use crate::parse::parse_expression;
-    use crate::transform::{FactorData, Transform};
-    use polars::prelude::Column;
-    use polars::prelude::DataFrame;
+    use polars::prelude::{Column, DataFrame, df};
     use winnow::Parser;
 
     fn fit(source: &str, data: &DataFrame) -> crate::FittedFormula {
@@ -239,6 +237,14 @@ mod tests {
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
         PreparedInput::new(inputs, false).unwrap()
+    }
+
+    /// The only column of `source`, fitted on `data`
+    fn evaluate(source: &str, data: &DataFrame) -> Vec<Option<f64>> {
+        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+        let models = models.fit(data, ColumnSelection::All).unwrap();
+        let frame = models.iter().next().unwrap().frame().unwrap();
+        frame.columns()[0].f64().unwrap().iter().collect()
     }
 
     #[test]
@@ -431,77 +437,6 @@ mod tests {
     }
 
     #[test]
-    fn log_computes_natural_log_and_preserves_nulls() -> Result<(), TransformError> {
-        let input = [Column::new(
-            "x".into(),
-            [Some(1.0), Some(std::f64::consts::E), None],
-        )]
-        .map(FactorData::from);
-        let transform = Transform::Expression(ExpressionTransform::LOG);
-
-        assert!(!transform.expands());
-        let (transform, _) = transform.fit_transform(&input.each_ref())?;
-        assert_numeric_values(
-            &transform.transform(&input.each_ref()).unwrap().frame(),
-            &[Some(0.0), Some(1.0), None],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn exp_computes_exponential_and_preserves_nulls() -> Result<(), TransformError> {
-        let input = [Column::new(
-            "x".into(),
-            [Some(0.0), Some(1.0), Some(-1.0), None],
-        )]
-        .map(FactorData::from);
-        let transform = Transform::Expression(ExpressionTransform::EXP);
-
-        assert!(!transform.expands());
-        let (transform, _) = transform.fit_transform(&input.each_ref())?;
-        assert_numeric_values(
-            &transform.transform(&input.each_ref()).unwrap().frame(),
-            &[
-                Some(1.0),
-                Some(std::f64::consts::E),
-                Some(1.0 / std::f64::consts::E),
-                None,
-            ],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn numeric_transforms_accept_numeric_widths_without_fit() -> Result<(), TransformError> {
-        let cases = [
-            [Column::new("x".into(), [1_i32, 2])],
-            [Column::new("x".into(), [1_i64, 2])],
-            [Column::new("x".into(), [1_u32, 2])],
-            [Column::new("x".into(), [1_u64, 2])],
-            [Column::new("x".into(), [1.0_f32, 2.0])],
-            [Column::new("x".into(), [1.0_f64, 2.0])],
-        ];
-
-        for input in cases.map(|case| case.map(FactorData::from)) {
-            assert_numeric_values(
-                &Transform::Expression(ExpressionTransform::LOG)
-                    .transform(&input.each_ref())
-                    .unwrap()
-                    .frame(),
-                &[Some(0.0), Some(std::f64::consts::LN_2)],
-            );
-            assert_numeric_values(
-                &Transform::Expression(ExpressionTransform::EXP)
-                    .transform(&input.each_ref())
-                    .unwrap()
-                    .frame(),
-                &[Some(std::f64::consts::E), Some(std::f64::consts::E.powi(2))],
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
     fn numeric_transforms_report_expected_and_actual_input_counts() {
         for (transform, count, expected) in [
             (
@@ -531,72 +466,43 @@ mod tests {
     }
 
     #[test]
-    fn numeric_transforms_reject_strings_and_booleans() {
-        let cases = [
-            [Column::new("x".into(), ["1", "2"])],
-            [Column::new("x".into(), [true, false])],
-        ];
-
-        for input in cases.map(|case| case.map(FactorData::from)) {
-            for transform in [
-                Transform::Expression(ExpressionTransform::LOG),
-                Transform::Expression(ExpressionTransform::EXP),
-            ] {
-                assert!(matches!(
-                    transform.fit_transform(&input.each_ref()),
-                    Err(TransformError::NonNumericInput { .. })
-                ));
-                assert!(matches!(
-                    transform.transform(&input.each_ref()),
-                    Err(crate::FitError::Transform(
-                        TransformError::NonNumericInput { .. }
-                    ))
-                ));
-            }
-        }
-    }
-
-    #[test]
-    fn numeric_transforms_preserve_empty_and_all_null_inputs() -> Result<(), TransformError> {
-        let empty = [Column::new("x".into(), Vec::<f64>::new())].map(FactorData::from);
-        let all_null = [Column::new("x".into(), [None::<f64>, None])].map(FactorData::from);
-
-        for transform in [
-            Transform::Expression(ExpressionTransform::LOG),
-            Transform::Expression(ExpressionTransform::EXP),
+    fn functions_compute_their_values() {
+        let data = df!("e" => [std::f64::consts::E], "one" => [1.0], "nine" => [9.0]).unwrap();
+        for (source, expected) in [
+            ("log(e)", 1.0),
+            ("exp(one)", std::f64::consts::E),
+            ("sqrt(nine)", 3.0),
         ] {
-            assert_numeric_values(
-                &transform.transform(&empty.each_ref()).unwrap().frame(),
-                &[],
-            );
-            assert_numeric_values(
-                &transform.transform(&all_null.each_ref()).unwrap().frame(),
-                &[None, None],
-            );
+            assert_eq!(evaluate(source, &data), [Some(expected)], "{source}");
         }
-        Ok(())
     }
 
     #[test]
-    fn numeric_transforms_follow_float_domain_and_overflow_behavior() -> Result<(), TransformError>
-    {
-        let input = [Column::new("x".into(), [-1.0_f64, 0.0, 1.0])].map(FactorData::from);
-        assert_numeric_values(
-            &Transform::Expression(ExpressionTransform::LOG)
-                .transform(&input.each_ref())
-                .unwrap()
-                .frame(),
-            &[Some(f64::NAN), Some(f64::NEG_INFINITY), Some(0.0)],
-        );
+    fn missing_arguments_give_missing_values() {
+        let data = df!("x" => [None::<f64>]).unwrap();
+        for source in ["log(x)", "exp(x)", "sqrt(x)", "add(1, x)"] {
+            assert_eq!(evaluate(source, &data), [None], "{source}");
+        }
+    }
 
-        let input = [Column::new("x".into(), [1000.0_f64])].map(FactorData::from);
-        assert_numeric_values(
-            &Transform::Expression(ExpressionTransform::EXP)
-                .transform(&input.each_ref())
-                .unwrap()
-                .frame(),
-            &[Some(f64::INFINITY)],
-        );
-        Ok(())
+    #[test]
+    fn rows_outside_the_domain_or_range_are_invalid() {
+        let data = df!("zero" => [0.0], "negative" => [-1.0], "large" => [1e3]).unwrap();
+        for source in ["log(zero)", "log(negative)", "sqrt(negative)", "exp(large)"] {
+            let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+            let models = models.fit(&data, ColumnSelection::All).unwrap();
+            assert_eq!(models.is_valid().unwrap().get(0), Some(false), "{source}");
+        }
+    }
+
+    #[test]
+    fn every_numeric_type_is_accepted() {
+        for x in [
+            Column::new("x".into(), [4_u8]),
+            Column::new("x".into(), [4_i64]),
+            Column::new("x".into(), [4_f32]),
+        ] {
+            assert_eq!(evaluate("sqrt(x)", &x.into_frame()), [Some(2.0)]);
+        }
     }
 }

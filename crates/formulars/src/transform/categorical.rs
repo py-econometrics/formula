@@ -429,7 +429,6 @@ impl TransformDefinition for CategoricalDefinition {
 impl Definition<CategoricalState> for CategoricalDefinition {
     type Input = PreparedInput;
     type Output = Codes;
-    type Error = TransformError;
 
     fn fit(&self, inputs: &PreparedInput) -> Result<CategoricalState, TransformError> {
         let (_, input) = inputs.single()?;
@@ -673,7 +672,7 @@ impl CategoricalState {
 mod tests {
     use super::*;
     use crate::fit::{Fit, Fitted};
-    use crate::transform::{Codes, FactorData, Transform};
+    use crate::transform::Codes;
     use polars::prelude::{
         CategoricalPhysical, Categories, Column, DataFrame, FrozenCategories, StringChunked,
     };
@@ -1055,28 +1054,6 @@ mod tests {
                 [Some(1), None, Some(3), Some(2), Some(0), Some(1), None]
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn transform_enum_delegates_categorical_operations() -> Result<(), TransformError> {
-        let input = [Column::new("group".into(), ["a", "b"])];
-        let reference = Scalar::from(PlSmallStr::from_static("a"));
-        let transform = Transform::C(Fit::Unfitted(CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(reference))),
-            None,
-        )));
-
-        assert!(transform.expands());
-        let arguments = input.clone().map(FactorData::from);
-        assert!(matches!(
-            transform.transform(&arguments.each_ref()),
-            Err(crate::FitError::NotFitted)
-        ));
-        let (transform, _) = transform.fit_transform(&arguments.each_ref())?;
-        let output = transform.transform(&arguments.each_ref()).unwrap();
-        let frame = indicators(output.codes().unwrap())?;
-        assert_output(&frame, &[&[Some(false), Some(true)]]);
         Ok(())
     }
 

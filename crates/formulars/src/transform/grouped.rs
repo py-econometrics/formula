@@ -116,9 +116,6 @@ impl GroupedTransform {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fit::FitError;
-    use crate::transform::{FactorData, Transform};
-    use polars::error::PolarsError;
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
         PreparedInput::new(inputs, false).unwrap()
@@ -249,53 +246,5 @@ mod tests {
                 Err(TransformError::NonNumericInput { name, .. }) if name == "time"
             ));
         }
-    }
-
-    #[test]
-    fn rejects_misaligned_rows() {
-        let inputs = [
-            Column::new("firm".into(), [0_u32, 1]),
-            Column::new("time".into(), [1.0]),
-        ]
-        .map(FactorData::from);
-        assert!(matches!(
-            Transform::G(GroupedTransform::new(false, 1)).transform(&inputs.each_ref()),
-            Err(FitError::Transform(TransformError::Polars(
-                PolarsError::ShapeMismatch(_)
-            )))
-        ));
-    }
-
-    #[test]
-    fn enum_delegates_stateless_materialization() -> Result<(), TransformError> {
-        let transform = Transform::G(GroupedTransform::new(true, 1));
-        assert_eq!(transform.name(), "G");
-        assert!(transform.expands());
-        assert_eq!(transform.argument_count(), ArgumentCount::Exactly(2));
-        assert_eq!(
-            transform.parameters(),
-            BTreeMap::from([("intercept", ParameterValue::Scalar(Scalar::from(true)))])
-        );
-
-        let inputs = [
-            Column::new("firm".into(), [0_u32, 1]),
-            Column::new("time".into(), [1_i32, 2]),
-        ]
-        .map(FactorData::from);
-        let before_fit = transform.transform(&inputs.each_ref()).unwrap();
-        let (fitted, _) = transform.fit_transform(&inputs.each_ref())?;
-        assert_eq!(transform, fitted);
-        assert!(
-            before_fit
-                .frame()
-                .equals_missing(&fitted.transform(&inputs.each_ref()).unwrap().frame())
-        );
-        assert!(matches!(
-            fitted.transform(&[]),
-            Err(FitError::Transform(
-                TransformError::InputCountMismatch { .. }
-            ))
-        ));
-        Ok(())
     }
 }

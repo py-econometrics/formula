@@ -26,7 +26,7 @@ use standardize::StandardizeState;
 pub use state::{StateValue, TransformState};
 use std::collections::BTreeMap;
 
-use crate::fit::{Fit, FitError};
+use crate::fit::{Fit, FitError, Mode};
 use crate::formula::ComponentKey;
 pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
@@ -129,6 +129,13 @@ fn nullify_rows(column: &Column, valid: &Bitmap) -> Column {
 impl From<DataFrame> for FactorData {
     fn from(frame: DataFrame) -> Self {
         Self::new(frame, None)
+    }
+}
+
+impl From<Codes> for FactorData {
+    fn from(codes: Codes) -> Self {
+        let width = codes.kept() as usize;
+        Self::unbuilt(Some(codes), width)
     }
 }
 
@@ -262,20 +269,22 @@ impl Transform {
         }
     }
 
-    pub(crate) fn fit_transform(
+    /// The output for `arguments`, and the newly fitted transform when fitting
+    pub(crate) fn evaluate(
         &self,
         arguments: &[&FactorData],
-    ) -> Result<(Self, FactorData), TransformError> {
+        mode: Mode,
+    ) -> Result<(Option<Self>, FactorData), FitError<TransformError>> {
         #[cfg(test)]
-        FIT_CALLS.set(FIT_CALLS.get() + 1);
+        if mode == Mode::Fit {
+            FIT_CALLS.set(FIT_CALLS.get() + 1);
+        }
 
-        let inputs = || self.input(arguments);
-        let (transform, output) = match self {
+        let inputs = || self.input(arguments).map_err(FitError::Transform);
+        match self {
             Self::C(categorical) => {
-                let (categorical, codes) = categorical.fit_transform(&inputs()?)?;
-                let transform = Self::C(categorical);
-                let output = FactorData::unbuilt(Some(codes), transform.width());
-                (transform, output)
+                let (fitted, output) = categorical.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::C), output.into()))
             }
             Self::Interaction(interaction) => {
                 // A `Definition`'s input can't borrow, so the interaction gets clones of the data
@@ -283,67 +292,32 @@ impl Transform {
                     .iter()
                     .map(|&argument| argument.clone())
                     .collect::<Vec<_>>();
-                let (interaction, codes) = interaction.fit_transform(&inputs)?;
-                let transform = Self::Interaction(interaction);
-                let output = FactorData::unbuilt(codes, transform.width());
-                (transform, output)
+                let (fitted, output) = interaction.evaluate(&inputs, mode)?;
+                Ok((fitted.map(Self::Interaction), output))
             }
             Self::Poly(polynomial) => {
-                let (polynomial, frame) = polynomial.fit_transform(&inputs()?)?;
-                (Self::Poly(polynomial), frame.into())
+                let (fitted, output) = polynomial.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::Poly), output.into()))
             }
             Self::Standardize(standardize) => {
-                let (standardize, frame) = standardize.fit_transform(&inputs()?)?;
-                (Self::Standardize(standardize), frame.into())
+                let (fitted, output) = standardize.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::Standardize), output.into()))
             }
             Self::F(integer) => {
-                let (integer, frame) = integer.fit_transform(&inputs()?)?;
-                (Self::F(integer), frame.into())
+                let (fitted, output) = integer.evaluate(&inputs()?, mode)?;
+                Ok((fitted.map(Self::F), output.into()))
             }
             Self::Expression(expression) => {
-                let frame = expression.transform(&inputs()?)?;
-                (Self::Expression(expression.clone()), frame.into())
+                let output = expression.transform(&inputs()?);
+                let fitted = (mode == Mode::Fit).then(|| Self::Expression(expression.clone()));
+                Ok((fitted, output.map_err(FitError::Transform)?.into()))
             }
             Self::G(grouped) => {
-                let frame = grouped.transform(&inputs()?)?;
-                (Self::G(grouped.clone()), frame.into())
+                let output = grouped.transform(&inputs()?);
+                let fitted = (mode == Mode::Fit).then(|| Self::G(grouped.clone()));
+                Ok((fitted, output.map_err(FitError::Transform)?.into()))
             }
-        };
-        Ok((transform, output))
-    }
-
-    pub(crate) fn transform(
-        &self,
-        arguments: &[&FactorData],
-    ) -> Result<FactorData, FitError<TransformError>> {
-        let inputs = || self.input(arguments).map_err(FitError::Transform);
-        let output = match self {
-            Self::C(categorical) => {
-                let codes = categorical.transform(&inputs()?)?;
-                FactorData::unbuilt(Some(codes), self.width())
-            }
-            Self::Interaction(interaction) => {
-                // A `Definition`'s input can't borrow, so interactions clone the data
-                let inputs = arguments
-                    .iter()
-                    .map(|&argument| argument.clone())
-                    .collect::<Vec<_>>();
-                let codes = interaction.transform(&inputs)?;
-                FactorData::unbuilt(codes, self.width())
-            }
-            Self::Poly(polynomial) => polynomial.transform(&inputs()?)?.into(),
-            Self::Standardize(standardize) => standardize.transform(&inputs()?)?.into(),
-            Self::F(integer) => integer.transform(&inputs()?)?.into(),
-            Self::Expression(expression) => expression
-                .transform(&inputs()?)
-                .map_err(FitError::Transform)?
-                .into(),
-            Self::G(grouped) => grouped
-                .transform(&inputs()?)
-                .map_err(FitError::Transform)?
-                .into(),
-        };
-        Ok(output)
+        }
     }
 
     pub(crate) fn save(&self, output: &mut Vec<u8>) -> Result<(), encode::Error> {
@@ -367,21 +341,6 @@ impl Transform {
             Self::Expression(expression) => Self::Expression(expression.clone()),
             Self::G(grouped) => Self::G(grouped.clone()),
         })
-    }
-
-    /// The number of a fitted transform's columns
-    fn width(&self) -> usize {
-        match self {
-            Self::Interaction(interaction) => interaction
-                .state()
-                .expect("the interaction is fitted")
-                .argument_columns()
-                .count(),
-            transform => transform
-                .components()
-                .expect("the transform is fitted")
-                .len(),
-        }
     }
 
     /// The keys of a fitted transform's output columns
@@ -500,90 +459,10 @@ impl std::fmt::Display for TransformError {
 mod tests {
     use super::*;
     use crate::fit::Fitted;
-    use polars::prelude::{PlSmallStr, Scalar};
+    use polars::prelude::{DataType, PlSmallStr, Scalar};
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
         PreparedInput::new(inputs, false).unwrap()
-    }
-
-    #[test]
-    fn components_follow_definitions_and_fitted_state() -> Result<(), TransformError> {
-        let label = |value: &'static str| Scalar::from(PlSmallStr::from_static(value));
-        let key = |value: &'static str| ComponentKey::Scalar(label(value));
-        let labels = [Column::new("x".into(), ["b", "a", "c"])].map(FactorData::from);
-        for (selection, bins, expected) in [
-            (None, None, vec![key("a"), key("b"), key("c")]),
-            (
-                Some(LevelSelection::Omit(Levels::Scalar(label("b")))),
-                None,
-                vec![key("a"), key("c")],
-            ),
-            (
-                Some(LevelSelection::Keep(Levels::List(vec![
-                    label("c"),
-                    label("a"),
-                ]))),
-                None,
-                vec![key("a"), key("c")],
-            ),
-            (
-                None,
-                Some(vec![(
-                    PlSmallStr::from_static("ab"),
-                    Levels::List(vec![label("a"), label("b")]),
-                )]),
-                vec![key("ab"), key("c")],
-            ),
-        ] {
-            let transform =
-                Transform::C(Fit::Unfitted(CategoricalDefinition::new(selection, bins)));
-            assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit_transform(&labels.each_ref())?;
-            assert_eq!(transform.components().unwrap(), expected);
-        }
-
-        let values = [Column::new("x".into(), [1.0, 2.0, 4.0])].map(FactorData::from);
-        let basis = [1_i64, 2].map(|index| ComponentKey::Scalar(Scalar::from(index)));
-        for raw in [true, false] {
-            let transform = Transform::Poly(Fit::Unfitted(PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(raw))),
-            )?));
-            assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit_transform(&values.each_ref())?;
-            assert_eq!(transform.components().unwrap(), basis);
-        }
-
-        for transform in [
-            Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE)),
-            Transform::F(Fit::Unfitted(IntegerEncodingDefinition)),
-        ] {
-            assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit_transform(&values.each_ref())?;
-            assert_eq!(transform.components().unwrap(), [ComponentKey::None]);
-        }
-        assert_eq!(
-            Transform::Expression(ExpressionTransform::LOG)
-                .components()
-                .unwrap(),
-            [ComponentKey::None]
-        );
-
-        let loading = |position: u64| {
-            ComponentKey::Tuple(vec![
-                key("loading"),
-                ComponentKey::Scalar(Scalar::from(position)),
-            ])
-        };
-        for (loadings, expected) in [
-            (0, vec![key("group")]),
-            (1, vec![key("group"), loading(1)]),
-            (2, vec![key("group"), loading(1), loading(2)]),
-        ] {
-            let transform = Transform::G(GroupedTransform::new(false, loadings));
-            assert_eq!(transform.components().unwrap(), expected);
-        }
-        Ok(())
     }
 
     #[test]
@@ -612,73 +491,23 @@ mod tests {
     }
 
     #[test]
-    fn transform_enum_delegates_integer_operations() -> Result<(), TransformError> {
-        let inputs = [Column::new("group".into(), ["a", "b", "a"])].map(FactorData::from);
-        let transform = Transform::F(Fit::Unfitted(IntegerEncodingDefinition));
-
-        assert!(transform.state().is_none());
-        assert!(!transform.expands());
-        assert_eq!(transform.argument_count(), ArgumentCount::AtLeast(1));
-        assert!(matches!(
-            transform.transform(&inputs.each_ref()),
-            Err(FitError::NotFitted)
-        ));
-
-        let (transform, _) = transform.fit_transform(&inputs.each_ref())?;
-        let state = transform.state().expect("fitted encoder exposes its state");
-        assert_eq!(state.iter().count(), 2);
-        assert!(matches!(state.get("codes"), Some(StateValue::DataFrame(_))));
-        assert!(matches!(
-            state.get("levels"),
-            Some(StateValue::DataFrame(_))
-        ));
-        let output = transform
-            .transform(&inputs.each_ref())
-            .unwrap()
-            .frame()
-            .clone();
-        assert_eq!(
-            output[0].u32()?.iter().collect::<Vec<_>>(),
-            vec![Some(0), Some(1), Some(0)]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn state_distinguishes_unfitted_transforms_from_empty_snapshots() -> Result<(), TransformError>
-    {
-        let inputs = [Column::new("x".into(), [1.0, 2.0, 1.0])].map(FactorData::from);
-        for transform in [
-            Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None))),
-            Transform::Poly(Fit::Unfitted(PolynomialDefinition::from_parameters(
-                None,
-                Some(ParameterValue::Scalar(Scalar::from(true))),
-            )?)),
-        ] {
-            assert!(transform.state().is_none());
-            let (fitted, _) = transform.fit_transform(&inputs.each_ref())?;
-            assert!(
-                fitted
-                    .state()
-                    .expect("fitted transform has a snapshot")
-                    .iter()
-                    .next()
-                    .is_none()
-            );
+    fn numeric_functions_reject_other_types() {
+        let x = Column::new("x".into(), [1, 0]);
+        for dtype in [DataType::String, DataType::Boolean, DataType::Date] {
+            let z = Column::new("z".into(), [1.0, 2.0]);
+            let data = DataFrame::new(2, vec![x.cast(&dtype).unwrap(), z]).unwrap();
+            for source in [
+                "log(x)",
+                "add(z, x)",
+                "center(x)",
+                "scale(x)",
+                "poly(x, 1)",
+                "poly(x, 1, raw=true)",
+            ] {
+                let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+                let result = models.fit(&data, crate::ColumnSelection::All);
+                assert!(result.is_err(), "{source} of {dtype}");
+            }
         }
-        for transform in [
-            Transform::Expression(ExpressionTransform::LOG),
-            Transform::G(GroupedTransform::new(false, 0)),
-        ] {
-            assert!(
-                transform
-                    .state()
-                    .expect("stateless transform has an empty snapshot")
-                    .iter()
-                    .next()
-                    .is_none()
-            );
-        }
-        Ok(())
     }
 }

@@ -309,7 +309,6 @@ impl OrthogonalBasis {
 impl Definition<PolynomialState> for PolynomialDefinition {
     type Input = PreparedInput;
     type Output = DataFrame;
-    type Error = TransformError;
 
     fn fit(&self, inputs: &PreparedInput) -> Result<PolynomialState, TransformError> {
         let (field, _) = inputs.single()?;
