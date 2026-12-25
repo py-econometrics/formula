@@ -6,7 +6,7 @@ use crate::transform::input::{
 use crate::transform::{ParameterValue, TransformDefinition, call_name};
 use crate::{ArgumentCount, TransformError};
 use polars::prelude::{
-    AnyValue, Column, DataFrame, DataType, Expr, Field, Float64Chunked, IntoColumn, IntoLazy, NULL,
+    AnyValue, Column, DataFrame, DataType, Expr, Float64Chunked, IntoColumn, IntoLazy, NULL,
     PlSmallStr, Scalar, col, lit, when,
 };
 use serde::{Deserialize, Serialize};
@@ -117,13 +117,13 @@ impl TransformDefinition for PolynomialDefinition {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-enum PolynomialBasis {
+pub(crate) enum PolynomialState {
     Raw,
     Orthogonal(OrthogonalBasis),
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-struct OrthogonalBasis {
+pub(crate) struct OrthogonalBasis {
     // The fitted constant q0 = 1 / sqrt(number of finite training values).
     initial_value: f64,
     steps: Vec<RecurrenceStep>,
@@ -137,7 +137,7 @@ struct RecurrenceStep {
     norm: f64,
 }
 
-impl PolynomialBasis {
+impl PolynomialState {
     fn transform(&self, frame: DataFrame, degree: usize) -> Result<Vec<Column>, TransformError> {
         let name = argument_column_name(0);
         let argument = finite_values(col(name.clone()));
@@ -306,68 +306,32 @@ impl OrthogonalBasis {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub(crate) struct PolynomialState {
-    field: Field,
-    basis: PolynomialBasis,
-}
-
 impl Definition<PolynomialState> for PolynomialDefinition {
     type Input = PreparedInput;
     type Output = DataFrame;
     type Error = TransformError;
-
-    fn validate(
-        &self,
-        state: &PolynomialState,
-        inputs: &PreparedInput,
-    ) -> Result<(), TransformError> {
-        let (field, _) = inputs.single()?;
-
-        if field.name() != state.field.name() {
-            return Err(TransformError::InputNamesMismatch {
-                expected: vec![state.field.name().clone()],
-                actual: vec![field.name().clone()],
-            });
-        }
-
-        if field.dtype() != state.field.dtype() {
-            return Err(TransformError::InputTypeMismatch {
-                name: field.name().clone(),
-                expected: state.field.dtype().to_string(),
-                actual: field.dtype().to_string(),
-            });
-        }
-
-        Ok(())
-    }
 
     fn fit(&self, inputs: &PreparedInput) -> Result<PolynomialState, TransformError> {
         let (field, _) = inputs.single()?;
 
         validate_numeric_field(field)?;
 
-        let basis = if self.raw {
-            PolynomialBasis::Raw
+        Ok(if self.raw {
+            PolynomialState::Raw
         } else {
-            PolynomialBasis::Orthogonal(OrthogonalBasis::fit(inputs, self.degree)?)
-        };
-
-        Ok(PolynomialState {
-            field: field.clone(),
-            basis,
+            PolynomialState::Orthogonal(OrthogonalBasis::fit(inputs, self.degree)?)
         })
     }
 
     fn transform(
         &self,
-        state: &PolynomialState,
+        basis: &PolynomialState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
+        inputs.single()?;
         let frame = inputs.frame.clone();
         let height = frame.height();
-        let columns = state
-            .basis
+        let columns = basis
             .transform(frame, self.degree)?
             .into_iter()
             .enumerate()
@@ -925,39 +889,6 @@ mod tests {
                     "raw={raw}"
                 );
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn polynomial_prediction_rejects_changed_names_and_dtypes() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("x".into(), [1.0, 2.0, 3.0])]);
-        for raw in [false, true] {
-            let (fitted, _) = Fitted::fit_transform(
-                PolynomialDefinition::from_parameters(
-                    Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                    Some(ParameterValue::Scalar(Scalar::from(raw))),
-                )?,
-                &training,
-            )?;
-            assert!(
-                matches!(
-                    fitted.transform(&prepare(&[Column::new("z".into(), [1.0])])),
-                    Err(TransformError::InputNamesMismatch { expected, actual })
-                        if expected == vec![PlSmallStr::from_static("x")]
-                            && actual == vec![PlSmallStr::from_static("z")]
-                ),
-                "raw={raw}"
-            );
-            assert!(
-                matches!(
-                    fitted.transform(&prepare(&[Column::new("x".into(), [1_i64])])),
-                    Err(TransformError::InputTypeMismatch { name, expected, actual })
-                        if name.as_str() == "x" && expected == DataType::Float64.to_string()
-                            && actual == DataType::Int64.to_string()
-                ),
-                "raw={raw}"
-            );
         }
         Ok(())
     }

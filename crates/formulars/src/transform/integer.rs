@@ -53,51 +53,6 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
     type Output = DataFrame;
     type Error = TransformError;
 
-    fn validate(
-        &self,
-        state: &IntegerEncodingState,
-        inputs: &PreparedInput,
-    ) -> Result<(), TransformError> {
-        if inputs.fields.len() != state.fields.len() {
-            return Err(TransformError::InputCountMismatch {
-                expected: ArgumentCount::Exactly(state.fields.len()),
-                actual: inputs.fields.len(),
-            });
-        }
-
-        if !inputs
-            .fields
-            .iter()
-            .map(|input| input.name())
-            .eq(state.fields.iter().map(Field::name))
-        {
-            return Err(TransformError::InputNamesMismatch {
-                expected: state
-                    .fields
-                    .iter()
-                    .map(|field| field.name().clone())
-                    .collect(),
-                actual: inputs
-                    .fields
-                    .iter()
-                    .map(|input| input.name().clone())
-                    .collect(),
-            });
-        }
-
-        for (input, expected) in inputs.fields.iter().zip(&state.fields) {
-            if input.dtype() != expected.dtype() {
-                return Err(TransformError::InputTypeMismatch {
-                    name: input.name().clone(),
-                    expected: expected.dtype().to_string(),
-                    actual: input.dtype().to_string(),
-                });
-            }
-        }
-
-        Ok(())
-    }
-
     fn fit(&self, inputs: &PreparedInput) -> Result<IntegerEncodingState, TransformError> {
         if inputs.fields.is_empty() {
             return Err(TransformError::InputCountMismatch {
@@ -117,6 +72,14 @@ impl Definition<IntegerEncodingState> for IntegerEncodingDefinition {
         state: &IntegerEncodingState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
+        let names = |fields: &[Field]| {
+            let names = fields.iter().map(|field| field.name().clone());
+            names.collect::<Vec<_>>()
+        };
+        let (expected, actual) = (names(&state.fields), names(&inputs.fields));
+        if actual != expected {
+            return Err(TransformError::InputNamesMismatch { expected, actual });
+        }
         let codes = map_codes(&inputs.frame, &state.mapping)?;
         Ok(codes.with_name(output_column_name(0)).into_frame())
     }
@@ -289,8 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_inputs_are_shared_by_fitting_validation_and_transformation()
-    -> Result<(), TransformError> {
+    fn prepared_inputs_are_shared_by_fitting_and_transformation() -> Result<(), TransformError> {
         let x = Column::new("x".into(), [1.0, f64::NAN, 2.0]);
         let y = Column::new("y".into(), [10_i32, 20, 30]);
         let repeated = [x.clone(), x.clone(), y.clone()].map(FactorData::from);
@@ -306,16 +268,6 @@ mod tests {
                 .frame()
                 .equals_missing(&unique_output.frame())
         );
-
-        let changed = [
-            unique[0].clone(),
-            FactorData::from(Column::new("y".into(), [10_i64, 20, 30])),
-        ];
-        assert!(matches!(
-            fitted.transform(&changed.each_ref()),
-            Err(crate::FitError::Transform(TransformError::InputTypeMismatch { name, .. }))
-                if name.as_str() == "y"
-        ));
         Ok(())
     }
 
@@ -507,26 +459,6 @@ mod tests {
 
         for _ in 0..2 {
             assert_integer_output(&fitted.transform(&input)?, &[None, Some(0), None]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_encoding_rejects_incompatible_dictionaries() -> Result<(), TransformError> {
-        for (dtype, incompatible) in native_dtypes().into_iter().zip([
-            DataType::from_categories(Categories::random(
-                "formula-tests".into(),
-                CategoricalPhysical::U32,
-            )),
-            DataType::from_frozen_categories(FrozenCategories::new(["b", "a", "c", "d"])?),
-        ]) {
-            let training = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&dtype)?]);
-            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-            let input = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&incompatible)?]);
-            assert!(matches!(
-                fitted.transform(&input),
-                Err(TransformError::InputTypeMismatch { .. })
-            ));
         }
         Ok(())
     }
@@ -728,104 +660,23 @@ mod tests {
     }
 
     #[test]
-    fn integer_encoding_rejects_changed_names_or_order() -> Result<(), TransformError> {
-        let training = [
-            Column::new("f1".into(), ["a", "b"]),
-            Column::new("f2".into(), [1_i32, 2]),
-        ];
-        let prepared_training = prepare(&training);
+    fn integer_encoding_rejects_inputs_it_was_not_fitted_on() -> Result<(), TransformError> {
+        let [f1, f2, f3] = ["f1", "f2", "f3"].map(|name| Column::new(name.into(), ["a", "b"]));
         let definition = IntegerEncodingDefinition;
-        let transform = definition.fit(&prepared_training)?;
-        let cases = [
-            (
-                vec![Column::new("other".into(), ["a", "b"]), training[1].clone()],
-                "expected input names [\"f1\", \"f2\"], received [\"other\", \"f2\"]",
-            ),
-            (
-                vec![training[1].clone(), training[0].clone()],
-                "expected input names [\"f1\", \"f2\"], received [\"f2\", \"f1\"]",
-            ),
-        ];
+        let state = definition.fit(&prepare(&[f1.clone(), f2.clone()]))?;
 
-        for (input, expected) in cases {
-            let prepared_input = prepare(&input);
-            let Err(error @ TransformError::InputNamesMismatch { .. }) =
-                definition.validate(&transform, &prepared_input)
-            else {
-                panic!("expected InputNamesMismatch for {input:?}");
-            };
-            assert_eq!(error.to_string(), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn integer_encoding_rejects_changed_input_count() -> Result<(), TransformError> {
-        let training = [
-            Column::new("f1".into(), ["a", "b"]),
-            Column::new("f2".into(), [1_i32, 2]),
-        ];
-        let prepared_training = prepare(&training);
-        let definition = IntegerEncodingDefinition;
-        let transform = definition.fit(&prepared_training)?;
-        let cases = [
-            vec![training[0].clone()],
-            vec![],
-            vec![
-                training[0].clone(),
-                training[1].clone(),
-                Column::new("f3".into(), [true, false]),
-            ],
-        ];
-
-        for input in cases {
-            let prepared_input = prepare(&input);
-            let Err(error @ TransformError::InputCountMismatch { .. }) =
-                definition.validate(&transform, &prepared_input)
-            else {
-                panic!("expected InputCountMismatch for {input:?}");
-            };
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "number of input columns: expected {}, received {}",
-                    ArgumentCount::Exactly(2),
-                    input.len()
+        for inputs in [
+            vec![f2.clone(), f1.clone()],
+            vec![f3.clone(), f2.clone()],
+            vec![f1.clone()],
+            vec![f1, f2, f3],
+        ] {
+            assert!(
+                matches!(
+                    definition.transform(&state, &prepare(&inputs)),
+                    Err(TransformError::InputNamesMismatch { .. })
                 ),
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn integer_encoding_rejects_changed_input_dtypes() -> Result<(), TransformError> {
-        let training = [
-            Column::new("f1".into(), [1_i32, 2]),
-            Column::new("f2".into(), ["a", "b"]),
-        ];
-        let prepared_training = prepare(&training);
-        let definition = IntegerEncodingDefinition;
-        let transform = definition.fit(&prepared_training)?;
-        let cases = [
-            [Column::new("f1".into(), [1_i64, 2]), training[1].clone()],
-            [training[0].clone(), Column::new("f2".into(), [1_i32, 2])],
-        ];
-
-        for (index, input) in cases.into_iter().enumerate() {
-            let prepared_input = prepare(&input);
-            let Err(error @ TransformError::InputTypeMismatch { .. }) =
-                definition.validate(&transform, &prepared_input)
-            else {
-                panic!("expected InputTypeMismatch for {input:?}");
-            };
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "input `{}`: expected {}, received {}",
-                    training[index].name(),
-                    training[index].dtype(),
-                    input[index].dtype(),
-                ),
+                "{inputs:?}"
             );
         }
         Ok(())
@@ -892,15 +743,6 @@ mod tests {
         assert_integer_output(
             &transform.transform(&input.each_ref()).unwrap().frame(),
             &[None, Some(0), Some(1)],
-        );
-        let Err(crate::FitError::Transform(error @ TransformError::InputNamesMismatch { .. })) =
-            transform.transform(&first.each_ref())
-        else {
-            panic!("expected InputNamesMismatch");
-        };
-        assert_eq!(
-            error.to_string(),
-            "expected input names [\"other\"], received [\"f1\"]",
         );
         Ok(())
     }

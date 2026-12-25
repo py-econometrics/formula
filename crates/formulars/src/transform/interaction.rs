@@ -277,11 +277,11 @@ impl Definition<InteractionState> for InteractionDefinition {
         }
     }
 
-    fn validate(
+    fn transform(
         &self,
         state: &InteractionState,
         inputs: &[FactorData],
-    ) -> Result<(), TransformError> {
+    ) -> Result<Self::Output, TransformError> {
         let [left, right] = arguments(inputs)?;
         let counts = [left.codes(), right.codes()].map(|codes| codes.map(Codes::count));
         let widths = [left.width(), right.width()];
@@ -295,15 +295,6 @@ impl Definition<InteractionState> for InteractionDefinition {
             unchanged,
             "an interaction's arguments have the codes and columns they had when fitting",
         );
-        Ok(())
-    }
-
-    fn transform(
-        &self,
-        state: &InteractionState,
-        inputs: &[FactorData],
-    ) -> Result<Self::Output, TransformError> {
-        let [left, right] = arguments(inputs)?;
         match state {
             InteractionState::Categorical { observed, kept, .. } => {
                 let [left_codes, right_codes] = [left, right].map(|argument| {

@@ -96,7 +96,7 @@ impl Definition<VariableState> for VariableDefinition {
         })
     }
 
-    fn validate(&self, state: &VariableState, input: &Column) -> Result<(), TransformError> {
+    fn transform(&self, state: &VariableState, input: &Column) -> Result<Column, TransformError> {
         if input.dtype() != &state.dtype {
             return Err(TransformError::InputTypeMismatch {
                 name: input.name().clone(),
@@ -105,10 +105,6 @@ impl Definition<VariableState> for VariableDefinition {
             });
         }
 
-        Ok(())
-    }
-
-    fn transform(&self, _state: &VariableState, input: &Column) -> Result<Column, TransformError> {
         Ok(input
             .clone()
             .with_name(render_column_name(&self.name).into()))
@@ -4039,6 +4035,61 @@ mod tests {
                     assert_eq!(column.data().name().as_str(), name(&column), "{source}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn transforming_rejects_a_changed_dtype_for_every_transform() {
+        use polars::prelude::{CategoricalPhysical, Categories, FrozenCategories};
+
+        let categorical = || {
+            let categories = Categories::random("test".into(), CategoricalPhysical::U32);
+            DataType::from_categories(categories)
+        };
+        let ordered = |levels: [&str; 2]| {
+            DataType::from_frozen_categories(FrozenCategories::new(levels).unwrap())
+        };
+        let numbers = [DataType::Int32, DataType::Int64];
+        let labels = [
+            numbers.clone(),
+            [DataType::String, categorical()],
+            [categorical(), categorical()],
+            [ordered(["1", "2"]), ordered(["2", "1"])],
+        ];
+        let numeric = [
+            "log(x)",
+            "add(z, x)",
+            "center(x)",
+            "scale(x)",
+            "poly(x, 1)",
+            "poly(x, 1, raw=true)",
+            "poly(center(x), 1)",
+            "z:center(x)",
+            "1 | z[x]",
+        ];
+        let labelled = ["x", "C(x)", "z:C(x)", "C(z):C(x)", "1 | x", "1 | z:x"];
+        let cases = numeric.iter().map(|source| (source, &numbers));
+        let labelled = labels
+            .iter()
+            .flat_map(|dtypes| labelled.iter().map(move |source| (source, dtypes)));
+
+        for (source, [fitted, changed]) in cases.chain(labelled) {
+            let [training, input] = [fitted, changed].map(|dtype| {
+                let x = Column::new("x".into(), ["1", "2", "1"]);
+                polars::df!("y" => [1.0, 2.0, 4.0], "z" => [1.0, 2.0, 2.0])
+                    .unwrap()
+                    .hstack(&[x.cast(dtype).unwrap()])
+                    .unwrap()
+            });
+            let models = crate::parse(&format!("y ~ {source}")).unwrap();
+            let models = models.fit(&training, ColumnSelection::All).unwrap();
+
+            assert!(models.transform(&training).is_ok(), "{source}");
+            assert_eq!(
+                models.transform(&input).unwrap_err().to_string(),
+                format!("input `x`: expected {fitted}, received {changed}"),
+                "{source}",
+            );
         }
     }
 

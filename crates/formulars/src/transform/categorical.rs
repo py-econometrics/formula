@@ -431,24 +431,6 @@ impl Definition<CategoricalState> for CategoricalDefinition {
     type Output = Codes;
     type Error = TransformError;
 
-    fn validate(
-        &self,
-        state: &CategoricalState,
-        inputs: &PreparedInput,
-    ) -> Result<(), TransformError> {
-        let (field, input) = inputs.single()?;
-
-        if input.dtype() != state.levels.dtype() {
-            return Err(TransformError::InputTypeMismatch {
-                name: field.name().clone(),
-                expected: state.levels.dtype().to_string(),
-                actual: input.dtype().to_string(),
-            });
-        }
-
-        Ok(())
-    }
-
     fn fit(&self, inputs: &PreparedInput) -> Result<CategoricalState, TransformError> {
         let (_, input) = inputs.single()?;
         // Sort levels: numbers by value, strings and categoricals by label, enums by category
@@ -945,27 +927,6 @@ mod tests {
                 &[&[None, Some(true), None], &[None, Some(false), None]],
             );
             assert!(indicators(&fitted.transform(&training)?)?.equals_missing(&original));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_encoding_rejects_incompatible_dictionaries() -> Result<(), TransformError> {
-        for (dtype, incompatible) in native_dtypes().into_iter().zip([
-            DataType::from_categories(Categories::random(
-                "formula-tests".into(),
-                CategoricalPhysical::U32,
-            )),
-            DataType::from_frozen_categories(FrozenCategories::new(["b", "a", "c", "d"])?),
-        ]) {
-            let training = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&dtype)?]);
-            let (fitted, _) =
-                Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
-            let input = prepare(&[Column::new("x".into(), ["a", "b"]).cast(&incompatible)?]);
-            assert!(matches!(
-                fitted.transform(&input),
-                Err(TransformError::InputTypeMismatch { .. })
-            ));
         }
         Ok(())
     }
@@ -1523,34 +1484,6 @@ mod tests {
                 Err(TransformError::InvalidParameter(_))
             ));
         }
-    }
-
-    #[test]
-    fn categorical_rejects_changed_input_dtype() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("group".into(), [1_i32, 2])]);
-        let input = prepare(&[Column::new("group".into(), [1_i64, 2])]);
-
-        for reference in [None, Some(Scalar::from(1_i64))] {
-            let definition = CategoricalDefinition::new(
-                reference.map(|reference| LevelSelection::Omit(Levels::Scalar(reference))),
-                None,
-            );
-            let transform = definition.fit(&training)?;
-            let Err(error @ TransformError::InputTypeMismatch { .. }) =
-                definition.validate(&transform, &input)
-            else {
-                panic!("expected InputTypeMismatch");
-            };
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "input `group`: expected {}, received {}",
-                    DataType::Int32,
-                    DataType::Int64,
-                ),
-            );
-        }
-        Ok(())
     }
 
     #[test]

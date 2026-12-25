@@ -4,7 +4,7 @@
 use super::input::{PreparedInput, output_column_name, validate_numeric_field};
 use super::{ArgumentCount, TransformDefinition, TransformError};
 use crate::fit::Definition;
-use polars::prelude::{DataFrame, Field, IntoLazy, NULL, col, lit, when};
+use polars::prelude::{DataFrame, IntoLazy, NULL, col, lit, when};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -22,7 +22,6 @@ impl StandardizeDefinition {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct StandardizeState {
-    field: Field,
     mean: f64,
     // `None` for `center(x)`
     deviation: Option<f64>,
@@ -80,33 +79,7 @@ impl Definition<StandardizeState> for StandardizeDefinition {
         } else {
             None
         };
-        Ok(StandardizeState {
-            field: field.clone(),
-            mean,
-            deviation,
-        })
-    }
-
-    fn validate(
-        &self,
-        state: &StandardizeState,
-        inputs: &PreparedInput,
-    ) -> Result<(), TransformError> {
-        let (field, _) = inputs.single()?;
-        if field.name() != state.field.name() {
-            return Err(TransformError::InputNamesMismatch {
-                expected: vec![state.field.name().clone()],
-                actual: vec![field.name().clone()],
-            });
-        }
-        if field.dtype() != state.field.dtype() {
-            return Err(TransformError::InputTypeMismatch {
-                name: field.name().clone(),
-                expected: state.field.dtype().to_string(),
-                actual: field.dtype().to_string(),
-            });
-        }
-        Ok(())
+        Ok(StandardizeState { mean, deviation })
     }
 
     fn transform(
@@ -136,7 +109,7 @@ mod tests {
     use super::*;
     use crate::fit::Fitted;
     use crate::transform::FactorData;
-    use polars::prelude::{Column, DataType, PlSmallStr};
+    use polars::prelude::{Column, DataType};
 
     fn prepare(values: &[f64]) -> PreparedInput {
         PreparedInput::new(&[Column::new("x".into(), values)], false).unwrap()
@@ -280,28 +253,6 @@ mod tests {
                     .collect::<Vec<_>>();
                 assert_eq!(actual, expected);
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn prediction_rejects_changed_names_and_dtypes() -> Result<(), TransformError> {
-        for definition in [StandardizeDefinition::CENTER, StandardizeDefinition::SCALE] {
-            let (fitted, _) = Fitted::fit_transform(definition, &prepare(&[1.0, 2.0, 3.0]))?;
-            let renamed = PreparedInput::new(&[Column::new("z".into(), [1.0])], false)?;
-            assert!(matches!(
-                fitted.transform(&renamed),
-                Err(TransformError::InputNamesMismatch { expected, actual })
-                    if expected == vec![PlSmallStr::from_static("x")]
-                        && actual == vec![PlSmallStr::from_static("z")]
-            ));
-            let retyped = PreparedInput::new(&[Column::new("x".into(), [1_i64])], false)?;
-            assert!(matches!(
-                fitted.transform(&retyped),
-                Err(TransformError::InputTypeMismatch { name, expected, actual })
-                    if name.as_str() == "x" && expected == DataType::Float64.to_string()
-                        && actual == DataType::Int64.to_string()
-            ));
         }
         Ok(())
     }
