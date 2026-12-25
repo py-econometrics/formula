@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use crate::fit::{Fit, FitError};
 use crate::formula::ComponentKey;
 pub use crate::transform::integer::IntegerEncodingState;
-use crate::transform::polynomial::PolynomialBasis;
+use crate::transform::polynomial::PolynomialState;
 use crate::transform::state::ExportState;
 use polars::error::PolarsError;
 use polars::prelude::{Column, DataFrame, IntoColumn, PlSmallStr, Scalar};
@@ -142,7 +142,7 @@ impl From<Column> for FactorData {
 pub(crate) enum Transform {
     Expression(ExpressionTransform),
     C(Fit<CategoricalDefinition, CategoricalState>),
-    Poly(Fit<PolynomialDefinition, PolynomialBasis>),
+    Poly(Fit<PolynomialDefinition, PolynomialState>),
     Standardize(Fit<StandardizeDefinition, StandardizeState>),
     F(Fit<IntegerEncodingDefinition, IntegerEncodingState>),
     G(GroupedTransform),

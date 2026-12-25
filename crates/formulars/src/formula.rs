@@ -96,7 +96,6 @@ impl Definition<VariableState> for VariableDefinition {
         })
     }
 
-    /// Rejects a column whose dtype isn't the fitted one, so that transforms needn't check theirs
     fn transform(&self, state: &VariableState, input: &Column) -> Result<Column, TransformError> {
         if input.dtype() != &state.dtype {
             return Err(TransformError::InputTypeMismatch {

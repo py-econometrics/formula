@@ -117,7 +117,7 @@ impl TransformDefinition for PolynomialDefinition {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub(crate) enum PolynomialBasis {
+pub(crate) enum PolynomialState {
     Raw,
     Orthogonal(OrthogonalBasis),
 }
@@ -137,7 +137,7 @@ struct RecurrenceStep {
     norm: f64,
 }
 
-impl PolynomialBasis {
+impl PolynomialState {
     fn transform(&self, frame: DataFrame, degree: usize) -> Result<Vec<Column>, TransformError> {
         let name = argument_column_name(0);
         let argument = finite_values(col(name.clone()));
@@ -306,26 +306,26 @@ impl OrthogonalBasis {
     }
 }
 
-impl Definition<PolynomialBasis> for PolynomialDefinition {
+impl Definition<PolynomialState> for PolynomialDefinition {
     type Input = PreparedInput;
     type Output = DataFrame;
     type Error = TransformError;
 
-    fn fit(&self, inputs: &PreparedInput) -> Result<PolynomialBasis, TransformError> {
+    fn fit(&self, inputs: &PreparedInput) -> Result<PolynomialState, TransformError> {
         let (field, _) = inputs.single()?;
 
         validate_numeric_field(field)?;
 
         Ok(if self.raw {
-            PolynomialBasis::Raw
+            PolynomialState::Raw
         } else {
-            PolynomialBasis::Orthogonal(OrthogonalBasis::fit(inputs, self.degree)?)
+            PolynomialState::Orthogonal(OrthogonalBasis::fit(inputs, self.degree)?)
         })
     }
 
     fn transform(
         &self,
-        basis: &PolynomialBasis,
+        basis: &PolynomialState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
         inputs.single()?;
