@@ -254,6 +254,13 @@ impl Transform {
             .iter()
             .flat_map(|argument| argument.frame().into_columns())
             .collect::<Vec<_>>();
+        let expected = self.argument_count();
+        if !expected.accepts(inputs.len()) {
+            return Err(TransformError::InputCountMismatch {
+                expected,
+                actual: inputs.len(),
+            });
+        }
         PreparedInput::new(&inputs, self.definition().deduplicate_inputs())
     }
 

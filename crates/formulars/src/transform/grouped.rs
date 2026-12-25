@@ -65,23 +65,11 @@ impl GroupedTransform {
         &self,
         inputs: &'a PreparedInput,
     ) -> Result<(&'a Column, &'a [Column]), TransformError> {
-        let expected = self.argument_count();
-        let Some((group, loadings)) = inputs
-            .frame
-            .columns()
-            .split_first()
-            .filter(|_| expected.accepts(inputs.fields.len()))
-        else {
-            return Err(TransformError::InputCountMismatch {
-                expected,
-                actual: inputs.fields.len(),
-            });
-        };
-        let (_, loading_fields) = inputs.fields.split_at(1);
-        for field in loading_fields {
+        for field in &inputs.fields[1..] {
             validate_numeric_field(field)?;
         }
-        Ok((group, loadings))
+        let (group, loadings) = inputs.frame.columns().split_at(1);
+        Ok((&group[0], loadings))
     }
 
     pub(crate) fn components(&self) -> Vec<ComponentKey> {
@@ -205,29 +193,6 @@ mod tests {
             assert_eq!(output[1].null_count(), inputs[1].len());
         }
         Ok(())
-    }
-
-    #[test]
-    fn rejects_wrong_input_counts() {
-        for intercept in [true, false] {
-            for loadings in [0, 1, 2] {
-                let transform = GroupedTransform::new(intercept, loadings);
-                let expected = transform.argument_count();
-                for count in [0, 1, 2, 3, 4]
-                    .into_iter()
-                    .filter(|count| !expected.accepts(*count))
-                {
-                    let inputs = prepare(&vec![Column::new("x".into(), [0_u32]); count]);
-                    assert!(matches!(
-                        transform.transform(&inputs),
-                        Err(TransformError::InputCountMismatch {
-                            expected: actual_expected,
-                            actual,
-                        }) if actual == count && actual_expected == expected
-                    ));
-                }
-            }
-        }
     }
 
     #[test]

@@ -150,12 +150,6 @@ impl ExpressionTransform {
     };
 
     fn validate_inputs(&self, inputs: &PreparedInput) -> Result<(), TransformError> {
-        if !self.argument_count().accepts(inputs.fields.len()) {
-            return Err(TransformError::InputCountMismatch {
-                expected: self.argument_count(),
-                actual: inputs.fields.len(),
-            });
-        }
         for field in &inputs.fields {
             self.input_policy.validate(field)?;
         }
@@ -434,35 +428,6 @@ mod tests {
             transform.transform(&inputs),
             Err(TransformError::Polars(PolarsError::ShapeMismatch(_)))
         ));
-    }
-
-    #[test]
-    fn numeric_transforms_report_expected_and_actual_input_counts() {
-        for (transform, count, expected) in [
-            (
-                ExpressionTransform::LOG,
-                0,
-                "number of input columns: expected exactly 1, received 0",
-            ),
-            (
-                ExpressionTransform::LOG,
-                2,
-                "number of input columns: expected exactly 1, received 2",
-            ),
-            (
-                ExpressionTransform::ADD,
-                1,
-                "number of input columns: expected at least 2, received 1",
-            ),
-        ] {
-            let inputs = prepare(&vec![Column::new("x".into(), [1.0, 2.0]); count]);
-            let Err(error @ TransformError::InputCountMismatch { .. }) =
-                transform.transform(&inputs)
-            else {
-                panic!("expected InputCountMismatch");
-            };
-            assert_eq!(error.to_string(), expected);
-        }
     }
 
     #[test]

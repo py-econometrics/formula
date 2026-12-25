@@ -327,7 +327,6 @@ impl Definition<PolynomialState> for PolynomialDefinition {
         basis: &PolynomialState,
         inputs: &PreparedInput,
     ) -> Result<Self::Output, TransformError> {
-        inputs.single()?;
         let frame = inputs.frame.clone();
         let height = frame.height();
         let columns = basis
@@ -833,39 +832,6 @@ mod tests {
         assert_eq!(output[1].f64()?.get(0), Some(f64::INFINITY));
         assert_eq!(output[1].f64()?.get(1), Some(f64::INFINITY));
         assert_eq!(output[2].f64()?.get(1), Some(f64::NEG_INFINITY));
-        Ok(())
-    }
-
-    #[test]
-    fn polynomial_fit_and_prediction_require_exactly_one_input() -> Result<(), TransformError> {
-        let inputs = [
-            Column::new("x".into(), [1.0, 2.0, 3.0]),
-            Column::new("z".into(), [4.0, 5.0, 6.0]),
-        ];
-        for raw in [false, true] {
-            let definition = PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(raw))),
-            )?;
-            let (fitted, _) = Fitted::fit_transform(definition.clone(), &prepare(&inputs[..1]))?;
-            for invalid in [&inputs[..0], &inputs[..]] {
-                let prepared_invalid = prepare(invalid);
-                for result in [
-                    definition.fit(&prepared_invalid).map(|_| ()),
-                    fitted.transform(&prepared_invalid).map(|_| ()),
-                ] {
-                    assert!(
-                        matches!(
-                            result,
-                            Err(TransformError::InputCountMismatch {
-                                expected: ArgumentCount::Exactly(1), actual,
-                            }) if actual == invalid.len()
-                        ),
-                        "raw={raw}"
-                    );
-                }
-            }
-        }
         Ok(())
     }
 
