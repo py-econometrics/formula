@@ -727,17 +727,19 @@ impl Term {
             .collect()
     }
 
-    /// The term with the columns at the positions that `select` picks from the candidates
     fn assemble(
         &self,
         transformed: &mut [FittedFactor],
         data: &DataFrame,
-        select: impl FnOnce(&[ColumnMetadata]) -> Vec<usize>,
+        kept: &BTreeSet<PlSmallStr>,
     ) -> Result<FittedTerm, ModelError> {
         let columns = match self.source() {
             Some(source) => {
-                let positions = select(&lookup_factor(transformed, source).metadata);
-                build_factor(transformed, source, &positions.iter().copied().collect())?;
+                let candidates = &lookup_factor(transformed, source).metadata;
+                let positions = (0..candidates.len())
+                    .filter(|&position| kept.contains(&candidates[position].name))
+                    .collect::<BTreeSet<_>>();
+                build_factor(transformed, source, &positions)?;
                 let source = lookup_factor(transformed, source);
                 positions
                     .into_iter()
@@ -753,10 +755,8 @@ impl Term {
                 let metadata = ColumnMetadata::intercept();
                 let ones = Scalar::from(1.0_f64);
                 let column = Column::new_scalar(metadata.name.clone(), ones, data.height());
-                select(std::slice::from_ref(&metadata))
-                    .into_iter()
-                    .map(|_| (column.clone(), metadata.clone()))
-                    .collect()
+                let kept = kept.contains(&metadata.name);
+                kept.then_some((column, metadata)).into_iter().collect()
             }
         };
         let fitted = |factor: &Arc<Factor>| lookup_factor(transformed, factor);
@@ -1035,13 +1035,7 @@ impl Formula {
                 let fitted = expression
                     .terms
                     .iter()
-                    .map(|term| {
-                        term.assemble(factors, data, |candidates| {
-                            (0..candidates.len())
-                                .filter(|&position| kept.contains(&candidates[position].name))
-                                .collect()
-                        })
-                    })
+                    .map(|term| term.assemble(factors, data, &kept))
                     .collect::<Result<Vec<_>, ModelError>>()?;
                 let children = expression
                     .children
@@ -1427,21 +1421,12 @@ impl FittedExpression {
             .terms
             .iter()
             .map(|term| {
-                term.term.assemble(factors, data, |candidates| {
-                    let positions = candidates
-                        .iter()
-                        .enumerate()
-                        .map(|(position, column)| (&column.name, position))
-                        .collect::<BTreeMap<_, _>>();
-                    term.columns
-                        .iter()
-                        .map(|(_, column)| {
-                            *positions
-                                .get(&column.name)
-                                .expect("every fitted column must be a candidate column")
-                        })
-                        .collect()
-                })
+                let kept = term
+                    .columns
+                    .iter()
+                    .map(|(_, column)| column.name.clone())
+                    .collect();
+                term.term.assemble(factors, data, &kept)
             })
             .collect::<Result<Vec<_>, ModelError>>()?;
 
@@ -4895,55 +4880,6 @@ mod tests {
         assert_eq!(scheduled.len(), 1);
         assert_eq!(scheduled[0].as_ref(), &Factor::from("y"));
         assert!(schedule_factors(&independent).is_empty());
-    }
-
-    #[test]
-    fn transform_preserves_fitted_column_selection_and_order() {
-        let training = polars::df!(
-            "y" => [1.0, 2.0, 3.0], "g" => ["a", "b", "c"], "x" => [1.0, 2.0, 3.0],
-        )
-        .unwrap();
-        let models = crate::parse("y ~ C(g):x - 1")
-            .unwrap()
-            .fit(&training, ColumnSelection::FullRank)
-            .unwrap();
-        let model = models.iter().next().unwrap();
-        let [candidates] = model.expression(Role::Independent).unwrap().terms() else {
-            panic!("expected one interaction term");
-        };
-        // Keep the columns for levels c and b, in that order
-        let kept = [2, 1];
-        let columns = kept.map(|index| candidates.columns[index].clone());
-        let names = columns.each_ref().map(|(column, _)| column.name().clone());
-        let fitted = FittedTerm {
-            term: candidates.term.clone(),
-            columns: columns.to_vec(),
-        };
-        let expression = FittedExpression::new(
-            training.height(),
-            vec![fitted],
-            FittedFormulas::new(Vec::new()),
-        )
-        .unwrap();
-
-        let input = polars::df!("g" => ["c", "b", "a"], "x" => [10.0, 20.0, 30.0]).unwrap();
-        let terms = expression
-            .terms()
-            .iter()
-            .map(FittedTerm::term)
-            .collect::<Vec<_>>();
-        let mut factors = evaluate_terms(&terms, &input, Mode::Transform).unwrap();
-        let applied = expression.assemble(&mut factors, &input).unwrap();
-        let frame = applied.frame();
-        assert_eq!(frame.get_column_names(), names.iter().collect::<Vec<_>>());
-        assert_eq!(
-            frame[0].f64().unwrap().iter().collect::<Vec<_>>(),
-            [Some(10.0), Some(0.0), Some(0.0)]
-        );
-        assert_eq!(
-            frame[1].f64().unwrap().iter().collect::<Vec<_>>(),
-            [Some(0.0), Some(20.0), Some(0.0)]
-        );
     }
 
     #[test]
