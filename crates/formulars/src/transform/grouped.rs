@@ -103,113 +103,48 @@ impl GroupedTransform {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::{ColumnSelection, ModelError, Role};
+    use polars::prelude::{Column, DataFrame, DataType, df};
 
-    fn prepare(inputs: &[Column]) -> PreparedInput {
-        PreparedInput::new(inputs, false).unwrap()
+    /// The loadings of the fixed effect `source`
+    fn loadings(source: &str, data: &DataFrame) -> Result<DataFrame, ModelError> {
+        let models = crate::parse(&format!("0 ~ 0 | {source}")).unwrap();
+        let models = models.fit(data, ColumnSelection::All)?;
+        let model = models.iter().next().unwrap();
+        let effect = model.terms(Role::FixedEffect)[0].as_fixed_effect();
+        Ok(effect.unwrap().loadings().clone())
     }
 
     #[test]
-    fn intercept_materializes_only_group_codes() -> Result<(), TransformError> {
-        for group in [
-            Column::new("firm".into(), [Some(2_u32), None, Some(0)]),
-            Column::new("firm".into(), Vec::<u32>::new()),
+    fn loadings_are_floats() {
+        let data = df!("g" => ["a", "b"], "x" => [1, 2], "z" => [0.5_f32, 1.5]).unwrap();
+        let loadings = loadings("g[x, z]", &data).unwrap();
+        let values = loadings
+            .columns()
+            .iter()
+            .map(|column| column.f64().unwrap());
+        let values = values.map(|column| column.to_vec()).collect::<Vec<_>>();
+        assert_eq!(values, [[1.0, 2.0].map(Some), [0.5, 1.5].map(Some)]);
+    }
+
+    #[test]
+    fn a_column_can_be_the_group_and_its_loading() {
+        let data = df!("x" => [1, 2]).unwrap();
+        assert!(loadings("x[x]", &data).is_ok());
+    }
+
+    #[test]
+    fn loadings_must_be_numeric() {
+        let mut data = df!("g" => ["a", "b"], "x" => [1, 2]).unwrap();
+        for dtype in [
+            DataType::String,
+            DataType::Boolean,
+            DataType::Date,
+            DataType::Null,
         ] {
-            let output =
-                GroupedTransform::new(true, 0).transform(&prepare(std::slice::from_ref(&group)))?;
-            assert_eq!(output, group.into_frame());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn preserves_groups_and_casts_loadings() -> Result<(), TransformError> {
-        let inputs = [
-            Column::new("firm".into(), [Some(2_u32), None, Some(0)]),
-            Column::new("time".into(), [Some(10_i32), Some(20), None]),
-            Column::new("exposure".into(), [Some(0.5_f32), None, Some(1.5)]),
-        ];
-        let prepared_inputs = prepare(&inputs);
-        let output = GroupedTransform::new(false, 2).transform(&prepared_inputs)?;
-        let frame = &output;
-
-        assert_eq!(
-            frame[0].u32()?.iter().collect::<Vec<_>>(),
-            vec![Some(2), None, Some(0)],
-        );
-        assert_eq!(
-            frame[1].f64()?.iter().collect::<Vec<_>>(),
-            vec![Some(10.0), Some(20.0), None],
-        );
-        assert_eq!(
-            frame[2].f64()?.iter().collect::<Vec<_>>(),
-            vec![Some(0.5), None, Some(1.5)],
-        );
-        assert_eq!(inputs[0].name().as_str(), "firm");
-        assert_eq!(inputs[1].name().as_str(), "time");
-        assert_eq!(inputs[1].dtype(), &DataType::Int32);
-        Ok(())
-    }
-
-    #[test]
-    fn accepts_numeric_loadings_with_distinct_output_names() -> Result<(), TransformError> {
-        for loading in [
-            Column::new("x".into(), [2_i32, 3]),
-            Column::new("x".into(), [2_i64, 3]),
-            Column::new("x".into(), [2_u32, 3]),
-            Column::new("x".into(), [2_u64, 3]),
-            Column::new("x".into(), [2_f32, 3.0]),
-            Column::new("x".into(), [2_f64, 3.0]),
-        ] {
-            let inputs = prepare(&[Column::new("x".into(), [0_u32, 1]), loading]);
-            let output = GroupedTransform::new(false, 1).transform(&inputs)?;
-            assert_eq!(
-                output[1].f64()?.iter().collect::<Vec<_>>(),
-                vec![Some(2.0), Some(3.0)],
-            );
-            assert_ne!(output[0].name(), output[1].name());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn preserves_empty_and_all_null_inputs() -> Result<(), TransformError> {
-        for inputs in [
-            [
-                Column::new("firm".into(), Vec::<u32>::new()),
-                Column::new("time".into(), Vec::<i32>::new()),
-            ],
-            [
-                Column::new("firm".into(), [None::<u32>, None]),
-                Column::new("time".into(), [None::<i32>, None]),
-            ],
-        ] {
-            let prepared_inputs = prepare(&inputs);
-            let output = GroupedTransform::new(false, 1).transform(&prepared_inputs)?;
-            assert_eq!(output.shape(), (inputs[0].len(), 2));
-            assert_eq!(output[0].dtype(), &DataType::UInt32);
-            assert_eq!(output[1].dtype(), &DataType::Float64);
-            assert_eq!(output[0].null_count(), inputs[0].len());
-            assert_eq!(output[1].null_count(), inputs[1].len());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn rejects_nonnumeric_loadings() {
-        for loading in [
-            Column::new("time".into(), ["1", "2"]),
-            Column::new("time".into(), [true, false]),
-        ] {
-            let inputs = prepare(&[
-                Column::new("firm".into(), [0_u32, 1]),
-                Column::new("valid".into(), [1.0, 2.0]),
-                loading,
-            ]);
-            assert!(matches!(
-                GroupedTransform::new(false, 2).transform(&inputs),
-                Err(TransformError::NonNumericInput { name, .. }) if name == "time"
-            ));
+            let z = Column::new("z".into(), [1, 0]).cast(&dtype).unwrap();
+            data.with_column(z).unwrap();
+            assert!(loadings("g[x, z]", &data).is_err(), "{dtype}");
         }
     }
 }

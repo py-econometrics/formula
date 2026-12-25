@@ -310,154 +310,112 @@ impl Definition<InteractionState> for InteractionDefinition {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use polars::prelude::Column;
+    use crate::ColumnSelection;
+    use polars::prelude::{Column, DataFrame, df};
 
-    /// The data of a categorical factor with the given codes, numbers of kept and of all codes,
-    /// and no columns
-    fn categorical(codes: &[Option<u32>], kept: u32, count: u32) -> FactorData {
-        let codes = Column::new("codes".into(), codes);
-        FactorData::new(
-            DataFrame::empty_with_height(codes.len()),
-            Some(Codes { codes, kept, count }),
-        )
-    }
-
-    fn pairs(left: FactorData, right: FactorData) -> Vec<(usize, usize)> {
-        let state = InteractionDefinition.fit(&[left, right]).unwrap();
-        state.argument_columns().collect()
+    /// The columns of `source` for `input`, after fitting it on `training`
+    fn columns(source: &str, training: &DataFrame, input: &DataFrame) -> DataFrame {
+        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+        let models = models.fit(training, ColumnSelection::All).unwrap();
+        let models = models.transform(input).unwrap();
+        models.iter().next().unwrap().frame().unwrap()
     }
 
     #[test]
-    fn pairs_decode_observed_joint_codes() {
-        let count = 5;
-        let left = [count - 1, 1, count - 2].map(Some);
-        let right = [count - 2, 2, count - 3].map(Some);
-        let expected = [(1, 2), (count - 2, count - 3), (count - 1, count - 2)]
-            .map(|(left, right)| (left as usize, right as usize));
-
-        assert_eq!(
-            pairs(
-                categorical(&left, count, count),
-                categorical(&right, count, count)
+    fn categorical_columns_are_the_observed_combinations_of_kept_levels() {
+        let data = df!("f" => ["b", "a", "a"], "g" => ["u", "v", "u"]).unwrap();
+        for (source, expected) in [
+            (
+                "C(f):C(g)",
+                &[
+                    "C(f)[`a`]:C(g)[`u`]",
+                    "C(f)[`a`]:C(g)[`v`]",
+                    "C(f)[`b`]:C(g)[`u`]",
+                ][..],
             ),
-            expected
-        );
-        // Combinations with an omitted code have no column
-        assert_eq!(
-            pairs(
-                categorical(&left, count - 2, count),
-                categorical(&right, count, count)
-            ),
-            [expected[0]]
-        );
-    }
-
-    #[test]
-    fn pairs_are_empty_when_an_argument_has_no_codes() {
-        let left = categorical(&[None, None], 0, 0);
-        let right = categorical(&[Some(0), None], 1, 1);
-        assert!(pairs(left, right).is_empty());
-    }
-
-    /// The columns and codes of the mixed interaction of `left` and `right`, fitted to them
-    fn interact(left: FactorData, right: FactorData) -> (DataFrame, Option<Codes>) {
-        let inputs = [left, right];
-        let state = InteractionDefinition.fit(&inputs).unwrap();
-        let output = InteractionDefinition.transform(&state, &inputs).unwrap();
-        let columns = (0..state.argument_columns().count()).collect();
-        (
-            state.products(&inputs[0], &inputs[1], &columns).unwrap(),
-            output.codes().cloned(),
-        )
-    }
-
-    #[test]
-    fn numeric_interactions_multiply_every_pair_of_columns() {
-        let left = polars::df!("a" => [Some(1_i32), Some(2), None], "b" => [0.5, 1.5, 2.5]);
-        let right = polars::df!("x" => [2.0, 3.0, 4.0], "y" => [Some(1.0), None, Some(-1.0)]);
-        let (frame, codes) = interact(
-            FactorData::new(left.unwrap(), None),
-            FactorData::new(right.unwrap(), None),
-        );
-
-        assert!(codes.is_none());
-        let expected = polars::df!(
-            "a:x" => [Some(2.0), Some(6.0), None],
-            "a:y" => [Some(1.0), None, None],
-            "b:x" => [Some(1.0), Some(4.5), Some(10.0)],
-            "b:y" => [Some(0.5), None, Some(-2.5)],
-        )
-        .unwrap();
-        assert_eq!(frame, expected);
-        assert_eq!(frame.dtypes(), expected.dtypes());
-    }
-
-    #[test]
-    fn mixed_interactions_multiply_indicators_by_values() {
-        let indicator = Column::new(
-            "C(f)[`a`]".into(),
-            [Some(true), Some(false), Some(false), None, Some(true)],
-        );
-        let codes = Column::new(
-            "codes".into(),
-            [Some(0_u32), Some(1), Some(1), None, Some(0)],
-        );
-        let values = Column::new(
-            "x".into(),
-            [Some(2.5), Some(f64::NAN), Some(-3.0), Some(1.0), None],
-        );
-        let (frame, codes) = interact(
-            FactorData::new(
-                indicator.into_frame(),
-                Some(Codes {
-                    codes,
-                    kept: 1,
-                    count: 2,
-                }),
-            ),
-            FactorData::from(values),
-        );
-
-        assert!(codes.is_none());
-        let products = frame[0].f64().unwrap().iter().collect::<Vec<_>>();
-        // A true indicator gives the value, a false indicator gives zero times the value, which is
-        // NaN for NaN and negative zero for a negative value, and a null in either is null
-        assert_eq!(products[0], Some(2.5));
-        assert!(products[1].unwrap().is_nan());
-        assert_eq!(products[2].map(f64::to_bits), Some((-0.0_f64).to_bits()));
-        assert_eq!(products[3..], [None, None]);
-    }
-
-    #[test]
-    fn products_with_an_argument_without_columns_have_no_columns() {
-        let values = FactorData::from(Column::new("x".into(), [1.0, 2.0, 3.0]));
-        let codes = Codes {
-            codes: Column::new("codes".into(), [Some(0_u32), None, Some(0)]),
-            kept: 0,
-            count: 1,
-        };
-        // A numeric and a categorical argument without columns
-        for left in [
-            FactorData::new(DataFrame::empty_with_height(3), None),
-            FactorData::new(DataFrame::empty_with_height(3), Some(codes)),
+            ("C(f, omit='a'):C(g)", &["C(f, omit='a')[`b`]:C(g)[`u`]"]),
+            ("C(f):C(g, omit='u')", &["C(f)[`a`]:C(g, omit='u')[`v`]"]),
         ] {
-            let (frame, _) = interact(left, values.clone());
-            assert_eq!(frame.width(), 0);
+            let columns = columns(source, &data, &data);
+            assert_eq!(columns.get_column_names(), expected, "{source}");
         }
     }
 
     #[test]
-    fn interactions_are_binary_expanding_calls_rendered_with_colons() {
-        assert_eq!(InteractionDefinition.name(), "interaction");
+    fn unseen_combinations_are_missing_and_omitted_ones_false() {
+        let training = df!("f" => ["a", "a", "b"], "g" => ["u", "v", "v"]).unwrap();
+        let input = df!("f" => ["a", "a", "b", "b"], "g" => ["u", "v", "v", "u"]).unwrap();
         assert_eq!(
-            InteractionDefinition.call_name(&["C(f)", "C(g)"]),
-            "C(f):C(g)"
+            columns("C(f):C(g, omit='u')", &training, &input),
+            df!(
+                "C(f)[`a`]:C(g, omit='u')[`v`]" => [Some(false), Some(true), Some(false), None],
+                "C(f)[`b`]:C(g, omit='u')[`v`]" => [Some(false), Some(false), Some(true), None],
+            )
+            .unwrap()
         );
-        assert!(InteractionDefinition.expands());
+    }
+
+    #[test]
+    fn combinations_with_a_missing_level_are_missing() {
+        let data = df!(
+            "f" => [Some("b"), None, Some("a")],
+            "g" => [Some("v"), Some("u"), None],
+        )
+        .unwrap();
         assert_eq!(
-            InteractionDefinition.argument_count(),
-            ArgumentCount::Exactly(2)
+            columns("C(f):C(g)", &data, &data),
+            df!("C(f)[`b`]:C(g)[`v`]" => [Some(true), None, None]).unwrap()
+        );
+    }
+
+    #[test]
+    fn factors_without_columns_have_no_products() {
+        let data = df!("f" => ["a"], "g" => ["u"], "x" => [1.0]).unwrap();
+        for source in ["C(f, omit='a'):C(g)", "C(f, omit='a'):x"] {
+            assert_eq!(columns(source, &data, &data).width(), 0, "{source}");
+        }
+    }
+
+    #[test]
+    fn empty_input_gives_empty_columns() {
+        let data = df!("f" => ["a"], "g" => ["u"], "x" => [1.0]).unwrap();
+        let columns = columns("C(f):C(g) + C(f):x", &data, &data.head(Some(0)));
+        assert_eq!(columns.shape(), (0, 2));
+    }
+
+    #[test]
+    fn numeric_interactions_multiply_every_pair_of_columns() {
+        let data = df!("x" => [Some(2), None], "z" => [3, 5]).unwrap();
+        let columns = columns("poly(x, 2, raw=true):poly(z, 3, raw=true)", &data, &data);
+        let expected = [6.0, 18.0, 54.0, 12.0, 36.0, 108.0];
+        assert_eq!(columns.width(), expected.len());
+        for (column, expected) in columns.columns().iter().zip(expected) {
+            let expected = Column::new(column.name().clone(), [Some(expected), None]);
+            assert_eq!(column, &expected);
+        }
+    }
+
+    #[test]
+    fn products_of_integers_do_not_overflow() {
+        let data = df!("x" => [1_i64 << 40], "z" => [1_i64 << 40]).unwrap();
+        let columns = columns("x:z", &data, &data);
+        assert_eq!(columns[0].f64().unwrap().get(0), Some(2.0_f64.powi(80)));
+    }
+
+    #[test]
+    fn mixed_interactions_give_the_value_for_the_level_and_zero_for_others() {
+        let data = df!(
+            "f" => [Some("a"), Some("b"), None, Some("a")],
+            "x" => [Some(2), Some(-3), Some(1), None],
+        )
+        .unwrap();
+        assert_eq!(
+            columns("C(f):x", &data, &data),
+            df!(
+                "C(f)[`a`]:x" => [Some(2.0), Some(0.0), None, None],
+                "C(f)[`b`]:x" => [Some(0.0), Some(-3.0), None, None],
+            )
+            .unwrap()
         );
     }
 }

@@ -414,7 +414,9 @@ mod tests {
 
     #[test]
     fn orthogonal_prediction_uses_the_training_basis() {
-        let columns = columns("poly(x, 2)", &data(&[9.0, 10.0, 11.0]), &data(&[12.0])).unwrap();
+        // The input has enough distinct values for a basis of its own
+        let (training, input) = (data(&[9.0, 10.0, 11.0]), data(&[12.0, 13.0, 15.0]));
+        let columns = columns("poly(x, 2)", &training, &input).unwrap();
         assert_close(columns[0][0].unwrap(), 2.0 / 2.0_f64.sqrt());
         assert_close(columns[1][0].unwrap(), 10.0 / 6.0_f64.sqrt());
     }
