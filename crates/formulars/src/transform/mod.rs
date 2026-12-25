@@ -26,7 +26,7 @@ use standardize::StandardizeState;
 pub use state::{StateValue, TransformState};
 use std::collections::BTreeMap;
 
-use crate::fit::{Fit, FitError, Mode};
+use crate::fit::{Fit, Mode};
 use crate::formula::ComponentKey;
 pub use crate::transform::integer::IntegerEncodingState;
 use crate::transform::polynomial::PolynomialState;
@@ -281,17 +281,16 @@ impl Transform {
         &self,
         arguments: &[&FactorData],
         mode: Mode,
-    ) -> Result<(Option<Self>, FactorData), FitError<TransformError>> {
+    ) -> Result<(Option<Self>, FactorData), TransformError> {
         #[cfg(test)]
         if mode == Mode::Fit {
             FIT_CALLS.set(FIT_CALLS.get() + 1);
         }
 
-        let inputs = || self.input(arguments).map_err(FitError::Transform);
-        match self {
+        let (fitted, output) = match self {
             Self::C(categorical) => {
-                let (fitted, output) = categorical.evaluate(&inputs()?, mode)?;
-                Ok((fitted.map(Self::C), output.into()))
+                let (fitted, output) = categorical.evaluate(&self.input(arguments)?, mode)?;
+                (fitted.map(Self::C), output.into())
             }
             Self::Interaction(interaction) => {
                 // A `Definition`'s input can't borrow, so the interaction gets clones of the data
@@ -300,31 +299,32 @@ impl Transform {
                     .map(|&argument| argument.clone())
                     .collect::<Vec<_>>();
                 let (fitted, output) = interaction.evaluate(&inputs, mode)?;
-                Ok((fitted.map(Self::Interaction), output))
+                (fitted.map(Self::Interaction), output)
             }
             Self::Poly(polynomial) => {
-                let (fitted, output) = polynomial.evaluate(&inputs()?, mode)?;
-                Ok((fitted.map(Self::Poly), output.into()))
+                let (fitted, output) = polynomial.evaluate(&self.input(arguments)?, mode)?;
+                (fitted.map(Self::Poly), output.into())
             }
             Self::Standardize(standardize) => {
-                let (fitted, output) = standardize.evaluate(&inputs()?, mode)?;
-                Ok((fitted.map(Self::Standardize), output.into()))
+                let (fitted, output) = standardize.evaluate(&self.input(arguments)?, mode)?;
+                (fitted.map(Self::Standardize), output.into())
             }
             Self::F(integer) => {
-                let (fitted, output) = integer.evaluate(&inputs()?, mode)?;
-                Ok((fitted.map(Self::F), output.into()))
+                let (fitted, output) = integer.evaluate(&self.input(arguments)?, mode)?;
+                (fitted.map(Self::F), output.into())
             }
             Self::Expression(expression) => {
-                let output = expression.transform(&inputs()?);
+                let output = expression.transform(&self.input(arguments)?)?;
                 let fitted = (mode == Mode::Fit).then(|| Self::Expression(expression.clone()));
-                Ok((fitted, output.map_err(FitError::Transform)?.into()))
+                (fitted, output.into())
             }
             Self::G(grouped) => {
-                let output = grouped.transform(&inputs()?);
+                let output = grouped.transform(&self.input(arguments)?)?;
                 let fitted = (mode == Mode::Fit).then(|| Self::G(grouped.clone()));
-                Ok((fitted, output.map_err(FitError::Transform)?.into()))
+                (fitted, output.into())
             }
-        }
+        };
+        Ok((fitted, output))
     }
 
     pub(crate) fn save(&self, output: &mut Vec<u8>) -> Result<(), encode::Error> {
@@ -351,30 +351,28 @@ impl Transform {
     }
 
     /// The keys of a fitted transform's output columns
-    pub(crate) fn components(&self) -> Result<Vec<ComponentKey>, FitError<TransformError>> {
-        match self {
-            Self::C(categorical) => categorical
-                .state()
-                .map(CategoricalState::components)
-                .ok_or(FitError::NotFitted),
-            Self::Poly(polynomial) => polynomial
-                .state()
-                .map(|_| polynomial.definition().components())
-                .ok_or(FitError::NotFitted),
-            Self::Standardize(standardize) => standardize
-                .state()
-                .map(|_| vec![ComponentKey::None])
-                .ok_or(FitError::NotFitted),
-            Self::F(integer) => integer
-                .state()
-                .map(|_| vec![ComponentKey::None])
-                .ok_or(FitError::NotFitted),
-            Self::Expression(_) => Ok(vec![ComponentKey::None]),
-            Self::G(grouped) => Ok(grouped.components()),
+    pub(crate) fn components(&self) -> Result<Vec<ComponentKey>, TransformError> {
+        let components = match self {
+            Self::C(categorical) => categorical.fitted_state()?.components(),
+            Self::Poly(polynomial) => {
+                polynomial.fitted_state()?;
+                polynomial.definition().components()
+            }
+            Self::Standardize(standardize) => {
+                standardize.fitted_state()?;
+                vec![ComponentKey::None]
+            }
+            Self::F(integer) => {
+                integer.fitted_state()?;
+                vec![ComponentKey::None]
+            }
+            Self::Expression(_) => vec![ComponentKey::None],
+            Self::G(grouped) => grouped.components(),
             Self::Interaction(_) => unreachable!(
                 "the contributions of an interaction's columns are its arguments' contributions"
             ),
-        }
+        };
+        Ok(components)
     }
 
     pub(crate) fn state(&self) -> Option<TransformState> {
@@ -402,6 +400,7 @@ thread_local! {
 
 #[derive(Debug)]
 pub enum TransformError {
+    NotFitted,
     InputCountMismatch {
         expected: ArgumentCount,
         actual: usize,
@@ -435,6 +434,7 @@ impl std::error::Error for TransformError {}
 impl std::fmt::Display for TransformError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::NotFitted => f.write_str("cannot transform before fitting"),
             Self::InputCountMismatch { expected, actual } => {
                 write!(
                     f,

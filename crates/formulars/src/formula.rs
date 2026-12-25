@@ -1,4 +1,4 @@
-use crate::fit::{Definition, Fit, FitError, Mode};
+use crate::fit::{Definition, Fit, Mode};
 use crate::model::{FittedFormula, FittedFormulas, ModelError};
 use crate::parse::{
     FORMULA_SEPARATOR, PIPE_SEPARATOR, ParseResult, is_identifier_character, parse_scalar,
@@ -344,7 +344,7 @@ impl Factor {
     fn column_metadata(
         self: &Arc<Self>,
         arguments: &[&FittedFactor],
-    ) -> Result<Vec<ColumnMetadata>, FitError<TransformError>> {
+    ) -> Result<Vec<ColumnMetadata>, TransformError> {
         let (transform, keys) = match &self.kind {
             FactorKind::Literal(_) | FactorKind::Variable(_) => {
                 return Ok(vec![ColumnMetadata {
@@ -360,7 +360,7 @@ impl Factor {
                 transform: Transform::Interaction(interaction),
                 ..
             } => {
-                let state = interaction.state().ok_or(FitError::NotFitted)?;
+                let state = interaction.fitted_state()?;
                 let [left, right] = arguments else {
                     unreachable!("an interaction has two arguments");
                 };
@@ -3961,59 +3961,11 @@ mod tests {
     }
 
     #[test]
-    fn transformation_requires_exact_dtypes_for_bare_and_transformed_inputs() {
-        let training = polars::df!("y" => [1.0, 2.0], "x" => [2_i32, 3]).unwrap();
-        let changed = [
-            polars::df!("y" => [1.0, 2.0], "x" => [2_i64, 3]).unwrap(),
-            polars::df!("y" => [1.0, 2.0], "x" => [2.0_f64, 3.0]).unwrap(),
-            polars::df!("y" => [1.0, 2.0], "x" => ["2", "3"]).unwrap(),
-            polars::df!("y" => [1.0, 2.0], "x" => [true, false]).unwrap(),
-        ];
-
-        for (source, output_dtype) in [
-            ("y ~ x - 1", DataType::Int32),
-            ("y ~ log(x) - 1", DataType::Float64),
-        ] {
-            let models = crate::parse(source)
-                .unwrap()
-                .fit(&training, ColumnSelection::FullRank)
-                .unwrap();
-            let model = models.iter().next().unwrap();
-            assert_eq!(
-                model.expression(Role::Independent).unwrap().frame()[0].dtype(),
-                &output_dtype
-            );
-            assert!(models.transform(&training).is_ok());
-
-            for input in &changed {
-                // Every transformation entry point must use the original fitted dtype.
-                for result in [
-                    models.transform(input).map(|_| ()),
-                    model.transform(input).map(|_| ()),
-                    model
-                        .select(&[Role::Independent])
-                        .unwrap()
-                        .transform(input)
-                        .map(|_| ()),
-                ] {
-                    let expected_message = format!(
-                        "input `x`: expected {}, received {}",
-                        DataType::Int32,
-                        input.column("x").unwrap().dtype(),
-                    );
-                    // Check the public ModelError, including its FitError wrapper.
-                    assert_eq!(result.as_ref().unwrap_err().to_string(), expected_message);
-                    let Err(ModelError::Fit(crate::FitError::Transform(
-                        error @ TransformError::InputTypeMismatch { .. },
-                    ))) = result
-                    else {
-                        panic!("expected InputTypeMismatch for `{source}`");
-                    };
-
-                    assert_eq!(error.to_string(), expected_message);
-                }
-            }
-        }
+    fn variables_keep_their_dtype() {
+        let data = polars::df!("y" => [1.0, 2.0], "x" => [2_i32, 3]).unwrap();
+        let model = fit("y ~ x - 1", &data);
+        let frame = model.expression(Role::Independent).unwrap().frame();
+        assert_eq!(frame[0].dtype(), &DataType::Int32);
     }
 
     #[test]

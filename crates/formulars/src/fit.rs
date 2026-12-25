@@ -43,10 +43,10 @@ impl<D: Definition<S> + Clone, S> Fit<D, S> {
         &self,
         input: &D::Input,
         mode: Mode,
-    ) -> Result<(Option<Self>, D::Output), FitError<TransformError>> {
+    ) -> Result<(Option<Self>, D::Output), TransformError> {
         match mode {
             Mode::Fit => {
-                let (fitted, output) = self.fit_transform(input).map_err(FitError::Transform)?;
+                let (fitted, output) = self.fit_transform(input)?;
                 Ok((Some(fitted), output))
             }
             Mode::Transform => Ok((None, self.transform(input)?)),
@@ -77,21 +77,12 @@ impl<D: Clone, S: Serialize + DeserializeOwned> Fit<D, S> {
 }
 
 impl<D: Definition<S>, S> Fit<D, S> {
-    pub(crate) fn transform(
-        &self,
-        input: &D::Input,
-    ) -> Result<D::Output, FitError<TransformError>> {
+    pub(crate) fn transform(&self, input: &D::Input) -> Result<D::Output, TransformError> {
         match self {
-            Self::Unfitted(_) => Err(FitError::NotFitted),
-            Self::Fitted(fitted) => fitted.transform(input).map_err(FitError::Transform),
+            Self::Unfitted(_) => Err(TransformError::NotFitted),
+            Self::Fitted(fitted) => fitted.transform(input),
         }
     }
-}
-
-#[derive(Debug)]
-pub enum FitError<E> {
-    NotFitted,
-    Transform(E),
 }
 
 #[derive(Debug)]
@@ -120,6 +111,10 @@ impl<D, S> Fit<D, S> {
             Self::Fitted(fitted) => Some(&fitted.state),
         }
     }
+
+    pub(crate) fn fitted_state(&self) -> Result<&S, TransformError> {
+        self.state().ok_or(TransformError::NotFitted)
+    }
 }
 
 // Fitted state does not affect structural identity.
@@ -128,14 +123,3 @@ impl<D: PartialEq, S> PartialEq for Fit<D, S> {
         self.definition() == other.definition()
     }
 }
-
-impl<E: std::fmt::Display> std::fmt::Display for FitError<E> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFitted => f.write_str("cannot transform before fitting"),
-            Self::Transform(error) => error.fmt(f),
-        }
-    }
-}
-
-impl<E: std::error::Error> std::error::Error for FitError<E> {}

@@ -1,7 +1,7 @@
 use super::codes::{CODE_COLUMN, Codes};
 use super::input::{argument_column_name, output_column_name};
 use super::{ArgumentCount, FactorData, TransformDefinition, TransformError};
-use crate::fit::{Definition, Fit, FitError};
+use crate::fit::{Definition, Fit};
 use polars::prelude::{
     DataFrame, DataType, Expr, IntoColumn, IntoLazy, PlSmallStr, PolarsResult, UInt32Chunked, col,
     lit, when,
@@ -252,14 +252,12 @@ impl Fit<InteractionDefinition, InteractionState> {
         &self,
         arguments: &[&FactorData],
         columns: &BTreeSet<usize>,
-    ) -> Result<DataFrame, FitError<TransformError>> {
-        let state = self.state().ok_or(FitError::NotFitted)?;
+    ) -> Result<DataFrame, TransformError> {
+        let state = self.fitted_state()?;
         let [left, right] = arguments else {
             unreachable!("an interaction has two arguments");
         };
-        state
-            .products(left, right, columns)
-            .map_err(FitError::Transform)
+        state.products(left, right, columns)
     }
 }
 
