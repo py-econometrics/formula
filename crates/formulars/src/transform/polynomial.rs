@@ -26,27 +26,27 @@ impl PolynomialDefinition {
         degree: Option<ParameterValue>,
         raw: Option<ParameterValue>,
     ) -> Result<Self, TransformError> {
-        let invalid_degree =
-            || TransformError::InvalidParameter("`degree` must be a positive integer".into());
-        let invalid_raw = || TransformError::InvalidParameter("`raw` must be a boolean".into());
         let degree = match degree {
-            None => Scalar::from(1_i64),
-            Some(ParameterValue::Scalar(value)) => value,
-            Some(_) => return Err(invalid_degree()),
+            None => Some(1),
+            Some(ParameterValue::Scalar(value)) => match value.as_any_value() {
+                AnyValue::Int64(degree @ 1..) => usize::try_from(degree).ok(),
+                _ => None,
+            },
+            Some(_) => None,
         };
+        let degree = degree.ok_or_else(|| {
+            TransformError::InvalidParameter("`degree` must be a positive integer".into())
+        })?;
         let raw = match raw {
-            None => Scalar::from(false),
-            Some(ParameterValue::Scalar(value)) => value,
-            Some(_) => return Err(invalid_raw()),
+            None => Some(false),
+            Some(ParameterValue::Scalar(value)) => match value.as_any_value() {
+                AnyValue::Boolean(raw) => Some(raw),
+                _ => None,
+            },
+            Some(_) => None,
         };
-
-        let AnyValue::Int64(degree @ 1..) = degree.as_any_value() else {
-            return Err(invalid_degree());
-        };
-        let degree = usize::try_from(degree).map_err(|_| invalid_degree())?;
-        let AnyValue::Boolean(raw) = raw.as_any_value() else {
-            return Err(invalid_raw());
-        };
+        let raw =
+            raw.ok_or_else(|| TransformError::InvalidParameter("`raw` must be a boolean".into()))?;
 
         Ok(Self { degree, raw })
     }
