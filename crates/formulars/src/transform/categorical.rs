@@ -27,16 +27,14 @@ impl Levels {
             Self::List(levels) => levels,
         }
     }
-}
 
-impl TryFrom<ParameterValue> for Levels {
-    type Error = ParameterValue;
-
-    fn try_from(value: ParameterValue) -> Result<Self, Self::Error> {
+    fn from_parameter(name: &str, value: ParameterValue) -> Result<Self, TransformError> {
         match value {
             ParameterValue::Scalar(level) => Ok(Self::Scalar(level)),
             ParameterValue::List(levels) => Ok(Self::List(levels)),
-            value => Err(value),
+            _ => Err(TransformError::InvalidParameter(format!(
+                "{name} must be a scalar or a list"
+            ))),
         }
     }
 }
@@ -105,17 +103,15 @@ impl CategoricalDefinition {
             None => None,
             Some(ParameterValue::Map(bins)) => Some(
                 bins.into_iter()
-                    .map(|(name, members)| match Levels::try_from(members) {
+                    .map(|(name, members)| {
+                        let members = Levels::from_parameter(&format!("bin '{name}'"), members)?;
                         // An empty bin would encode a column without any levels
-                        Ok(Levels::List(levels)) if levels.is_empty() => {
-                            Err(TransformError::InvalidParameter(format!(
+                        if members.as_slice().is_empty() {
+                            return Err(TransformError::InvalidParameter(format!(
                                 "bin '{name}' must name at least one level"
-                            )))
+                            )));
                         }
-                        Ok(members) => Ok((name, members)),
-                        Err(_) => Err(TransformError::InvalidParameter(format!(
-                            "bin '{name}' must be a scalar or a list"
-                        ))),
+                        Ok((name, members))
                     })
                     .collect::<Result<Vec<_>, _>>()?,
             ),
@@ -127,36 +123,27 @@ impl CategoricalDefinition {
         };
         let selection = match (omit, keep, reference) {
             (None, None, None) => None,
-            (Some(omit), None, None) => match Levels::try_from(omit) {
-                Ok(omit) => Some(LevelSelection::Omit(omit)),
-                Err(_) => {
-                    return Err(TransformError::InvalidParameter(
-                        "`omit` must be a scalar or a list".into(),
-                    ));
-                }
-            },
-            (None, Some(keep), None) => match Levels::try_from(keep) {
+            (Some(omit), None, None) => Some(LevelSelection::Omit(Levels::from_parameter(
+                "`omit`", omit,
+            )?)),
+            (None, Some(keep), None) => {
+                let keep = Levels::from_parameter("`keep`", keep)?;
                 // Keeping no levels would leave a term without columns
-                Ok(Levels::List(levels)) if levels.is_empty() => {
+                if keep.as_slice().is_empty() {
                     return Err(TransformError::InvalidParameter(
                         "`keep` must name at least one level".into(),
                     ));
                 }
-                Ok(keep) => Some(LevelSelection::Keep(keep)),
-                Err(_) => {
-                    return Err(TransformError::InvalidParameter(
-                        "`keep` must be a scalar or a list".into(),
-                    ));
-                }
-            },
-            (None, None, Some(reference)) => match reference {
-                ParameterValue::Scalar(level) => Some(LevelSelection::Reference(level)),
-                _ => {
-                    return Err(TransformError::InvalidParameter(
-                        "`ref` must be a scalar".into(),
-                    ));
-                }
-            },
+                Some(LevelSelection::Keep(keep))
+            }
+            (None, None, Some(ParameterValue::Scalar(level))) => {
+                Some(LevelSelection::Reference(level))
+            }
+            (None, None, Some(_)) => {
+                return Err(TransformError::InvalidParameter(
+                    "`ref` must be a scalar".into(),
+                ));
+            }
             _ => {
                 return Err(TransformError::InvalidParameter(
                     "`omit`, `keep` and `ref` are mutually exclusive".into(),

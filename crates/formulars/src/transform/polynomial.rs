@@ -27,45 +27,26 @@ impl PolynomialDefinition {
         raw: Option<ParameterValue>,
     ) -> Result<Self, TransformError> {
         let degree = match degree {
-            None => Scalar::from(1_i64),
-            Some(ParameterValue::Scalar(value)) => value,
-            Some(_) => {
-                return Err(TransformError::InvalidParameter(
-                    "`degree` must be a positive integer".into(),
-                ));
-            }
+            None => Some(1),
+            Some(ParameterValue::Scalar(value)) => match value.as_any_value() {
+                AnyValue::Int64(degree @ 1..) => usize::try_from(degree).ok(),
+                _ => None,
+            },
+            Some(_) => None,
         };
+        let degree = degree.ok_or_else(|| {
+            TransformError::InvalidParameter("`degree` must be a positive integer".into())
+        })?;
         let raw = match raw {
-            None => Scalar::from(false),
-            Some(ParameterValue::Scalar(value)) => value,
-            Some(_) => {
-                return Err(TransformError::InvalidParameter(
-                    "`raw` must be a boolean".into(),
-                ));
-            }
+            None => Some(false),
+            Some(ParameterValue::Scalar(value)) => match value.as_any_value() {
+                AnyValue::Boolean(raw) => Some(raw),
+                _ => None,
+            },
+            Some(_) => None,
         };
-
-        let AnyValue::Int64(degree) = degree.as_any_value() else {
-            return Err(TransformError::InvalidParameter(
-                "`degree` must be a positive integer".into(),
-            ));
-        };
-        if degree <= 0 {
-            return Err(TransformError::InvalidParameter(
-                "`degree` must be a positive integer".into(),
-            ));
-        }
-        let Ok(degree) = usize::try_from(degree) else {
-            return Err(TransformError::InvalidParameter(
-                "`degree` must be a positive integer".into(),
-            ));
-        };
-
-        let AnyValue::Boolean(raw) = raw.as_any_value() else {
-            return Err(TransformError::InvalidParameter(
-                "`raw` must be a boolean".into(),
-            ));
-        };
+        let raw =
+            raw.ok_or_else(|| TransformError::InvalidParameter("`raw` must be a boolean".into()))?;
 
         Ok(Self { degree, raw })
     }
