@@ -1,4 +1,4 @@
-use formulars::ColumnSelection;
+use formulars::{ColumnSelection, SelectionError};
 use polars::prelude::{Column, IntoSeries, Scalar};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -390,7 +390,6 @@ enum FormulaKey {
     Formula(String),
 }
 
-/// The position of a Python index, which counts from the end if it is negative
 fn position(index: isize, length: usize) -> Option<usize> {
     if index < 0 {
         length.checked_add_signed(index)
@@ -791,14 +790,13 @@ fn syntax_error(error: impl ToString) -> PyErr {
     PySyntaxError::new_err(error.to_string())
 }
 
-fn selection_error(error: formulars::SelectionError) -> PyErr {
-    use formulars::SelectionError::{
-        EmptySelection, Frame, InvalidQuery, MissingRole, MissingTerm,
-    };
+fn selection_error(error: SelectionError) -> PyErr {
     match &error {
-        EmptySelection | Frame(_) => value_error(error),
-        InvalidQuery(_) => syntax_error(error),
-        MissingRole(_) | MissingTerm(_) => PyKeyError::new_err(error.to_string()),
+        SelectionError::EmptySelection | SelectionError::Frame(_) => value_error(error),
+        SelectionError::InvalidQuery(_) => syntax_error(error),
+        SelectionError::MissingRole(_) | SelectionError::MissingTerm(_) => {
+            PyKeyError::new_err(error.to_string())
+        }
     }
 }
 
