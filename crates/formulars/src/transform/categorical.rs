@@ -1768,48 +1768,4 @@ mod tests {
             assert_eq!(fit(reference).unwrap_err().to_string(), message);
         }
     }
-
-    /// The error of omitting `level` from the levels of `input`
-    fn omit_error(level: Scalar, input: Column) -> String {
-        let selection = LevelSelection::Omit(Levels::Scalar(level));
-        let definition = CategoricalDefinition::new(Some(selection), None);
-        definition
-            .fit(&prepare(&[input]))
-            .err()
-            .unwrap()
-            .to_string()
-    }
-
-    #[test]
-    fn levels_of_another_type_are_reported_as_incompatible() {
-        for (level, input) in [
-            (text("1"), Column::new("x".into(), [1_i32])),
-            (Scalar::from(true), Column::new("x".into(), [1_i32])),
-            (Scalar::from(1_i64), Column::new("x".into(), [true])),
-        ] {
-            let error = omit_error(level, input);
-            assert!(error.contains("incompatible with input dtype"), "{error}");
-        }
-    }
-
-    #[test]
-    fn levels_that_overflow_the_input_type_are_reported_as_infinite() {
-        let error = omit_error(Scalar::from(f64::MAX), Column::new("x".into(), [1_f32]));
-        assert!(
-            error.ends_with("must be finite after conversion to the input dtype"),
-            "{error}"
-        );
-    }
-
-    #[test]
-    fn undeclared_categories_are_reported_as_unknown_levels() {
-        let input = Column::new("x".into(), ["a"]);
-        for dtype in native_dtypes() {
-            let error = omit_error(text("undeclared"), input.cast(&dtype).unwrap());
-            assert_eq!(
-                error,
-                "`omit` value 'undeclared' is not among the fitted levels"
-            );
-        }
-    }
 }

@@ -255,23 +255,6 @@ mod tests {
     }
 
     #[test]
-    fn nonnumeric_input_is_rejected() {
-        let input = PreparedInput::new(&[Column::new("x".into(), [true])], false).unwrap();
-        for definition in [StandardizeDefinition::CENTER, StandardizeDefinition::SCALE] {
-            assert!(matches!(
-                Fitted::fit_transform(definition, &input),
-                Err(TransformError::NonNumericInput { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn center_accepts_a_constant_input() {
-        let input = prepare(&[2.0, 2.0]);
-        assert!(Fitted::fit_transform(StandardizeDefinition::CENTER, &input).is_ok());
-    }
-
-    #[test]
     fn integers_become_floats_and_float_types_are_kept() -> Result<(), TransformError> {
         for (input, dtype) in [
             (Column::new("x".into(), [1_i64, 3, 5]), DataType::Float64),

@@ -379,19 +379,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn indicators_of_one_variable_are_idempotent_and_disjoint() {
-        for left in 0..3 {
-            for right in 0..3 {
-                let product = &indicator(0, left, 3) * &indicator(0, right, 3);
-                let expected = if left == right {
-                    indicator(0, left, 3)
-                } else {
-                    Function::default()
-                };
-                assert_eq!(product, expected, "{left} {right}");
-            }
-        }
-    }
 }

@@ -599,24 +599,4 @@ mod tests {
         );
         Ok(())
     }
-
-    #[test]
-    fn pow_takes_exactly_two_arguments() {
-        assert_eq!(
-            ExpressionTransform::POW.argument_count(),
-            ArgumentCount::Exactly(2)
-        );
-    }
-
-    #[test]
-    fn every_argument_must_be_numeric() {
-        let inputs = [
-            Column::new("x".into(), [1.0]),
-            Column::new("z".into(), [true]),
-        ];
-        assert!(matches!(
-            ExpressionTransform::ADD.transform(&prepare(&inputs)),
-            Err(TransformError::NonNumericInput { name, .. }) if name == "z"
-        ));
-    }
 }

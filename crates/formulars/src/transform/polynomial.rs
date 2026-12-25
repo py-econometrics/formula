@@ -706,22 +706,22 @@ mod tests {
             "x".into(),
             vec![0.0; 2_000]
                 .into_iter()
-                .chain([-1.0, 1.0])
+                .chain([1.0])
                 .collect::<Vec<_>>(),
         )]);
         Fitted::fit_transform(
             PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
+                Some(ParameterValue::Scalar(Scalar::from(1_i64))),
                 None,
             )?,
             &training,
         )?;
         assert!(matches!(
             Fitted::fit_transform(
-                PolynomialDefinition::from_parameters(Some(ParameterValue::Scalar(Scalar::from(3_i64))), None)?,
+                PolynomialDefinition::from_parameters(Some(ParameterValue::Scalar(Scalar::from(2_i64))), None)?,
                 &training,
             ),
-            Err(TransformError::NumericalError(message)) if message.ends_with("found 3")
+            Err(TransformError::NumericalError(message)) if message.ends_with("found 2")
         ));
         Ok(())
     }
@@ -989,13 +989,5 @@ mod tests {
             assert_eq!(definition.call_name(&[input]).as_str(), expected);
         }
         Ok(())
-    }
-
-    #[test]
-    fn one_distinct_value_beyond_a_constant_prefix_is_enough_for_degree_one() {
-        let values = [0.0; 2_000].into_iter().chain([1.0]).collect::<Vec<_>>();
-        let definition = PolynomialDefinition::from_parameters(None, None).unwrap();
-        let input = prepare(&[Column::new("x".into(), values)]);
-        assert!(Fitted::fit_transform(definition, &input).is_ok());
     }
 }

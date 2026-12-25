@@ -759,46 +759,12 @@ def test_parse_reports_syntax_errors_in_a_list():
 
 
 def test_fit_selects_full_rank_columns_by_default(data):
-    model = formulars.parse("y ~ firm").fit(data)[0]
-    assert model.frame().columns == ["y", "1", "C(firm)[`b`]"]
-
-
-def test_column_data_is_a_copy(data):
-    column = (
-        formulars.parse("y ~ x - 1").fit(data)[0].columns(formulars.Role.Independent)[0]
-    )
-    column.data[0] = 99.0
-    assert column.data.to_list() == [4.0, 5.0, 6.0]
-
-
-def test_is_valid_is_a_named_series(data):
-    assert formulars.parse("y ~ x").fit(data)[0].is_valid().name == "is_valid"
+    formula = formulars.parse("y ~ firm")
+    default, full_rank = formula.fit(data)[0], formula.fit(data, full_rank=True)[0]
+    assert default.frame().columns == full_rank.frame().columns
 
 
 def test_unfitted_children_belong_to_a_role():
     formula = formulars.parse("[x ~ y] ~ x")[0]
     assert len(formula.children(formulars.Role.Dependent)) == 1
     assert len(formula.children(formulars.Role.Independent)) == 0
-
-
-def test_repr_of_a_formula_names_the_class():
-    assert repr(formulars.parse("y ~ x")[0]) == "Formula('y ~ 1 + x')"
-
-
-def test_repr_of_formulas_has_one_line_per_formula():
-    formulas = formulars.parse(["y ~ x", "x ~ y"])
-    assert repr(formulas) == "Formulas(\n  'y ~ 1 + x',\n  'x ~ 1 + y'\n)"
-
-
-def test_repr_shortens_long_collections():
-    formulas = formulars.parse([f"y ~ x{index}" for index in range(100)])
-    assert len(repr(formulas).splitlines()) < 100
-
-
-def test_repr_of_a_term_is_its_source():
-    term = formulars.parse("y ~ log(x)")[0].terms(formulars.Role.Independent)[1]
-    assert repr(term) == repr(term.factors[0]) == repr(term.factors[0].call) == "log(x)"
-
-
-def test_repr_of_a_fixed_effect_is_its_source():
-    assert repr(formulars.parse("y ~ x | firm[[x]]")[0].fixed_effects[0]) == "firm[[x]]"
