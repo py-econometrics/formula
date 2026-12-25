@@ -278,6 +278,25 @@ impl Factor {
         }
     }
 
+    /// Whether `other` is this factor; fitted factors have state and are compared by identity
+    fn is_same(self: &Arc<Self>, other: &Arc<Self>) -> bool {
+        if self.is_fitted() {
+            Arc::ptr_eq(self, other)
+        } else {
+            self == other
+        }
+    }
+
+    fn is_fitted(&self) -> bool {
+        match &self.kind {
+            FactorKind::Literal(_) => false,
+            FactorKind::Variable(variable) => variable.state().is_some(),
+            FactorKind::Call { arguments, .. } => {
+                arguments.iter().any(|argument| argument.is_fitted())
+            }
+        }
+    }
+
     pub fn call(&self) -> Option<TransformCall<'_>> {
         match &self.kind {
             FactorKind::Call {
@@ -717,21 +736,20 @@ impl Term {
         &self,
         transformed: &mut [FittedFactor],
         data: &DataFrame,
-        fitting: bool,
         requested: &dyn Fn(&str) -> bool,
     ) -> Result<FittedTerm, ModelError> {
         let source = self.source();
         if let Some(source) = source {
-            let columns = lookup_factor(transformed, source, fitting)
+            let columns = lookup_factor(transformed, source)
                 .metadata
                 .iter()
                 .enumerate()
                 .filter(|(_, column)| requested(&column.name))
                 .map(|(position, _)| position)
                 .collect();
-            build_factor(transformed, source, fitting, &columns)?;
+            build_factor(transformed, source, &columns)?;
         }
-        let fitted = |factor: &Arc<Factor>| lookup_factor(transformed, factor, fitting);
+        let fitted = |factor: &Arc<Factor>| lookup_factor(transformed, factor);
         let kind = match &self.kind {
             TermKind::Intercept => TermKind::Intercept,
             TermKind::Factor(factor) => TermKind::Factor(Arc::clone(&fitted(factor).factor)),
@@ -1009,7 +1027,7 @@ impl Formula {
                 let intercept = ColumnMetadata::intercept();
                 let columns = expression.terms.iter().flat_map(|term| {
                     let metadata = match term.source() {
-                        Some(source) => &lookup_factor(factors, source, true).metadata,
+                        Some(source) => &lookup_factor(factors, source).metadata,
                         None => std::slice::from_ref(&intercept),
                     };
                     metadata.iter().map(move |column| (term, column))
@@ -1022,8 +1040,7 @@ impl Formula {
                     .terms
                     .iter()
                     .map(|term| {
-                        let term =
-                            term.assemble(factors, data, true, &|name| kept.contains(name))?;
+                        let term = term.assemble(factors, data, &|name| kept.contains(name))?;
                         Ok(term
                             .select(term.column_names().filter(|name| kept.contains(*name)))
                             .map_err(TransformError::from)?)
@@ -1313,7 +1330,7 @@ impl FittedFactor {
             ) => {
                 let inputs = arguments
                     .iter()
-                    .map(|argument| &lookup_factor(factors, argument, false).output)
+                    .map(|argument| &lookup_factor(factors, argument).output)
                     .collect::<Vec<_>>();
                 call_result(&self.factor, interaction.build_products(&inputs, columns))?
             }
@@ -1485,7 +1502,7 @@ impl FittedExpression {
                 let names = term.column_names().collect::<BTreeSet<_>>();
                 let transformed = term
                     .term
-                    .assemble(factors, data, false, &|name| names.contains(name))?;
+                    .assemble(factors, data, &|name| names.contains(name))?;
                 Ok(transformed
                     .select(term.column_names())
                     .map_err(TransformError::from)?)
@@ -1573,7 +1590,7 @@ fn fit_and_transform_factors(
             } => {
                 let arguments = arguments
                     .iter()
-                    .map(|argument| lookup_factor(&transformed, argument, true))
+                    .map(|argument| lookup_factor(&transformed, argument))
                     .collect::<Vec<_>>();
                 let inputs = arguments
                     .iter()
@@ -1599,7 +1616,7 @@ fn fit_and_transform_factors(
 
 /// Saves the fitted state of each factor in `terms`, in the order `restore_factors` reads them
 pub(crate) fn save_factors(terms: &[&Term], output: &mut Vec<u8>) -> Result<(), ModelError> {
-    for factor in schedule_factors(terms, true) {
+    for factor in schedule_factors(terms) {
         match &factor.kind {
             FactorKind::Literal(_) => {}
             FactorKind::Variable(variable) => variable.save(output)?,
@@ -1616,7 +1633,7 @@ pub(crate) fn restore_factors(
 ) -> Result<(Vec<FittedFactor>, DataFrame), ModelError> {
     let mut factors = Vec::<Arc<Factor>>::new();
     let mut columns = Vec::new();
-    for factor in schedule_factors(terms, true) {
+    for factor in schedule_factors(terms) {
         let kind = match &factor.kind {
             FactorKind::Literal(value) => FactorKind::Literal(value.clone()),
             FactorKind::Variable(variable) => {
@@ -1650,12 +1667,11 @@ pub(crate) fn restore_factors(
 fn build_factor(
     scheduled: &mut [FittedFactor],
     factor: &Arc<Factor>,
-    fitting: bool,
     requested: &BTreeSet<usize>,
 ) -> Result<(), ModelError> {
     let position = scheduled
         .iter()
-        .position(|entry| same_factor(&entry.factor, factor, fitting))
+        .position(|entry| factor.is_same(&entry.factor))
         .expect("factor must be transformed before its consumer");
     let (earlier, rest) = scheduled.split_at_mut(position);
     let fitted = &mut rest[0];
@@ -1677,7 +1693,7 @@ fn build_factor(
             .map(|(_, pair)| pair)
             .unzip();
         for (argument, columns) in arguments.iter().zip([left, right]) {
-            build_factor(earlier, argument, false, &columns)?;
+            build_factor(earlier, argument, &columns)?;
         }
     }
     fitted.build(earlier, &columns)
@@ -1701,7 +1717,7 @@ fn transform_factors(
             } => {
                 let arguments = arguments
                     .iter()
-                    .map(|argument| lookup_factor(&transformed, argument, false))
+                    .map(|argument| lookup_factor(&transformed, argument))
                     .collect::<Vec<_>>();
                 let inputs = arguments
                     .iter()
@@ -1727,19 +1743,16 @@ fn transform_factors(
     Ok(transformed)
 }
 
-fn schedule_factors(terms: &[&Term], fitting: bool) -> Vec<Arc<Factor>> {
-    fn schedule(factor: &Arc<Factor>, scheduled: &mut Vec<Arc<Factor>>, fitting: bool) {
+fn schedule_factors(terms: &[&Term]) -> Vec<Arc<Factor>> {
+    fn schedule(factor: &Arc<Factor>, scheduled: &mut Vec<Arc<Factor>>) {
         // Skip a factor that is already scheduled.
-        if scheduled
-            .iter()
-            .any(|entry| same_factor(entry, factor, fitting))
-        {
+        if scheduled.iter().any(|entry| factor.is_same(entry)) {
             return;
         }
         // Traverse arguments of factor call recursively.
         if let FactorKind::Call { arguments, .. } = &factor.kind {
             for argument in arguments {
-                schedule(argument, scheduled, fitting);
+                schedule(argument, scheduled);
             }
         }
         // At this point, arguments have been scheduled before the parent factor.
@@ -1750,7 +1763,7 @@ fn schedule_factors(terms: &[&Term], fitting: bool) -> Vec<Arc<Factor>> {
     for term in terms {
         // Scheduling a term's source also schedules its factors
         if let Some(source) = term.source() {
-            schedule(source, &mut scheduled, fitting);
+            schedule(source, &mut scheduled);
         }
     }
 
@@ -1761,11 +1774,11 @@ pub(crate) fn transform_term_factors(
     terms: &[&Term],
     data: &DataFrame,
 ) -> Result<Vec<FittedFactor>, ModelError> {
-    let factors = transform_factors(&schedule_factors(terms, false), data)?;
+    let factors = transform_factors(&schedule_factors(terms), data)?;
     let valid_inputs = input_columns(terms, data)
         .and_then(|inputs| input_validity(terms, &inputs))
         .map_err(TransformError::from)?;
-    let valid_factors = factor_validity(terms, &factors, false)?;
+    let valid_factors = factor_validity(terms, &factors)?;
     let validity = combine_validities_and(valid_inputs.as_ref(), valid_factors.as_ref());
 
     Ok(nullify_factors(factors, validity))
@@ -1774,7 +1787,6 @@ pub(crate) fn transform_term_factors(
 fn factor_validity(
     terms: &[&Term],
     factors: &[FittedFactor],
-    fitting: bool,
 ) -> Result<Option<Bitmap>, TransformError> {
     let mut seen = HashSet::new();
     let columns = terms
@@ -1782,7 +1794,7 @@ fn factor_validity(
         .flat_map(|term| term.factors())
         // `input_validity` checks the variables
         .filter(|factor| !matches!(factor.kind, FactorKind::Variable(_)))
-        .map(|factor| &lookup_factor(factors, factor, fitting).output)
+        .map(|factor| &lookup_factor(factors, factor).output)
         .filter(|output| output.codes().is_none())
         .flat_map(|output| output.frame().into_columns())
         .filter(|column| seen.insert(column.name().clone()))
@@ -1829,7 +1841,7 @@ pub(crate) fn nullify_invalid_inputs<'a>(
 }
 
 fn input_columns(terms: &[&Term], data: &DataFrame) -> PolarsResult<DataFrame> {
-    let names = schedule_factors(terms, false)
+    let names = schedule_factors(terms)
         .iter()
         .filter_map(|factor| factor.column().map(PlSmallStr::from))
         .collect::<BTreeSet<_>>();
@@ -1837,7 +1849,7 @@ fn input_columns(terms: &[&Term], data: &DataFrame) -> PolarsResult<DataFrame> {
 }
 
 fn input_validity(terms: &[&Term], inputs: &DataFrame) -> PolarsResult<Option<Bitmap>> {
-    let scheduled = schedule_factors(terms, false);
+    let scheduled = schedule_factors(terms);
     let arguments = scheduled
         .iter()
         .filter_map(|factor| factor.call())
@@ -1939,31 +1951,17 @@ fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFacto
             ))?;
         }
     }
-    let scheduled = schedule_factors(terms, true);
+    let scheduled = schedule_factors(terms);
     let factors = fit_and_transform_factors(&scheduled, data)?;
-    let validity = factor_validity(terms, &factors, true)?;
+    let validity = factor_validity(terms, &factors)?;
 
     Ok(nullify_factors(factors, validity))
 }
 
-/// Whether `left` and `right` are the same factor:
-/// If `fitting` then compare structurally, otherwise by identity to distinguish fitted state
-fn same_factor(left: &Arc<Factor>, right: &Arc<Factor>, fitting: bool) -> bool {
-    if fitting {
-        left == right
-    } else {
-        Arc::ptr_eq(left, right)
-    }
-}
-
-fn lookup_factor<'a>(
-    transformed: &'a [FittedFactor],
-    factor: &Arc<Factor>,
-    fitting: bool,
-) -> &'a FittedFactor {
+fn lookup_factor<'a>(transformed: &'a [FittedFactor], factor: &Arc<Factor>) -> &'a FittedFactor {
     transformed
         .iter()
-        .find(|entry| same_factor(&entry.factor, factor, fitting))
+        .find(|entry| factor.is_same(&entry.factor))
         .expect("factor must be transformed before its consumer")
 }
 
@@ -2135,7 +2133,7 @@ mod tests {
         });
         let term = Term::from_iter([factor]);
         let data = polars::df!("firm" => [1_u32], "time" => [2], "exposure" => [3]).unwrap();
-        let factors = fit_and_transform_factors(&schedule_factors(&[&term], true), &data).unwrap();
+        let factors = fit_and_transform_factors(&schedule_factors(&[&term]), &data).unwrap();
         let fitted = factors.last().unwrap();
         let contributions = fitted
             .metadata
@@ -3151,17 +3149,11 @@ mod tests {
     fn literal_factors_retain_scalar_storage_at_current_input_height() {
         let expressions = parse_expression.parse("mul(add(x, -2), 3.0)").unwrap();
         let expression = expressions.first().unwrap();
-        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>(), true);
+        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
         let training = polars::df!("x" => [1.0, 2.0]).unwrap();
         let mut fitted = fit_and_transform_factors(&scheduled, &training).unwrap();
         // Building the outermost call builds every factor
-        build_factor(
-            &mut fitted,
-            scheduled.last().unwrap(),
-            true,
-            &BTreeSet::from([0]),
-        )
-        .unwrap();
+        build_factor(&mut fitted, scheduled.last().unwrap(), &BTreeSet::from([0])).unwrap();
         let fitted_factors = fitted
             .iter()
             .map(|entry| Arc::clone(&entry.factor))
@@ -3173,7 +3165,6 @@ mod tests {
             build_factor(
                 &mut transformed,
                 fitted_factors.last().unwrap(),
-                false,
                 &BTreeSet::from([0]),
             )
             .unwrap();
@@ -4824,7 +4815,7 @@ mod tests {
                 .iter()
                 .chain(&formula.expressions[&Role::Independent].terms)
                 .collect::<Vec<_>>();
-            let scheduled = schedule_factors(&terms, true);
+            let scheduled = schedule_factors(&terms);
 
             assert_eq!(scheduled.len(), count, "{source}");
             assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
@@ -4870,7 +4861,7 @@ mod tests {
     fn planning_orders_dependencies_before_parents() {
         let expressions = parse_expression.parse("log(x) + sqrt(log(x))").unwrap();
         let expression = expressions.first().unwrap();
-        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>(), true);
+        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
 
         assert_eq!(scheduled.len(), 3);
         assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
@@ -4888,7 +4879,7 @@ mod tests {
     fn planning_preserves_repeated_arguments() {
         let expressions = parse_expression.parse("sub(x, x)").unwrap();
         let expression = expressions.first().unwrap();
-        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>(), true);
+        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
 
         assert_eq!(scheduled.len(), 2);
         let FactorKind::Call { arguments, .. } = &scheduled[1].kind else {
@@ -4904,7 +4895,7 @@ mod tests {
     fn planning_distinguishes_argument_order() {
         let expressions = parse_expression.parse("sub(x, y) + sub(y, x)").unwrap();
         let expression = expressions.first().unwrap();
-        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>(), true);
+        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
 
         assert_eq!(scheduled.len(), 4);
         assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
@@ -4933,7 +4924,7 @@ mod tests {
         ] {
             let expressions = parse_expression.parse(source).unwrap();
             let expression = expressions.first().unwrap();
-            let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>(), true);
+            let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
 
             assert_eq!(scheduled.len(), 3, "{source}");
             assert_eq!(scheduled[0].as_ref(), &Factor::from(input));
@@ -4966,11 +4957,11 @@ mod tests {
             .iter()
             .chain(independent.iter().copied())
             .collect::<Vec<_>>();
-        let scheduled = schedule_factors(&terms, true);
+        let scheduled = schedule_factors(&terms);
 
         assert_eq!(scheduled.len(), 1);
         assert_eq!(scheduled[0].as_ref(), &Factor::from("y"));
-        assert!(schedule_factors(&independent, true).is_empty());
+        assert!(schedule_factors(&independent).is_empty());
     }
 
     #[test]
