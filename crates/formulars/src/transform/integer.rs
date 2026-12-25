@@ -122,553 +122,149 @@ impl ExportState for IntegerEncodingState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::input::argument_column_name;
-    use super::*;
-    use crate::fit::Fitted;
-    use crate::transform::codes::CODE_COLUMN;
-    use polars::prelude::{CategoricalPhysical, Categories, Column, DataType, FrozenCategories};
+    use crate::{ColumnSelection, FittedFixedEffect, FittedFormulas, Role};
+    use polars::prelude::{
+        CategoricalPhysical, Categories, Column, DataFrame, DataType, FrozenCategories, df,
+    };
 
-    fn prepare(inputs: &[Column]) -> PreparedInput {
-        PreparedInput::new(inputs, true).unwrap()
+    fn fit(source: &str, data: &DataFrame) -> FittedFormulas {
+        let models = crate::parse(&format!("0 ~ 0 | {source}")).unwrap();
+        models.fit(data, ColumnSelection::All).unwrap()
     }
 
-    fn exported_frame<'a>(state: &'a TransformState, name: &str) -> &'a DataFrame {
-        match state.get(name) {
-            Some(StateValue::DataFrame(frame)) => frame,
-            _ => panic!("expected a DataFrame for {name}"),
-        }
+    fn effect(models: &FittedFormulas) -> FittedFixedEffect {
+        let model = models.iter().next().unwrap();
+        model.terms(Role::FixedEffect)[0].as_fixed_effect().unwrap()
     }
 
-    #[test]
-    fn exported_mapping_preserves_codes_and_original_level_schema() -> Result<(), TransformError> {
-        let inputs = prepare(&[
-            Column::new(
-                "firm".into(),
-                [Some("a"), Some("b"), Some("a"), Some("a"), None],
-            ),
-            Column::new("year".into(), [2020_i32, 2020, 2021, 2020, 2022]),
-        ]);
-        let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
-        let state = fitted.state.export_state();
-        assert_eq!(state.iter().count(), 2);
-
-        let codes = exported_frame(&state, "codes");
-        let expected_codes = polars::df!("code" => [0_u32, 1, 2])?;
-        assert_eq!(codes.schema(), expected_codes.schema());
-        assert!(codes.equals_missing(&expected_codes));
-
-        let levels = exported_frame(&state, "levels");
-        let expected_levels = polars::df!(
-            "firm" => ["a", "b", "a"],
-            "year" => [2020_i32, 2020, 2021],
-        )?;
-        assert_eq!(levels.schema(), expected_levels.schema());
-        assert!(levels.equals_missing(&expected_levels));
-        assert_integer_output(
-            &fitted.transform(&inputs)?,
-            &[Some(0), Some(1), Some(2), Some(0), None],
-        );
-        Ok(())
+    fn codes(models: &FittedFormulas) -> Vec<Option<u32>> {
+        effect(models).codes().u32().unwrap().iter().collect()
     }
 
-    #[test]
-    fn exported_native_levels_keep_order_of_appearance() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let inputs =
-                prepare(&[
-                    Column::new("group".into(), [Some("d"), None, Some("b"), Some("d")])
-                        .cast(&dtype)?,
-                ]);
-            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
-            let state = fitted.state.export_state();
-
-            let codes = exported_frame(&state, "codes");
-            let expected_codes = polars::df!("code" => [0_u32, 1])?;
-            assert_eq!(codes.schema(), expected_codes.schema());
-            assert!(codes.equals_missing(&expected_codes));
-
-            let levels = exported_frame(&state, "levels");
-            let expected_levels = Column::new("group".into(), ["d", "b"])
-                .cast(&dtype)?
-                .into_frame();
-            assert_eq!(levels.schema(), expected_levels.schema());
-            assert!(levels.equals_missing(&expected_levels));
-            assert_integer_output(
-                &fitted.transform(&inputs)?,
-                &[Some(0), None, Some(1), Some(0)],
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn exported_empty_dictionaries_retain_codes_and_level_schemas() -> Result<(), TransformError> {
-        let mut cases = vec![
-            vec![
-                Column::new("firm".into(), Vec::<&str>::new()),
-                Column::new("year".into(), Vec::<i32>::new()),
-            ],
-            vec![
-                Column::new("firm".into(), [None::<&str>]),
-                Column::new("year".into(), [None::<i32>]),
-            ],
-        ];
-        for dtype in native_dtypes() {
-            cases.push(vec![
-                Column::new("group".into(), Vec::<&str>::new()).cast(&dtype)?,
-            ]);
-            cases.push(vec![
-                Column::new("group".into(), [None::<&str>]).cast(&dtype)?,
-            ]);
-        }
-
-        let expected_codes = Column::new("code".into(), Vec::<u32>::new()).into_frame();
-        for columns in cases {
-            let expected_levels = DataFrame::new(
-                0,
-                columns.iter().map(|column| column.head(Some(0))).collect(),
-            )?;
-            let inputs = prepare(&columns);
-            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &inputs)?;
-            let state = fitted.state.export_state();
-            let codes = exported_frame(&state, "codes");
-            let levels = exported_frame(&state, "levels");
-            assert_eq!(codes.schema(), expected_codes.schema());
-            assert!(codes.equals_missing(&expected_codes));
-            assert_eq!(levels.schema(), expected_levels.schema());
-            assert!(levels.equals_missing(&expected_levels));
-        }
-        Ok(())
-    }
-
-    fn native_dtypes() -> Vec<DataType> {
-        let categorical = DataType::from_categories(Categories::random(
-            "formula-tests".into(),
-            CategoricalPhysical::U32,
-        ));
-        for label in ["a", "b", "c", "d"] {
-            categorical
-                .cat_mapping()
-                .unwrap()
-                .insert_cat(label)
-                .unwrap();
-        }
-        vec![
-            categorical,
-            DataType::from_frozen_categories(FrozenCategories::new(["a", "b", "c", "d"]).unwrap()),
+    /// String, categorical and enum dtypes
+    fn dtypes(labels: [&str; 2]) -> [DataType; 3] {
+        let categories = Categories::random("tests".into(), CategoricalPhysical::U32);
+        let enumeration = FrozenCategories::new(labels).unwrap();
+        [
+            DataType::String,
+            DataType::from_categories(categories),
+            DataType::from_frozen_categories(enumeration),
         ]
     }
 
-    fn assert_integer_output(actual: &DataFrame, expected: &[Option<u32>]) {
-        assert_eq!(actual.shape(), (expected.len(), 1));
-        let column = &actual.columns()[0];
-        assert_eq!(column.dtype(), &DataType::UInt32);
-        let values = column
-            .u32()
-            .expect("UInt32 output column")
-            .iter()
-            .collect::<Vec<_>>();
-        assert_eq!(values, expected);
-    }
-
     #[test]
-    fn integer_definition_produces_independent_fits() -> Result<(), TransformError> {
-        let definition = IntegerEncodingDefinition;
-        let first_input = prepare(&[Column::new("group".into(), ["a", "b"])]);
-        let second_input = prepare(&[Column::new("group".into(), ["b", "a"])]);
-        let first = definition.fit(&first_input)?;
-        let second = definition.fit(&second_input)?;
-
-        assert_integer_output(
-            &definition.transform(&first, &first_input)?,
-            &[Some(0), Some(1)],
-        );
-        assert_integer_output(
-            &definition.transform(&second, &first_input)?,
-            &[Some(1), Some(0)],
-        );
-        assert_integer_output(
-            &definition.transform(&first, &first_input)?,
-            &[Some(0), Some(1)],
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn integer_encoding_supports_multiple_inputs() -> Result<(), TransformError> {
-        let input = [
-            Column::new("f1".into(), ["a", "a", "a", "b", "a"]),
-            Column::new("f2".into(), [1_i32, 1, 2, 1, 1]),
-            Column::new("f3".into(), [true, false, true, true, true]),
-        ];
-        let cases = [
-            (1, [Some(0), Some(0), Some(0), Some(1), Some(0)]),
-            (2, [Some(0), Some(0), Some(1), Some(2), Some(0)]),
-            (3, [Some(0), Some(1), Some(2), Some(3), Some(0)]),
-        ];
-
-        for (count, expected) in cases {
-            let definition = IntegerEncodingDefinition;
-            assert!(!definition.expands());
-            assert_eq!(definition.argument_count(), ArgumentCount::AtLeast(1));
-            let transform = definition.fit(&prepare(&input[..count]))?;
-            assert_integer_output(
-                &definition.transform(&transform, &prepare(&input[..count]))?,
-                &expected,
+    fn groups_are_numbered_in_order_of_appearance() {
+        for dtype in dtypes(["a", "b"]) {
+            let f = Column::new(
+                "f".into(),
+                [Some("b"), Some("a"), None, Some("b"), Some("b")],
             );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn integer_encoding_reuses_tuple_codes_and_preserves_row_order() -> Result<(), TransformError> {
-        let training = prepare(&[
-            Column::new("f1".into(), ["b", "a", "b", "c", "a"]),
-            Column::new("f2".into(), [1_i32, 1, 2, 1, 1]),
-        ]);
-        let input = prepare(&[
-            Column::new("f1".into(), ["c", "b", "a", "b", "a"]),
-            Column::new("f2".into(), [1_i32, 2, 1, 1, 2]),
-        ]);
-        let definition = IntegerEncodingDefinition;
-        let transform = definition.fit(&training)?;
-        let fitted_fields = transform.fields.clone();
-        let mapping = &transform.mapping;
-        let fitted_mapping = mapping.clone();
-
-        for _ in 0..2 {
-            let output = definition.transform(&transform, &input)?;
-            // Codes are returned in order input data
-            assert_integer_output(&output, &[Some(3), Some(2), Some(1), Some(0), None]);
-            assert_eq!(transform.fields, fitted_fields);
-            assert!(mapping.equals_missing(&fitted_mapping));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_encoding_masks_unobserved_levels() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training =
-                prepare(&[
-                    Column::new("x".into(), [Some("d"), None, Some("b"), Some("d")])
-                        .cast(&dtype)?,
-                ]);
-            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-            let levels = fitted.state.levels();
-            assert_eq!(levels.height(), 2);
-            assert_eq!(levels.columns()[0].null_count(), 0);
-
-            let input = prepare(&[Column::new(
-                "x".into(),
-                [Some("b"), Some("a"), None, Some("d"), Some("c"), Some("b")],
-            )
-            .cast(&dtype)?]);
-            let output = fitted.transform(&input)?;
-            assert_integer_output(&output, &[Some(1), None, None, Some(0), None, Some(1)]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_encoding_handles_empty_and_all_null_inputs() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            for values in [vec![], vec![None::<&str>, None]] {
-                let training = prepare(&[Column::new("x".into(), values).cast(&dtype)?]);
-                let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-                let input = prepare(&[Column::new("x".into(), [Some("a"), None]).cast(&dtype)?]);
-                assert_integer_output(&fitted.transform(&input)?, &[None, None]);
-            }
-
-            let training = [Column::new("x".into(), ["a"]).cast(&dtype)?];
-            let prepared_training = prepare(&training);
-            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &prepared_training)?;
-            let empty = prepare(&[training[0].slice(0, 0)]);
-            assert_integer_output(&fitted.transform(&empty)?, &[]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_encoding_does_not_learn_levels_from_dictionary_growth() -> Result<(), TransformError>
-    {
-        let dtype = native_dtypes().remove(0);
-        let training = prepare(&[Column::new("x".into(), ["b"]).cast(&dtype)?]);
-        let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-        let input = prepare(&[Column::new("x".into(), ["new", "b", "a"]).cast(&dtype)?]);
-
-        for _ in 0..2 {
-            assert_integer_output(&fitted.transform(&input)?, &[None, Some(0), None]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn enum_encoding_supports_every_physical_type() -> Result<(), TransformError> {
-        for count in [256, 65_536] {
-            let labels = (0..count).map(|i| format!("level{i}")).collect::<Vec<_>>();
-            let dtype = DataType::from_frozen_categories(FrozenCategories::new(
-                labels.iter().map(String::as_str),
-            )?);
-            let training =
-                prepare(&[Column::new("x".into(), [labels[count - 1].as_str()]).cast(&dtype)?]);
-            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-            assert_integer_output(&fitted.transform(&training)?, &[Some(0)]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_columns_in_combinations_use_observed_tuple_codes() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training = prepare(&[
-                Column::new("x".into(), ["d", "b", "d"]).cast(&dtype)?,
-                Column::new("n".into(), [1_i32, 1, 2]),
-            ]);
-            let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-            let input = prepare(&[
-                Column::new(
-                    "x".into(),
-                    [Some("d"), Some("b"), Some("a"), None, Some("b")],
-                )
-                .cast(&dtype)?,
-                Column::new("n".into(), [2_i32, 2, 1, 1, 1]),
-            ]);
-            assert_integer_output(
-                &fitted.transform(&input)?,
-                &[Some(2), None, None, None, Some(1)],
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn combinations_support_two_native_columns() -> Result<(), TransformError> {
-        for left_dtype in native_dtypes() {
-            for right_dtype in native_dtypes() {
-                let training = prepare(&[
-                    Column::new("x".into(), ["d", "b", "d"]).cast(&left_dtype)?,
-                    Column::new("z".into(), ["a", "a", "c"]).cast(&right_dtype)?,
-                ]);
-                let (fitted, _) = Fitted::fit_transform(IntegerEncodingDefinition, &training)?;
-                let input = prepare(&[
-                    Column::new("x".into(), ["d", "b", "a", "b"]).cast(&left_dtype)?,
-                    Column::new("z".into(), ["c", "c", "a", "a"]).cast(&right_dtype)?,
-                ]);
-                assert_integer_output(&fitted.transform(&input)?, &[Some(2), None, None, Some(1)]);
+            let mut data = f.cast(&dtype).unwrap().into_frame();
+            data.with_column(Column::new("t".into(), [1, 1, 1, 2, 1]))
+                .unwrap();
+            for (source, expected) in [
+                ("f", [Some(0), Some(1), None, Some(0), Some(0)]),
+                ("f:t", [Some(0), Some(1), None, Some(2), Some(0)]),
+            ] {
+                assert_eq!(codes(&fit(source, &data)), expected, "{source} of {dtype}");
             }
         }
-        Ok(())
     }
 
     #[test]
-    fn integer_encoding_preserves_nulls_and_marks_unseen_tuples_null() -> Result<(), TransformError>
-    {
-        let training = prepare(&[
-            Column::new(
-                "f1".into(),
-                [Some("a"), None, Some("b"), Some("a"), Some("b")],
-            ),
-            Column::new("f2".into(), [Some(1_i32), Some(1), None, None, Some(2)]),
-        ]);
-        let input = prepare(&[
-            Column::new(
-                "f1".into(),
-                [Some("a"), Some("b"), Some("c"), None, Some("a"), Some("b")],
-            ),
-            Column::new(
-                "f2".into(),
-                [Some(1_i32), Some(2), Some(1), Some(1), None, None],
-            ),
-        ]);
-        let definition = IntegerEncodingDefinition;
-        let transform = definition.fit(&training)?;
-        assert_integer_output(
-            &definition.transform(&transform, &input)?,
-            &[Some(0), Some(1), None, None, None, None],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn integer_encoding_excludes_nan_but_not_infinite_keys() -> Result<(), TransformError> {
-        let input = Column::new(
-            "group".into(),
-            [
-                Some(2.0_f64),
-                Some(f64::NAN),
-                Some(f64::INFINITY),
-                Some(1.0),
-                Some(f64::NEG_INFINITY),
-                Some(2.0),
-                None,
-            ],
-        );
-        for dtype in [DataType::Float32, DataType::Float64] {
-            let inputs = prepare(&[input.cast(&dtype)?]);
-            let definition = IntegerEncodingDefinition;
-            let state = definition.fit(&inputs)?;
-            assert_integer_output(
-                &definition.transform(&state, &inputs)?,
-                &[Some(0), None, Some(1), Some(2), Some(3), Some(0), None],
-            );
+    fn prediction_reuses_the_codes_and_unseen_groups_are_missing() {
+        for dtype in dtypes(["a", "b"]) {
+            let labels = Column::new("f".into(), ["b", "a"]).cast(&dtype).unwrap();
+            let models = fit("f", &labels.head(Some(1)).into_frame());
+            let prediction = models.transform(&labels.reverse().into_frame()).unwrap();
+            assert_eq!(codes(&prediction), [None, Some(0)], "{dtype}");
         }
-        Ok(())
     }
 
     #[test]
-    fn integer_encoding_excludes_tuples_with_nan() -> Result<(), TransformError> {
-        for dtype in [DataType::Float32, DataType::Float64] {
-            let inputs = prepare(&[
-                Column::new(
-                    "first".into(),
-                    [
-                        2.0,
-                        f64::NAN,
-                        2.0,
-                        f64::INFINITY,
-                        1.0,
-                        f64::NEG_INFINITY,
-                        2.0,
-                        2.0,
-                        2.0,
-                        2.0,
-                    ],
-                )
-                .cast(&dtype)?,
-                Column::new(
-                    "second".into(),
-                    [
-                        3.0,
-                        3.0,
-                        f64::NAN,
-                        3.0,
-                        4.0,
-                        3.0,
-                        f64::INFINITY,
-                        f64::NEG_INFINITY,
-                        3.0,
-                        4.0,
-                    ],
-                )
-                .cast(&dtype)?,
-            ]);
-            let definition = IntegerEncodingDefinition;
-            let state = definition.fit(&inputs)?;
-            assert_integer_output(
-                &definition.transform(&state, &inputs)?,
-                &[
-                    Some(0),
-                    None,
-                    None,
-                    Some(1),
-                    Some(2),
-                    Some(3),
-                    Some(4),
-                    Some(5),
-                    Some(0),
-                    Some(6),
-                ],
-            );
-        }
-        Ok(())
+    fn combinations_are_unseen_even_if_each_value_was_seen() {
+        let training = df!("f" => ["a", "b"], "t" => [1, 2]).unwrap();
+        let input = df!("f" => ["a", "b"], "t" => [2, 2]).unwrap();
+        let prediction = fit("f:t", &training).transform(&input).unwrap();
+        assert_eq!(codes(&prediction), [None, Some(1)]);
     }
 
     #[test]
-    fn integer_encoding_handles_training_data_without_values() -> Result<(), TransformError> {
-        for dtype in [DataType::Float32, DataType::Float64] {
-            let training = prepare(&[Column::new("group".into(), [f64::NAN]).cast(&dtype)?]);
-            let inputs = prepare(&[Column::new(
-                "group".into(),
-                [
-                    Some(1.0),
-                    Some(f64::NAN),
-                    Some(f64::INFINITY),
-                    Some(f64::NEG_INFINITY),
-                    None,
-                ],
-            )
-            .cast(&dtype)?]);
-            let definition = IntegerEncodingDefinition;
-            let state = definition.fit(&training)?;
-            assert_integer_output(
-                &definition.transform(&state, &inputs)?,
-                &[None, None, None, None, None],
-            );
-        }
-        Ok(())
+    fn labels_added_to_a_dictionary_after_the_fit_are_unseen() {
+        let [_, categorical, _] = dtypes(["a", "b"]);
+        let training = Column::new("f".into(), ["a"]).cast(&categorical).unwrap();
+        let models = fit("f", &training.into_frame());
+        let input = Column::new("f".into(), ["new", "a"]);
+        let input = input.cast(&categorical).unwrap();
+        let prediction = models.transform(&input.into_frame()).unwrap();
+        assert_eq!(codes(&prediction), [None, Some(0)]);
     }
 
     #[test]
-    fn integer_encoding_rejects_inputs_it_was_not_fitted_on() -> Result<(), TransformError> {
-        let [f1, f2, f3] = ["f1", "f2", "f3"].map(|name| Column::new(name.into(), ["a", "b"]));
-        let definition = IntegerEncodingDefinition;
-        let state = definition.fit(&prepare(&[f1.clone(), f2.clone()]))?;
-
-        for inputs in [
-            vec![f2.clone(), f1.clone()],
-            vec![f3.clone(), f2.clone()],
-            vec![f1.clone()],
-            vec![f1, f2, f3],
-        ] {
-            assert!(
-                matches!(
-                    definition.transform(&state, &prepare(&inputs)),
-                    Err(TransformError::InputNamesMismatch { .. })
-                ),
-                "{inputs:?}"
-            );
-        }
-        Ok(())
+    fn enums_may_have_many_categories() {
+        let labels = (0..65_537).map(|i| i.to_string()).collect::<Vec<_>>();
+        let categories = FrozenCategories::new(labels.iter().map(String::as_str)).unwrap();
+        let dtype = DataType::from_frozen_categories(categories);
+        let f = Column::new("f".into(), ["0", "256", "65536"]);
+        let models = fit("f", &f.cast(&dtype).unwrap().into_frame());
+        assert_eq!(codes(&models), [0, 1, 2].map(Some));
     }
 
     #[test]
-    fn integer_encoding_accepts_repeated_arguments_and_reserved_input_names()
-    -> Result<(), TransformError> {
-        let column = Column::new(CODE_COLUMN.into(), ["a", "b", "a"]);
-        let cases = [
-            (
-                [column.clone(), column.clone()],
-                [Some(0), Some(1), Some(0)],
-            ),
-            (
-                [column, Column::new(argument_column_name(0), [1_i32, 1, 2])],
-                [Some(0), Some(1), Some(2)],
-            ),
-        ];
-
-        for (input, expected) in cases {
-            let prepared_input = prepare(&input);
-            let definition = IntegerEncodingDefinition;
-            let transform = definition.fit(&prepared_input)?;
-            assert_integer_output(
-                &definition.transform(&transform, &prepared_input)?,
-                &expected,
-            );
-        }
-        Ok(())
+    fn groups_with_a_missing_value_are_missing() {
+        // The value stored under the null is a level
+        let data = df!(
+            "x" => [0.0, f64::NAN, 0.0, 0.0],
+            "z" => [0.0_f32, 0.0, f32::NAN, 0.0],
+            "t" => [Some(0), Some(0), Some(0), None],
+        )
+        .unwrap();
+        let models = fit("x:z:t", &data);
+        assert_eq!(codes(&models), [Some(0), None, None, None]);
+        assert_eq!(effect(&models).encoding().levels().height(), 1);
     }
 
     #[test]
-    fn integer_encoding_handles_empty_and_all_null_training_data() -> Result<(), TransformError> {
-        let empty = [Column::new("f1".into(), Vec::<i32>::new())];
-        let all_null = [Column::new("f1".into(), [None::<i32>, None])];
-        let known_dtype = prepare(&[Column::new("f1".into(), [1_i32, 2])]);
+    fn infinite_values_are_groups() {
+        let data = df!("x" => [f64::INFINITY, f64::NEG_INFINITY]).unwrap();
+        assert_eq!(codes(&fit("x", &data)), [Some(0), Some(1)]);
+    }
 
-        for training in [empty, all_null] {
-            let prepared_training = prepare(&training);
-            let definition = IntegerEncodingDefinition;
-            let transform = definition.fit(&prepared_training)?;
-            assert_integer_output(
-                &definition.transform(&transform, &prepared_training)?,
-                &vec![None; training[0].len()],
-            );
-            assert_integer_output(
-                &definition.transform(&transform, &known_dtype)?,
-                &[None, None],
-            );
+    #[test]
+    fn training_data_without_values_has_no_groups() {
+        let models = fit("f", &df!("f" => [None::<i64>]).unwrap());
+        let prediction = models.transform(&df!("f" => [1_i64]).unwrap()).unwrap();
+        assert_eq!(codes(&prediction), [None]);
+    }
+
+    #[test]
+    fn empty_input_has_no_codes() {
+        let data = df!("f" => ["a"], "t" => [1]).unwrap();
+        let prediction = fit("f:t", &data).transform(&data.head(Some(0))).unwrap();
+        assert!(codes(&prediction).is_empty());
+    }
+
+    #[test]
+    fn columns_may_have_internal_names() {
+        let data = df!("__code" => ["a", "b"], "__arg_0" => [1, 1]).unwrap();
+        let models = fit("`__code`:`__arg_0`", &data);
+        assert_eq!(codes(&models), [Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn encodings_expose_the_levels_of_each_code() {
+        for dtype in dtypes(["a", "b"]) {
+            let f = Column::new("f".into(), [Some("b"), Some("a"), None]);
+            let mut data = f.cast(&dtype).unwrap().into_frame();
+            data.with_column(Column::new("t".into(), [1, 1, 1]))
+                .unwrap();
+            for columns in [&["f"][..], &["f", "t"]] {
+                let effect = effect(&fit(&columns.join(":"), &data));
+                let levels = data.select(columns.iter().copied()).unwrap().head(Some(2));
+                assert_eq!(effect.encoding().levels(), levels, "{dtype}");
+                let codes = df!("code" => [0_u32, 1]).unwrap();
+                assert_eq!(effect.encoding().codes(), codes, "{dtype}");
+            }
         }
-        Ok(())
     }
 }

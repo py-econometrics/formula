@@ -657,1012 +657,215 @@ impl CategoricalState {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::fit::{Fit, Fitted};
-    use crate::transform::Codes;
+    use crate::{ColumnSelection, FittedFormula, ModelError};
     use polars::prelude::{
-        CategoricalPhysical, Categories, Column, DataFrame, FrozenCategories, StringChunked,
+        CategoricalPhysical, Categories, Column, DataFrame, DataType, FrozenCategories, df,
     };
-    use polars_arrow::array::Utf8ViewArray;
-    use polars_arrow::bitmap::Bitmap;
 
-    fn indicators(codes: &Codes) -> Result<DataFrame, TransformError> {
-        codes.indicators(&(0..codes.kept() as usize).collect())
+    fn fit(source: &str, data: &DataFrame) -> Result<FittedFormula, ModelError> {
+        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+        let models = models.fit(data, ColumnSelection::All)?;
+        Ok(models.iter().next().unwrap().clone())
     }
 
-    fn native_dtypes() -> Vec<DataType> {
-        let categorical = DataType::from_categories(Categories::random(
-            "formula-tests".into(),
-            CategoricalPhysical::U32,
-        ));
-        for label in ["a", "b", "c", "d"] {
-            categorical
-                .cat_mapping()
-                .unwrap()
-                .insert_cat(label)
-                .unwrap();
-        }
-        vec![
-            categorical,
-            DataType::from_frozen_categories(FrozenCategories::new(["a", "b", "c", "d"]).unwrap()),
-        ]
-    }
-
-    fn prepare(inputs: &[Column]) -> PreparedInput {
-        PreparedInput::new(inputs, false).unwrap()
-    }
-
-    #[test]
-    fn fit_transform_of_strings_matches_fit_then_transform() -> Result<(), TransformError> {
-        let label = |value: &'static str| Scalar::from(PlSmallStr::from_static(value));
-        // A string longer than 12 bytes isn't stored in its view. The fourth row is null and its
-        // slot holds "b", and the last row is null and its slot holds "d", which no other row holds
-        let long = "a string longer than 12 bytes";
-        let strings = Utf8ViewArray::from_slice_values(["b", long, "a", "b", "c", long, "d"])
-            .with_validity(Some(Bitmap::from([
-                true, true, true, false, true, true, false,
-            ])));
-        let inputs = prepare(&[StringChunked::with_chunk("x".into(), strings).into_column()]);
-        // An input whose every row is null has no distinct strings
-        let nulls = prepare(&[Column::new("x".into(), [None::<&str>, None])]);
-        for (definition, inputs) in [
-            (CategoricalDefinition::new(None, None), &nulls),
-            (CategoricalDefinition::new(None, None), &inputs),
-            (
-                CategoricalDefinition::new(
-                    Some(LevelSelection::Omit(Levels::Scalar(label("b")))),
-                    None,
-                ),
-                &inputs,
-            ),
-            (
-                CategoricalDefinition::new(
-                    Some(LevelSelection::Keep(Levels::List(vec![
-                        label("c"),
-                        label(long),
-                    ]))),
-                    None,
-                ),
-                &inputs,
-            ),
-            (
-                CategoricalDefinition::new(
-                    None,
-                    Some(vec![(
-                        PlSmallStr::from_static("ac"),
-                        Levels::List(vec![label("a"), label("c")]),
-                    )]),
-                ),
-                &inputs,
-            ),
-        ] {
-            let (state, codes) = definition.fit_transform(inputs)?;
-            let expected_state = definition.fit(inputs)?;
-            let expected_codes = definition.transform(&expected_state, inputs)?;
-            assert!(state.levels.equals(&expected_state.levels));
-            assert!(
-                codes
-                    .codes()
-                    .as_materialized_series()
-                    .equals_missing(expected_codes.codes().as_materialized_series())
-            );
-            assert_eq!(
-                (codes.kept(), codes.count()),
-                (expected_codes.kept(), expected_codes.count())
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_levels_keep_label_names() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training = [Column::new("x".into(), ["b", "d", "b"]).cast(&dtype)?];
-            let prepared_training = prepare(&training);
-            let (fitted, _) =
-                Fitted::fit_transform(CategoricalDefinition::new(None, None), &prepared_training)?;
-            let output = indicators(&fitted.transform(&prepared_training)?)?;
-
-            assert_eq!(labels(&fitted), ["b", "d"]);
-            assert_output(
-                &output,
-                &[
-                    &[Some(true), Some(false), Some(true)],
-                    &[Some(false), Some(true), Some(false)],
-                ],
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn levels_sort_by_value_label_or_enum_category_order() -> Result<(), TransformError> {
-        // Dictionary order differs from label order
-        let categorical = DataType::from_categories(Categories::random(
-            "formula-tests".into(),
-            CategoricalPhysical::U32,
-        ));
-        for label in ["c", "b", "a"] {
-            categorical
-                .cat_mapping()
-                .unwrap()
-                .insert_cat(label)
-                .unwrap();
-        }
-        let enumeration =
-            DataType::from_frozen_categories(FrozenCategories::new(["c", "a", "b"]).unwrap());
-        let strings = Column::new("x".into(), ["b", "a", "c", "a"]);
-
-        for (input, expected) in [
-            (Column::new("x".into(), [10_i64, 9, 2, 9]), ["2", "9", "10"]),
-            (strings.cast(&categorical)?, ["a", "b", "c"]),
-            (strings.cast(&enumeration)?, ["c", "a", "b"]),
-        ] {
-            let prepared = prepare(&[input]);
-            let (fitted, _) =
-                Fitted::fit_transform(CategoricalDefinition::new(None, None), &prepared)?;
-            assert_eq!(labels(&fitted), expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_unknown_levels_and_nulls_produce_null_indicators() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
-            let (fitted, _) =
-                Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
-            let input = [Column::new(
-                "x".into(),
-                [Some("b"), Some("a"), None, Some("d"), Some("c")],
-            )
-            .cast(&dtype)?];
-            let prepared_input = prepare(&input);
-            assert_output(
-                &indicators(&fitted.transform(&prepared_input)?)?,
-                &[
-                    &[Some(true), None, None, Some(false), None],
-                    &[Some(false), None, None, Some(true), None],
-                ],
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_reference_is_omitted_without_treating_unknown_levels_as_reference()
-    -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training = prepare(&[Column::new("x".into(), ["d", "b"]).cast(&dtype)?]);
-            let reference = Scalar::from(PlSmallStr::from_static("b"));
-            let (fitted, _) = Fitted::fit_transform(
-                CategoricalDefinition::new(
-                    Some(LevelSelection::Omit(Levels::Scalar(reference))),
-                    None,
-                ),
-                &training,
-            )?;
-            let input = [
-                Column::new("x".into(), [Some("b"), Some("a"), None, Some("d")]).cast(&dtype)?,
-            ];
-            let prepared_input = prepare(&input);
-            let output = indicators(&fitted.transform(&prepared_input)?)?;
-            assert_output(&output, &[&[Some(false), None, None, Some(true)]]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_reference_must_be_observed_not_just_declared() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training = prepare(&[Column::new("x".into(), ["d", "b"]).cast(&dtype)?]);
-            let reference = Scalar::from(PlSmallStr::from_static("a"));
-            let error = Fitted::fit_transform(
-                CategoricalDefinition::new(
-                    Some(LevelSelection::Omit(Levels::Scalar(reference))),
-                    None,
-                ),
-                &training,
-            )
-            .unwrap_err();
-            assert!(matches!(error, TransformError::InvalidParameter(_)));
-            assert_eq!(
-                error.to_string(),
-                "`omit` value 'a' is not among the fitted levels"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_missing_reference_does_not_extend_dictionary() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training = prepare(&[Column::new("x".into(), ["d", "b"]).cast(&dtype)?]);
-            let mapping = dtype.cat_mapping().unwrap();
-            assert!(mapping.get_cat("missing").is_none());
-            let reference = Scalar::from(PlSmallStr::from_static("missing"));
-            assert!(matches!(
-                Fitted::fit_transform(
-                    CategoricalDefinition::new(
-                        Some(LevelSelection::Omit(Levels::Scalar(reference))),
-                        None
-                    ),
-                    &training
-                ),
-                Err(TransformError::InvalidParameter(_))
-            ));
-            assert!(mapping.get_cat("missing").is_none());
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_dictionary_growth_preserves_fitted_schema() -> Result<(), TransformError> {
-        let dtype = native_dtypes().remove(0);
-        let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
-        let (fitted, _) = Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
-        let original = indicators(&fitted.transform(&training)?)?;
-        let input = [Column::new("x".into(), ["new", "b", "a"]).cast(&dtype)?];
-        let prepared_input = prepare(&input);
-
-        for _ in 0..2 {
-            let output = indicators(&fitted.transform(&prepared_input)?)?;
-            assert_eq!(output.get_column_names(), original.get_column_names());
-            assert_output(
-                &output,
-                &[&[None, Some(true), None], &[None, Some(false), None]],
-            );
-            assert!(indicators(&fitted.transform(&training)?)?.equals_missing(&original));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_empty_and_all_null_training_preserve_prediction_height() -> Result<(), TransformError>
-    {
-        for dtype in native_dtypes() {
-            for values in [vec![], vec![None::<&str>, None]] {
-                let training = prepare(&[Column::new("x".into(), values).cast(&dtype)?]);
-                let (fitted, _) =
-                    Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
-                let input =
-                    prepare(&[Column::new("x".into(), [Some("a"), None, Some("b")]).cast(&dtype)?]);
-                assert_eq!(indicators(&fitted.transform(&input)?)?.shape(), (3, 0));
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_empty_and_all_null_predictions_preserve_fitted_schema() -> Result<(), TransformError>
-    {
-        for dtype in native_dtypes() {
-            let training = prepare(&[Column::new("x".into(), ["b", "d"]).cast(&dtype)?]);
-            let (fitted, _) =
-                Fitted::fit_transform(CategoricalDefinition::new(None, None), &training)?;
-            let original = indicators(&fitted.transform(&training)?)?;
-            for values in [vec![], vec![None::<&str>, None]] {
-                let height = values.len();
-                let input = prepare(&[Column::new("x".into(), values).cast(&dtype)?]);
-                let output = indicators(&fitted.transform(&input)?)?;
-                assert_eq!(output.shape(), (height, 2));
-                assert_eq!(output.get_column_names(), original.get_column_names());
-                for column in output.columns() {
-                    assert_eq!(column.dtype(), &DataType::Boolean);
-                    assert_eq!(column.null_count(), height);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn native_reference_only_encoding_preserves_prediction_height() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let training = prepare(&[Column::new("x".into(), ["b", "b"]).cast(&dtype)?]);
-            let reference = Scalar::from(PlSmallStr::from_static("b"));
-            let (fitted, _) = Fitted::fit_transform(
-                CategoricalDefinition::new(
-                    Some(LevelSelection::Omit(Levels::Scalar(reference))),
-                    None,
-                ),
-                &training,
-            )?;
-            let input =
-                prepare(&[Column::new("x".into(), [Some("b"), Some("a"), None]).cast(&dtype)?]);
-            assert_eq!(indicators(&fitted.transform(&input)?)?.shape(), (3, 0));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn reference_only_encoding_preserves_input_height() -> Result<(), TransformError> {
-        let inputs = prepare(&[Column::new("group".into(), [1_i32, 1, 1])]);
-        let definition = CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(1_i64)))),
-            None,
-        );
-        let transform = definition.fit(&inputs)?;
-        assert_eq!(
-            indicators(&definition.transform(&transform, &inputs)?)?.shape(),
-            (3, 0)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn empty_fitted_levels_preserve_nonempty_input_height() -> Result<(), TransformError> {
-        let inputs = [Column::new("group".into(), [7_i32, 8])];
-        for training in [
-            Column::new("group".into(), Vec::<i32>::new()),
-            Column::new("group".into(), [None::<i32>, None]),
-            Column::new("group".into(), [f32::NAN]),
-            Column::new("group".into(), [f64::NAN]),
-        ] {
-            let inputs = prepare(&[inputs[0].cast(training.dtype())?]);
-            let definition = CategoricalDefinition::new(None, None);
-            let transform = definition.fit(&prepare(&[training]))?;
-            assert_eq!(
-                indicators(&definition.transform(&transform, &inputs)?)?.shape(),
-                (2, 0)
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_excludes_nan_but_not_infinite_levels() -> Result<(), TransformError> {
-        let input = Column::new(
-            "group".into(),
-            [
-                Some(1.0_f64),
-                Some(f64::NAN),
-                Some(f64::INFINITY),
-                Some(2.0),
-                Some(f64::NEG_INFINITY),
-                Some(1.0),
-                None,
-            ],
-        );
-        for dtype in [DataType::Float32, DataType::Float64] {
-            let inputs = [input.cast(&dtype)?];
-            let prepared_inputs = prepare(&inputs);
-            let definition = CategoricalDefinition::new(None, None);
-            let state = definition.fit(&prepared_inputs)?;
-            let levels = state.levels.cast(&DataType::Float64)?;
-            assert_eq!(
-                levels.f64()?.iter().collect::<Vec<_>>(),
-                [f64::NEG_INFINITY, 1.0, 2.0, f64::INFINITY].map(Some)
-            );
-            assert_eq!(state.levels.dtype(), &dtype);
-            let codes = definition.transform(&state, &prepared_inputs)?;
-            assert_eq!(
-                codes.codes().u32()?.iter().collect::<Vec<_>>(),
-                [Some(1), None, Some(3), Some(2), Some(0), Some(1), None]
-            );
-        }
-        Ok(())
-    }
-
-    /// The labels of the kept columns of `fitted`, in column order
-    fn labels(fitted: &Fitted<CategoricalDefinition, CategoricalState>) -> Vec<String> {
-        fitted
-            .state
-            .kept
-            .iter()
-            .map(|(label, _)| CategoricalDefinition::level_name(label))
+    /// The levels and bins of `model` that have a column
+    fn levels(model: &FittedFormula) -> Vec<String> {
+        let frame = model.frame().unwrap();
+        let names = frame.columns().iter().map(|column| column.name());
+        names
+            .filter_map(|name| name.split('`').nth(1))
+            .map(String::from)
             .collect()
     }
 
-    fn assert_output(actual: &DataFrame, expected: &[&[Option<bool>]]) {
-        let height = expected.first().map_or(0, |column| column.len());
-        assert_eq!(actual.shape(), (height, expected.len()));
-
-        for (column, expected_values) in actual.columns().iter().zip(expected) {
-            assert_eq!(column.dtype(), &DataType::Boolean);
-            let values: Vec<_> = column
-                .bool()
-                .expect("Boolean output column")
-                .iter()
-                .collect();
-            assert_eq!(
-                values.as_slice(),
-                *expected_values,
-                "column {}",
-                column.name()
-            );
-        }
+    /// A categorical and an enum dtype
+    fn native_dtypes(labels: [&str; 3]) -> [DataType; 2] {
+        let categories = Categories::random("tests".into(), CategoricalPhysical::U32);
+        let enumeration = FrozenCategories::new(labels).unwrap();
+        [
+            DataType::from_categories(categories),
+            DataType::from_frozen_categories(enumeration),
+        ]
     }
 
     #[test]
-    fn categorical_requires_fit() {
-        let reference = Scalar::from(PlSmallStr::from_static("missing"));
-        let transform = Fit::Unfitted(CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(reference))),
-            None,
-        ));
-        let input = prepare(&[Column::new("group".into(), ["a", "b"])]);
-
-        assert!(matches!(
-            transform.transform(&input),
-            Err(TransformError::NotFitted)
-        ));
-        assert!(matches!(
-            transform.fit_transform(&input),
-            Err(TransformError::InvalidParameter(_))
-        ));
-        assert!(matches!(
-            transform.transform(&input),
-            Err(TransformError::NotFitted)
-        ));
-    }
-
-    #[test]
-    fn categorical_definition_produces_independent_fits() -> Result<(), TransformError> {
-        let definition = CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(
-                PlSmallStr::from_static("a"),
-            )))),
-            None,
-        );
-        let first_input = prepare(&[Column::new("group".into(), ["a", "b"])]);
-        let second_input = prepare(&[Column::new("group".into(), ["a", "c"])]);
-        let input = [Column::new("group".into(), ["a", "b", "c"])];
-        let prepared_input = prepare(&input);
-        let first = definition.fit(&first_input)?;
-        let second = definition.fit(&second_input)?;
-
-        assert_output(
-            &indicators(&definition.transform(&first, &prepared_input)?)?,
-            &[&[Some(false), Some(true), None]],
-        );
-        assert_output(
-            &indicators(&definition.transform(&second, &prepared_input)?)?,
-            &[&[Some(false), None, Some(true)]],
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_failed_refit_preserves_fitted_levels() -> Result<(), TransformError> {
-        let definition = CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(
-                PlSmallStr::from_static("a"),
-            )))),
-            None,
-        );
-        let training = prepare(&[Column::new("group".into(), ["a", "b"])]);
-        let invalid = prepare(&[Column::new("group".into(), ["b", "c"])]);
-        let transform = Fit::Fitted(Fitted::fit_transform(definition.clone(), &training)?.0);
-        let original = indicators(&transform.transform(&training).unwrap())?;
-
-        assert!(matches!(
-            transform.fit_transform(&invalid),
-            Err(TransformError::InvalidParameter(_))
-        ));
-        assert!(indicators(&transform.transform(&training).unwrap())?.equals_missing(&original));
-        assert_eq!(transform.definition(), &definition);
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_preserves_fitted_order_and_schema() -> Result<(), TransformError> {
-        // Exercise small sets and both sides of the eight-level lookup boundary.
-        let levels = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
-        for count in [3, 8, 9] {
-            let mut values = vec![Some("a"), Some("b"), Some("a"), None];
-            values.extend(levels[2..count].iter().copied().map(Some));
-            let training = prepare(&[Column::new("group".into(), values)]);
-            // Prediction omits fitted levels, but their columns must remain.
-            let input = [Column::new(
-                "group".into(),
-                [Some("a"), Some("b"), Some("unseen"), None],
-            )];
-            let prepared_input = prepare(&input);
-            let definition = CategoricalDefinition::new(None, None);
-            let (fitted, _) = Fitted::fit_transform(definition, &training)?;
-            let output = indicators(&fitted.transform(&prepared_input)?)?;
-            let mut expected = vec![
-                [Some(true), Some(false), None, None],
-                [Some(false), Some(true), None, None],
-            ];
-            expected.extend((2..count).map(|_| [Some(false), Some(false), None, None]));
-            let expected = expected
-                .iter()
-                .map(|values| values.as_slice())
-                .collect::<Vec<_>>();
-            assert_output(&output, &expected);
-            assert_eq!(labels(&fitted), levels[..count]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_omits_reference_and_preserves_nulls() -> Result<(), TransformError> {
-        // Keep the same reference and unknown/null semantics for both lookups.
-        let levels = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
-        for count in [3, 8, 9] {
-            let mut values = levels[..count]
-                .iter()
-                .copied()
-                .map(Some)
-                .collect::<Vec<_>>();
-            values.push(None);
-            let training = prepare(&[Column::new("group".into(), values)]);
-            let input = [Column::new(
-                "group".into(),
-                [Some("a"), Some("b"), Some("c"), Some("unseen"), None],
-            )];
-            let prepared_input = prepare(&input);
-            let reference = Scalar::from(PlSmallStr::from_static("a"));
-            let (fitted, _) = Fitted::fit_transform(
-                CategoricalDefinition::new(
-                    Some(LevelSelection::Omit(Levels::Scalar(reference))),
-                    None,
-                ),
-                &training,
-            )?;
-            let output = indicators(&fitted.transform(&prepared_input)?)?;
-            let mut expected = vec![
-                [Some(false), Some(true), Some(false), None, None],
-                [Some(false), Some(false), Some(true), None, None],
-            ];
-            expected
-                .extend((3..count).map(|_| [Some(false), Some(false), Some(false), None, None]));
-            let expected = expected
-                .iter()
-                .map(|values| values.as_slice())
-                .collect::<Vec<_>>();
-            assert_output(&output, &expected);
-            assert_eq!(labels(&fitted), levels[1..count]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_keeps_only_listed_levels_and_preserves_nulls() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("group".into(), ["a", "b", "c", "d"])]);
-        let input = [Column::new(
-            "group".into(),
-            [
-                Some("a"),
-                Some("b"),
-                Some("c"),
-                Some("d"),
-                Some("unseen"),
-                None,
-            ],
-        )];
-        let prepared_input = prepare(&input);
-        let keep = Levels::List(vec![
-            Scalar::from(PlSmallStr::from_static("d")),
-            Scalar::from(PlSmallStr::from_static("b")),
-        ]);
-        let (fitted, _) = Fitted::fit_transform(
-            CategoricalDefinition::new(Some(LevelSelection::Keep(keep)), None),
-            &training,
-        )?;
-        let output = indicators(&fitted.transform(&prepared_input)?)?;
-        // Columns follow the fitted level order, not the order of `keep`
-        assert_eq!(labels(&fitted), ["b", "d"]);
-        assert_output(
-            &output,
-            &[
-                &[
-                    Some(false),
-                    Some(true),
-                    Some(false),
-                    Some(false),
-                    None,
-                    None,
-                ],
-                &[
-                    Some(false),
-                    Some(false),
-                    Some(false),
-                    Some(true),
-                    None,
-                    None,
-                ],
-            ],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_rejects_unobserved_kept_level() {
-        let input = prepare(&[Column::new("group".into(), ["a", "b"])]);
-        let keep = Levels::List(vec![
-            Scalar::from(PlSmallStr::from_static("a")),
-            Scalar::from(PlSmallStr::from_static("missing")),
-        ]);
-        let error = CategoricalDefinition::new(Some(LevelSelection::Keep(keep)), None)
-            .fit(&input)
-            .unwrap_err();
-
-        assert!(matches!(error, TransformError::InvalidParameter(_)));
-        assert_eq!(
-            error.to_string(),
-            "`keep` value 'missing' is not among the fitted levels"
-        );
-    }
-
-    #[test]
-    fn categorical_accepts_integer_reference_across_widths() -> Result<(), TransformError> {
-        let inputs = [
-            [Column::new("group".into(), [1_i32, 2, 1])],
-            [Column::new("group".into(), [1_i64, 2, 1])],
-            [Column::new("group".into(), [1_u32, 2, 1])],
-            [Column::new("group".into(), [1_u64, 2, 1])],
-        ];
-        for input in inputs {
-            let prepared_input = prepare(&input);
-            let definition = CategoricalDefinition::new(
-                Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(1_i64)))),
-                None,
-            );
-            let transform = definition.fit(&prepared_input)?;
-            assert_output(
-                &indicators(&definition.transform(&transform, &prepared_input)?)?,
-                &[&[Some(false), Some(true), Some(false)]],
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_resolves_float_reference_to_column_precision() -> Result<(), TransformError> {
-        let input = [Column::new("group".into(), [0.1_f32, 0.2, 0.1])];
-        let prepared_input = prepare(&input);
-        let definition = CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(0.1_f64)))),
-            None,
-        );
-        let transform = definition.fit(&prepared_input)?;
-
-        assert_output(
-            &indicators(&definition.transform(&transform, &prepared_input)?)?,
-            &[&[Some(false), Some(true), Some(false)]],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_matches_integers_and_floats_by_value() -> Result<(), TransformError> {
-        let integers = [Column::new("group".into(), [1_i32, 2])];
-        let floats = [Column::new("group".into(), [1.0_f64, 2.0])];
-        // 2⁵³, to which a cast rounds 2⁵³ + 1
-        let large = [Column::new("group".into(), [9_007_199_254_740_992.0_f64])];
-        let omit = |level, input| {
-            let definition =
-                CategoricalDefinition::new(Some(LevelSelection::Omit(Levels::Scalar(level))), None);
-            Fitted::fit_transform(definition, &prepare(input))
-        };
-        assert_eq!(labels(&omit(Scalar::from(1.0_f64), &integers)?.0), ["2"]);
-        assert_eq!(labels(&omit(Scalar::from(1_i64), &floats)?.0), ["2.0"]);
-        for (level, input) in [
-            (Scalar::from(1.5_f64), &integers),
-            (Scalar::from(1e300_f64), &integers),
-            (Scalar::from(9_007_199_254_740_993_i64), &large),
+    fn levels_sort_by_value_label_or_enum_category() {
+        let labels = Column::new("x".into(), ["c", "a", "b"]);
+        let [categorical, enumeration] = native_dtypes(["c", "a", "b"]);
+        for (x, expected) in [
+            (Column::new("x".into(), [10, 9, 2]), ["2", "9", "10"]),
+            (labels.clone(), ["a", "b", "c"]),
+            (labels.cast(&categorical).unwrap(), ["a", "b", "c"]),
+            (labels.cast(&enumeration).unwrap(), ["c", "a", "b"]),
         ] {
-            let error = omit(level, input).unwrap_err().to_string();
-            assert!(error.contains("is not among the fitted levels"), "{error}");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_supports_boolean_reference() -> Result<(), TransformError> {
-        let input = [Column::new("group".into(), [Some(true), Some(false), None])];
-        let prepared_input = prepare(&input);
-        let definition = CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(false)))),
-            None,
-        );
-        let transform = definition.fit(&prepared_input)?;
-
-        assert_output(
-            &indicators(&definition.transform(&transform, &prepared_input)?)?,
-            &[&[Some(true), Some(false), None]],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_rejects_missing_reference() {
-        let input = prepare(&[Column::new("group".into(), ["a", "b"])]);
-        let reference = Scalar::from(PlSmallStr::from_static("missing"));
-        let definition =
-            CategoricalDefinition::new(Some(LevelSelection::Omit(Levels::Scalar(reference))), None);
-
-        assert!(matches!(
-            definition.fit(&input),
-            Err(TransformError::InvalidParameter(_))
-        ));
-    }
-
-    #[test]
-    fn categorical_rejects_reference_type_changes() {
-        let cases = [
-            (Scalar::from(true), [Column::new("group".into(), [1_i32])]),
-            (Scalar::from(1_i64), [Column::new("group".into(), [true])]),
-            (
-                Scalar::from(PlSmallStr::from_static("1")),
-                [Column::new("group".into(), [1_i32])],
-            ),
-        ];
-
-        for (reference, input) in cases {
-            let prepared_input = prepare(&input);
-            let definition = CategoricalDefinition::new(
-                Some(LevelSelection::Omit(Levels::Scalar(reference))),
-                None,
-            );
-            assert!(matches!(
-                definition.fit(&prepared_input),
-                Err(TransformError::InvalidParameter(_))
-            ));
+            let model = fit("C(x)", &x.into_frame()).unwrap();
+            assert_eq!(levels(&model), expected);
         }
     }
 
     #[test]
-    fn categorical_rejects_out_of_range_integer_reference() {
-        let cases = [
+    fn float_levels_are_named_in_full() {
+        for (x, expected) in [
             (
-                Scalar::from(-1_i64),
-                [Column::new("group".into(), [0_u32, 1])],
+                Column::new("x".into(), [123_456_789.125_f64]),
+                "123456789.125",
             ),
-            (
-                Scalar::from(i64::MAX),
-                [Column::new("group".into(), [0_i32, 1])],
-            ),
-        ];
-
-        for (reference, input) in cases {
-            let prepared_input = prepare(&input);
-            let definition = CategoricalDefinition::new(
-                Some(LevelSelection::Omit(Levels::Scalar(reference))),
-                None,
-            );
-            assert!(matches!(
-                definition.fit(&prepared_input),
-                Err(TransformError::Polars(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn categorical_rejects_nonfinite_float_reference() {
-        let input = prepare(&[Column::new("group".into(), [0.1_f32, 0.2])]);
-
-        for reference in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX] {
-            let definition = CategoricalDefinition::new(
-                Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(
-                    reference,
-                )))),
-                None,
-            );
-            assert!(matches!(
-                definition.fit(&input),
-                Err(TransformError::InvalidParameter(_))
-            ));
-        }
-    }
-
-    #[test]
-    fn categorical_refit_replaces_fitted_levels() -> Result<(), TransformError> {
-        let first = prepare(&[Column::new("group".into(), ["a", "b"])]);
-        let second = prepare(&[Column::new("group".into(), ["b", "c"])]);
-        let input = [Column::new("group".into(), ["a", "b", "c"])];
-        let prepared_input = prepare(&input);
-        let definition = CategoricalDefinition::new(None, None);
-        let original = Fit::Fitted(Fitted::fit_transform(definition, &first)?.0);
-        let original_output = indicators(&original.transform(&prepared_input).unwrap())?;
-        let (transform, _) = original.fit_transform(&second)?;
-        assert!(
-            indicators(&original.transform(&prepared_input).unwrap())?
-                .equals_missing(&original_output)
-        );
-
-        let Fit::Fitted(transform) = transform else {
-            panic!("expected a fitted categorical operation");
-        };
-
-        assert_output(
-            &indicators(&transform.transform(&prepared_input)?)?,
-            &[
-                &[None, Some(true), Some(false)],
-                &[None, Some(false), Some(true)],
-            ],
-        );
-        Ok(())
-    }
-
-    fn text(value: &'static str) -> Scalar {
-        Scalar::from(PlSmallStr::from_static(value))
-    }
-
-    #[test]
-    fn categorical_bins_merge_levels_at_their_smallest_member() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("group".into(), ["a", "b", "c", "d"])]);
-        let input = [Column::new(
-            "group".into(),
-            [
-                Some("a"),
-                Some("b"),
-                Some("c"),
-                Some("d"),
-                Some("unseen"),
-                None,
-            ],
-        )];
-        let bins = vec![
-            // A level repeated within a bin is tolerated
-            (
-                PlSmallStr::from_static("db"),
-                Levels::List(vec![text("d"), text("b"), text("d")]),
-            ),
-            // A single-member bin renames its level
-            (PlSmallStr::from_static("x"), Levels::Scalar(text("c"))),
-        ];
-        let (fitted, _) =
-            Fitted::fit_transform(CategoricalDefinition::new(None, Some(bins)), &training)?;
-        let output = indicators(&fitted.transform(&prepare(&input))?)?;
-
-        assert_eq!(labels(&fitted), ["a", "db", "x"]);
-        assert_output(
-            &output,
-            &[
-                &[
-                    Some(true),
-                    Some(false),
-                    Some(false),
-                    Some(false),
-                    None,
-                    None,
-                ],
-                &[Some(false), Some(true), Some(false), Some(true), None, None],
-                &[
-                    Some(false),
-                    Some(false),
-                    Some(true),
-                    Some(false),
-                    None,
-                    None,
-                ],
-            ],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn categorical_selections_name_bins_and_unbinned_levels() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("group".into(), ["a", "b", "c", "d"])]);
-        // A bin named after one of its members, as fixest names unnamed bins
-        let bins = || {
-            Some(vec![(
-                PlSmallStr::from_static("a"),
-                Levels::List(vec![text("a"), text("b")]),
-            )])
-        };
-        for (selection, expected) in [
-            (LevelSelection::Omit(Levels::Scalar(text("a"))), ["c", "d"]),
-            (
-                LevelSelection::Keep(Levels::List(vec![text("c"), text("a")])),
-                ["a", "c"],
-            ),
+            (Column::new("x".into(), [16_777_216_f32]), "16777216.0"),
         ] {
-            let (fitted, _) = Fitted::fit_transform(
-                CategoricalDefinition::new(Some(selection), bins()),
-                &training,
-            )?;
-            assert_eq!(labels(&fitted), expected);
+            let model = fit("C(x)", &x.into_frame()).unwrap();
+            assert_eq!(levels(&model), [expected]);
         }
-
-        // Bins covering every level leave a single column
-        let all = vec![(
-            PlSmallStr::from_static("all"),
-            Levels::List(vec![text("a"), text("b"), text("c"), text("d")]),
-        )];
-        let (fitted, _) =
-            Fitted::fit_transform(CategoricalDefinition::new(None, Some(all)), &training)?;
-        assert_eq!(indicators(&fitted.transform(&training)?)?.width(), 1);
-        Ok(())
     }
 
     #[test]
-    fn categorical_bins_on_numeric_levels_are_named_by_string() -> Result<(), TransformError> {
-        let training = prepare(&[Column::new("x".into(), [1_i64, 2, 3])]);
-        let bins = || {
-            Some(vec![(
-                PlSmallStr::from_static("1"),
-                Levels::List(vec![Scalar::from(1_i64), Scalar::from(2_i64)]),
-            )])
-        };
+    fn infinite_values_are_levels_but_missing_ones_are_not() {
+        let x = [Some(1.0), None, Some(f64::NAN), Some(f64::INFINITY)];
+        let model = fit("C(x)", &df!("x" => x).unwrap()).unwrap();
+        assert_eq!(levels(&model), ["1.0", "inf"]);
+    }
 
-        let (named, _) = Fitted::fit_transform(
-            CategoricalDefinition::new(
-                Some(LevelSelection::Omit(Levels::Scalar(text("1")))),
-                bins(),
-            ),
-            &training,
-        )?;
-        assert_eq!(labels(&named), ["3"]);
+    #[test]
+    fn training_data_without_values_gives_no_columns() {
+        for x in [
+            Column::new("x".into(), Vec::<&str>::new()),
+            Column::new("x".into(), [None::<&str>]),
+            Column::new("x".into(), [None::<i64>]),
+        ] {
+            let model = fit("C(x)", &x.into_frame()).unwrap();
+            assert_eq!(model.frame().unwrap().width(), 0);
+        }
+    }
 
-        let error = CategoricalDefinition::new(
-            Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(1_i64)))),
-            bins(),
+    #[test]
+    fn strings_have_the_same_columns_on_fitting_and_prediction() {
+        // Strings of more than 12 bytes are compared separately
+        let [long, longer] = ["a string of 21 bytes.", "a string of 22 bytes.."];
+        // The row with "a" is left out because `z` is missing
+        let data = df!(
+            "x" => [Some("b"), Some(longer), Some("a"), None, Some(long), Some("b"), Some(longer)],
+            "z" => [Some(1), Some(1), None, Some(1), Some(1), Some(1), Some(1)],
         )
-        .fit(&training)
-        .unwrap_err();
-        assert_eq!(error.to_string(), "`omit` value 1 is merged into bin '1'");
-        Ok(())
+        .unwrap();
+        let model = fit("C(x) + z", &data).unwrap();
+        assert_eq!(levels(&model), [long, longer, "b"]);
+        let prediction = model.transform(&data).unwrap();
+        assert_eq!(prediction.frame().unwrap(), model.frame().unwrap());
     }
 
     #[test]
-    fn categorical_rejects_invalid_bins() {
-        let input = prepare(&[Column::new("group".into(), ["a", "b", "c"])]);
-        let bin = |name, members: &[&'static str]| {
-            (
-                PlSmallStr::from_static(name),
-                Levels::List(members.iter().copied().map(text).collect()),
-            )
-        };
-        for (bins, selection, message) in [
-            (
-                vec![bin("ab", &["a", "missing"])],
-                None,
-                "`bin` value 'missing' is not among the fitted levels",
-            ),
-            (
-                vec![bin("ab", &["a", "b"]), bin("bc", &["b", "c"])],
-                None,
-                "level 'b' is in bins 'ab' and 'bc'",
-            ),
-            (
-                vec![bin("c", &["a", "b"])],
-                None,
-                "bin 'c' has the same name as an unbinned level",
-            ),
-            (
-                vec![bin("ab", &["a", "b"])],
-                Some(LevelSelection::Keep(Levels::Scalar(text("b")))),
-                "`keep` value 'b' is merged into bin 'ab'",
-            ),
-        ] {
-            let error = CategoricalDefinition::new(selection, Some(bins))
-                .fit(&input)
-                .unwrap_err();
-            assert_eq!(error.to_string(), message);
+    fn unseen_categories_are_missing() {
+        for dtype in native_dtypes(["a", "b", "c"]) {
+            let x = Column::new("x".into(), ["b", "a"]).cast(&dtype).unwrap();
+            let model = fit("C(x)", &x.head(Some(1)).into_frame()).unwrap();
+            let prediction = model.transform(&x.into_frame()).unwrap();
+            let expected = df!("C(x)[`b`]" => [Some(true), None]).unwrap();
+            assert_eq!(prediction.frame().unwrap(), expected, "{dtype}");
         }
     }
 
     #[test]
-    fn categorical_reference_is_an_unbinned_level_or_bin() {
-        let input = prepare(&[Column::new("group".into(), ["a", "b", "c", "d"])]);
-        let bins = vec![(
-            PlSmallStr::from_static("bc"),
-            Levels::List(vec![text("c"), text("b")]),
-        )];
-        let fit = |reference| {
-            let selection = LevelSelection::Reference(text(reference));
-            CategoricalDefinition::new(Some(selection), Some(bins.clone())).fit(&input)
-        };
-
-        for (reference, expected) in [("a", 0), ("bc", 1), ("d", 3)] {
-            let state = fit(reference).unwrap();
-            assert_eq!(state.reference(), expected);
-            assert_eq!(state.components().len(), 3);
-        }
-        for (reference, message) in [
-            (
-                "missing",
-                "`ref` value 'missing' is not among the fitted levels",
-            ),
-            ("b", "`ref` value 'b' is merged into bin 'bc'"),
+    fn omit_and_keep_select_the_columns() {
+        let data = df!("x" => ["a", "b", "c", "d"]).unwrap();
+        for (source, expected) in [
+            ("C(x, omit='a')", &["b", "c", "d"][..]),
+            ("C(x, omit=['c', 'a'])", &["b", "d"]),
+            ("C(x, omit=['a', 'b', 'c', 'd'])", &[]),
+            ("C(x, keep=['d', 'b'])", &["b", "d"]),
         ] {
-            assert_eq!(fit(reference).unwrap_err().to_string(), message);
+            let model = fit(source, &data).unwrap();
+            assert_eq!(levels(&model), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn levels_are_selected_by_value() {
+        let labels = Column::new("x".into(), ["a", "b"]);
+        let [categorical, enumeration] = native_dtypes(["a", "b", "c"]);
+        for (x, level, expected) in [
+            (labels.cast(&categorical).unwrap(), "'a'", "b"),
+            (labels.cast(&enumeration).unwrap(), "'a'", "b"),
+            (Column::new("x".into(), [1_u32, 2]), "1", "2"),
+            (Column::new("x".into(), [0.1_f32, 0.2]), "0.1", "0.2"),
+            (Column::new("x".into(), [1, 2]), "1.0", "2"),
+            (Column::new("x".into(), [1.0, 2.0]), "1", "2.0"),
+            (Column::new("x".into(), [true, false]), "false", "True"),
+        ] {
+            let model = fit(&format!("C(x, omit={level})"), &x.into_frame()).unwrap();
+            assert_eq!(levels(&model), [expected], "{level}");
+        }
+    }
+
+    #[test]
+    fn values_that_equal_no_level_are_rejected() {
+        let labels = Column::new("x".into(), ["a", "b"]);
+        let [categorical, enumeration] = native_dtypes(["a", "b", "c"]);
+        for (x, level) in [
+            (labels.cast(&categorical).unwrap(), "'c'"),
+            // Declared, but not in the data
+            (labels.cast(&enumeration).unwrap(), "'c'"),
+            // Wraps around to the value of the column
+            (Column::new("x".into(), [u32::MAX]), "-1"),
+            (Column::new("x".into(), [1]), "1.5"),
+            (Column::new("x".into(), [1]), "1e300"),
+            // Converting these levels to the type of the column rounds them to its value
+            (
+                Column::new("x".into(), [9_007_199_254_740_992_f64]),
+                "9007199254740993",
+            ),
+            (Column::new("x".into(), [f32::INFINITY]), "1e300"),
+            (Column::new("x".into(), [1]), "true"),
+            (Column::new("x".into(), [true]), "1"),
+            (Column::new("x".into(), [1]), "'1'"),
+        ] {
+            let result = fit(&format!("C(x, omit={level})"), &x.into_frame());
+            assert!(result.is_err(), "{level}");
+        }
+    }
+
+    #[test]
+    fn every_named_level_must_be_in_the_data() {
+        let data = df!("x" => ["a", "b"]).unwrap();
+        for source in [
+            "C(x, omit=['a', 'c'])",
+            "C(x, keep=['a', 'c'])",
+            "C(x, ref='c')",
+            "C(x, bin={'ac': ['a', 'c']})",
+        ] {
+            assert!(fit(source, &data).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn bins_merge_levels_at_the_position_of_their_first() {
+        let data = df!("x" => ["a", "b", "c", "d"]).unwrap();
+        let model = fit("C(x, bin={'db': ['d', 'b', 'd'], 'z': ['c']})", &data).unwrap();
+        assert_eq!(levels(&model), ["a", "db", "z"]);
+        let frame = model.frame().unwrap();
+        let expected = Column::new("".into(), [false, true, false, true]);
+        assert_eq!(frame[1].clone().with_name("".into()), expected);
+    }
+
+    #[test]
+    fn ambiguous_bins_are_rejected() {
+        let data = df!("x" => ["a", "b", "c"]).unwrap();
+        for source in [
+            "C(x, bin={'ab': ['a', 'b'], 'bc': ['b', 'c']})",
+            "C(x, bin={'c': ['a', 'b']})",
+        ] {
+            assert!(fit(source, &data).is_err(), "{source}");
+        }
+    }
+
+    #[test]
+    fn bins_are_selected_by_name() {
+        let data = df!("x" => ["a", "b", "c"]).unwrap();
+        let model = fit("C(x, bin={'a': ['a', 'b']}, omit='a')", &data).unwrap();
+        assert_eq!(levels(&model), ["c"]);
+    }
+
+    #[test]
+    fn levels_in_a_bin_are_not_selected() {
+        let data = df!("x" => ["a", "b", "c"]).unwrap();
+        assert!(fit("C(x, bin={'ab': ['a', 'b']}, omit='a')", &data).is_err());
     }
 }

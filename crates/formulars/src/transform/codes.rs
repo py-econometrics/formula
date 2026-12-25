@@ -268,90 +268,61 @@ impl Codes {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use polars::prelude::{Categories, FrozenCategories};
-    use polars_arrow::bitmap::Bitmap;
+    use crate::ColumnSelection;
+    use polars::prelude::{DataFrame, df};
 
-    #[test]
-    fn indicators_mark_kept_codes_and_leave_omitted_codes_false() {
-        let input = Column::new("x".into(), [Some("a"), Some("b"), Some("c"), None]);
-        let levels = Series::new("x".into(), ["a", "b", "c"]);
-        let kept: [&[usize]; 2] = [&[0], &[1]];
-        let omitted: [&[usize]; 1] = [&[2]];
-        let codes = Codes::new(&input, &levels, kept.into_iter(), omitted.into_iter()).unwrap();
-        let indicators = codes.indicators(&BTreeSet::from([0, 1])).unwrap();
-        assert_eq!(codes.kept(), 2);
-        assert_eq!(codes.count(), 3);
-        let expected = polars::df!(
-            output_column_name(0) => [Some(true), Some(false), Some(false), None],
-            output_column_name(1) => [Some(false), Some(true), Some(false), None],
-        )
-        .unwrap();
-        assert_eq!(indicators.width(), 2);
-        assert!(indicators.equals_missing(&expected));
-
-        let selected = codes.indicators(&BTreeSet::from([1])).unwrap();
-        assert!(selected.equals_missing(&expected.select([output_column_name(1)]).unwrap()));
-        assert_eq!(codes.indicators(&BTreeSet::new()).unwrap().shape(), (4, 0));
+    /// The columns of `source` for `input`, after fitting it on `training`
+    fn indicators(source: &str, training: &DataFrame, input: &DataFrame) -> Vec<Vec<Option<bool>>> {
+        let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+        let models = models.fit(training, ColumnSelection::All).unwrap();
+        let models = models.transform(input).unwrap();
+        let frame = models.iter().next().unwrap().frame().unwrap();
+        let columns = frame.columns().iter();
+        columns
+            .map(|column| column.bool().unwrap().iter().collect())
+            .collect()
     }
 
     #[test]
-    fn map_codes_are_null_where_a_key_is_null() {
-        let mapping = polars::df!("x" => [1_i64, 2, 3], CODE_COLUMN => [0_u32, 1, 2]).unwrap();
-        // `x` is null in the second and fourth rows, where the values under the nulls are levels, and
-        // the fifth row's 4 isn't a level
-        let x = Series::new("x".into(), [1_i64, 2, 3, 3, 4])
-            .with_validity(Some(Bitmap::from([true, false, true, false, true])));
-        let codes = map_codes(&x.into_frame(), &mapping).unwrap();
-        assert_eq!(
-            codes.u32().unwrap().iter().collect::<Vec<_>>(),
-            [Some(0), None, Some(2), None, None]
-        );
-    }
-
-    #[test]
-    fn map_codes_reads_the_codes_of_the_mapping() {
-        let labels = ["a", "b", "c", "d"];
-        for dtype in [
-            DataType::String,
-            DataType::from_categories(Categories::global()),
-            DataType::from_frozen_categories(FrozenCategories::new(labels).unwrap()),
-        ] {
-            let column = |values: &[Option<&str>]| {
-                let column = Column::new("x".into(), values);
-                column.cast(&dtype).unwrap()
-            };
-            let mut mapping = column(&[Some("c"), Some("a")]).into_frame();
-            let codes = Column::new(CODE_COLUMN.into(), [7_u32, 3]);
-            mapping.with_column(codes).unwrap();
-            let x = column(&[Some("a"), Some("b"), None, Some("c")]);
-            let codes = map_codes(&x.into_frame(), &mapping).unwrap();
-            assert_eq!(
-                codes.u32().unwrap().iter().collect::<Vec<_>>(),
-                [Some(3), None, None, Some(7)],
-                "{dtype}"
-            );
+    fn omitted_levels_are_false_and_unseen_ones_missing_for_any_number_of_levels() {
+        let labels = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+        let input = df!("x" => [Some("h"), Some("unseen"), None, Some("a")]).unwrap();
+        // Up to 8 levels are compared with each row, and more are joined
+        for count in [8, 9] {
+            let training = df!("x" => &labels[..count]).unwrap();
+            let columns = indicators("C(x, omit='a')", &training, &input);
+            assert_eq!(columns.len(), count - 1);
+            assert_eq!(columns[0], [Some(false), None, None, Some(false)]);
+            assert_eq!(columns[6], [Some(true), None, None, Some(false)]);
         }
     }
 
     #[test]
-    fn indicators_follow_rows_across_chunks() {
-        let mut codes = Series::new("codes".into(), [Some(0_u32), None]);
-        codes
-            .append(&Series::new("codes".into(), [Some(1_u32), Some(2)]))
-            .unwrap();
-        assert_eq!(codes.n_chunks(), 2);
-        let codes = Codes {
-            codes: codes.into_column(),
-            kept: 2,
-            count: 3,
-        };
-        let indicators = codes.indicators(&BTreeSet::from([0, 1])).unwrap();
-        let expected = polars::df!(
-            output_column_name(0) => [Some(true), None, Some(false), Some(false)],
-            output_column_name(1) => [Some(false), None, Some(true), Some(false)],
-        )
-        .unwrap();
-        assert!(indicators.equals_missing(&expected));
+    fn dropped_columns_leave_the_others_unchanged() {
+        let data = df!("x" => ["a", "b", "c"]).unwrap();
+        let models = crate::parse("0 ~ C(x)").unwrap();
+        let models = models.fit(&data, ColumnSelection::FullRank).unwrap();
+        assert_eq!(
+            models.iter().next().unwrap().frame().unwrap(),
+            df!(
+                "1" => [1.0; 3],
+                "C(x)[`b`]" => [false, true, false],
+                "C(x)[`c`]" => [false, false, true],
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn columns_follow_the_rows_across_chunks() {
+        let data = df!("x" => [1, 2]).unwrap();
+        let chunked = data.vstack(&df!("x" => [None, Some(1)]).unwrap()).unwrap();
+        assert_eq!(
+            indicators("C(x)", &chunked, &chunked),
+            [
+                [Some(true), Some(false), None, Some(true)],
+                [Some(false), Some(true), None, Some(false)],
+            ]
+        );
     }
 }

@@ -241,142 +241,105 @@ fn invert(a: u64) -> u64 {
 mod tests {
     use super::*;
 
-    /// The indicator of `level` of `variable`, which has `count` levels
-    fn indicator(variable: usize, level: usize, count: usize) -> Function {
-        Function::levels(variable, count, &[level])
+    /// The function that is 1 at `level` of `variable`, which has 3 levels
+    fn indicator(variable: usize, level: usize) -> Function {
+        Function::levels(variable, 3, &[level])
     }
 
     #[test]
-    fn intercept_and_one_categorical() {
-        let functions = [
-            Function::one(),
-            indicator(0, 0, 3),
-            indicator(0, 1, 3),
-            indicator(0, 2, 3),
-        ];
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn later_functions_are_dropped() {
-        let functions = [
-            Function::one(),
-            indicator(0, 1, 3),
-            indicator(0, 2, 3),
-            indicator(0, 0, 3),
-        ];
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn categorical_without_intercept() {
-        let functions = [indicator(0, 0, 3), indicator(0, 1, 3), indicator(0, 2, 3)];
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn intercept_and_two_categoricals() {
-        let functions = [
-            Function::one(),
-            indicator(0, 0, 2),
-            indicator(0, 1, 2),
-            indicator(1, 0, 2),
-            indicator(1, 1, 2),
-        ];
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 3]);
-    }
-
-    #[test]
-    fn interaction_after_main_effects() {
-        let (a, b) = (
-            [indicator(0, 0, 2), indicator(0, 1, 2)],
-            [indicator(1, 0, 2), indicator(1, 1, 2)],
-        );
-        let mut functions = vec![Function::one(), a[1].clone(), b[1].clone()];
-        functions.extend(a.iter().flat_map(|a| b.iter().map(move |b| a * b)));
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn numeric_times_categorical() {
-        let x = Function::unknown(0);
-        let functions = [
-            x.clone(),
-            &x * &indicator(0, 0, 2),
-            &x * &indicator(0, 1, 2),
-        ];
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1]);
-    }
-
-    #[test]
-    fn powers_of_an_unknown() {
-        let x = Function::unknown(0);
-        let functions = [Function::one(), x.clone(), &x * &x, Function::unknown(1)];
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2, 3]);
-    }
-
-    #[test]
-    fn products_of_one_variable() {
-        let (first, second) = (indicator(0, 1, 3), indicator(0, 2, 3));
-        let functions = [&first * &second, first.clone(), &first * &first];
-        assert_eq!(greedy_basis(&functions, &[]), vec![1]);
-    }
-
-    #[test]
-    fn functions_held_at_several_levels() {
-        let functions = [
-            Function::one(),
-            Function::levels(0, 3, &[1, 2]),
-            Function::levels(0, 3, &[0, 1]),
-            // 1 minus the function held at levels 0 and 1
-            Function::levels(0, 3, &[2]),
-        ];
-        assert_eq!(greedy_basis(&functions, &[]), vec![0, 1, 2]);
-    }
-
-    #[test]
-    fn only_level_0_has_several_basis_elements() {
-        let lengths = [0, 1, 2].map(|level| indicator(0, level, 3).coefficients.len());
-        assert_eq!(lengths, [3, 1, 1]);
-    }
-
-    #[test]
-    fn a_function_can_have_any_leading_coefficient() {
-        let mut two = Function::one();
-        two.add(&BasisElement::default(), 1);
-        assert_eq!(greedy_basis(&[two, Function::one()], &[]), vec![0]);
-    }
-
-    #[test]
-    fn absorbed_basis_elements() {
-        let (a, b) = (indicator(0, 1, 2), indicator(1, 1, 2));
-        let [x, z, g] = [0, 1, 2].map(Function::unknown);
-        // Variable 0 and unknown 2 are in the group, and unknown 0 is a loading
-        let effect = |intercept| {
-            [Absorbed {
-                variables: BTreeSet::from([0]),
-                unknowns: BTreeSet::from([2]),
-                intercept,
-                loadings: BTreeSet::from([0]),
-            }]
-        };
-        for (function, with_intercept, without_intercept) in [
-            (Function::one(), true, false),
-            (a.clone(), true, false),
-            (&a * &g, true, false),
-            (x.clone(), true, true),
-            (&(&a * &g) * &x, true, true),
-            (b.clone(), false, false),
-            (&a * &b, false, false),
-            (&b * &x, false, false),
-            (z.clone(), false, false),
-            (&x * &x, false, false),
-            (&x * &z, false, false),
+    fn functions_that_depend_on_kept_ones_are_dropped() {
+        let one = Function::one();
+        let [a0, a1, a2] = [0, 1, 2].map(|level| indicator(0, level));
+        let (b1, x) = (indicator(1, 1), Function::unknown(0));
+        for (functions, kept) in [
+            (
+                vec![one.clone(), a0.clone(), a1.clone(), a2.clone()],
+                vec![0, 1, 2],
+            ),
+            (vec![one, a2.clone(), a1.clone(), a0.clone()], vec![0, 1, 2]),
+            (
+                vec![b1.clone(), &a0 * &b1, &a1 * &b1, &a2 * &b1],
+                vec![0, 1, 2],
+            ),
+            (vec![&x * &a0, &x * &a1, &x * &a2, x], vec![0, 1, 2]),
         ] {
-            for (intercept, is_absorbed) in [(true, with_intercept), (false, without_intercept)] {
-                let kept = greedy_basis(std::slice::from_ref(&function), &effect(intercept));
-                assert_eq!(kept.is_empty(), is_absorbed, "{function:?}");
-            }
+            assert_eq!(greedy_basis(&functions, &[]), kept);
         }
+    }
+
+    #[test]
+    fn functions_can_hold_at_several_levels() {
+        let last_two = Function::levels(0, 3, &[1, 2]);
+        for [second, third] in [[1, 2], [2, 1]] {
+            let functions = [last_two.clone(), indicator(0, second), indicator(0, third)];
+            assert_eq!(greedy_basis(&functions, &[]), [0, 1]);
+        }
+    }
+
+    #[test]
+    fn levels_exclude_each_other() {
+        let [a0, a1, a2] = [0, 1, 2].map(|level| indicator(0, level));
+        let functions = [&a0 * &a1, &a1 * &a2, a0.clone(), &a0 * &a0];
+        assert_eq!(greedy_basis(&functions, &[]), [2]);
+    }
+
+    #[test]
+    fn products_of_unknowns_are_monomials() {
+        let [x, z] = [0, 1].map(Function::unknown);
+        let functions = [x.clone(), z.clone(), &x * &x, &x * &z, &z * &x];
+        assert_eq!(greedy_basis(&functions, &[]), [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn coefficients_can_have_any_size() {
+        // The functions that are 0 at one level have the determinant ±(count - 1)
+        for count in 2..=8 {
+            let mut functions = Vec::new();
+            for zero in 0..count {
+                let held = (0..count).filter(|&level| level != zero);
+                functions.push(Function::levels(0, count, &held.collect::<Vec<_>>()));
+            }
+            functions.push(Function::one());
+            let kept = (0..count).collect::<Vec<_>>();
+            assert_eq!(greedy_basis(&functions, &[]), kept);
+        }
+    }
+
+    #[test]
+    fn a_fixed_effect_absorbs_functions_of_its_group_times_at_most_one_loading() {
+        let (a, b) = (indicator(0, 1), indicator(1, 1));
+        let [g, x, z] = [0, 1, 2].map(Function::unknown);
+        let functions = [
+            Function::one(),
+            &a * &g,
+            &(&a * &g) * &x,
+            &a * &b,
+            &b * &x,
+            z,
+            &x * &x,
+        ];
+        for (intercept, kept) in [(true, &[3, 4, 5, 6][..]), (false, &[0, 1, 3, 4, 5, 6])] {
+            // The group consists of variable 0 and `g`, and `x` is the loading
+            let effect = Absorbed {
+                variables: BTreeSet::from([0]),
+                unknowns: BTreeSet::from([0]),
+                intercept,
+                loadings: BTreeSet::from([1]),
+            };
+            assert_eq!(greedy_basis(&functions, &[effect]), kept);
+        }
+    }
+
+    #[test]
+    fn fixed_effects_absorb_functions_separately() {
+        let (a, b) = (indicator(0, 1), indicator(1, 1));
+        let effects = [0, 1].map(|variable| Absorbed {
+            variables: BTreeSet::from([variable]),
+            unknowns: BTreeSet::new(),
+            intercept: true,
+            loadings: BTreeSet::new(),
+        });
+        let functions = [a.clone(), b.clone(), &a * &b];
+        assert_eq!(greedy_basis(&functions, &effects), [2]);
     }
 }

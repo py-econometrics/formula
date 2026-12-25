@@ -10,8 +10,6 @@ mod standardize;
 pub mod state;
 
 pub(crate) use categorical::{CategoricalDefinition, CategoricalState};
-#[cfg(test)]
-pub(crate) use categorical::{LevelSelection, Levels};
 pub(crate) use codes::Codes;
 pub(crate) use expression::ExpressionTransform;
 pub(crate) use grouped::GroupedTransform;

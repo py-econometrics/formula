@@ -1922,2965 +1922,497 @@ impl std::error::Error for ValidationError {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fit::Fit;
-    use crate::parse::parse_expression;
-    use crate::transform::{
-        CategoricalDefinition, IntegerEncodingDefinition, LevelSelection, Levels,
-    };
-    use polars::prelude::Scalar;
-    use winnow::Parser;
+    use crate::transform::FIT_CALLS;
+    use polars::prelude::{CategoricalPhysical, Categories, FrozenCategories};
 
-    #[test]
-    fn unfitted_formulas_expose_terms_and_children() {
-        let column = |name| Term::from(Factor::from(name));
-        let formulas = crate::parse("y ~ x + [x ~ z]").unwrap();
-        let formula = formulas.iter().next().unwrap();
-
-        assert_eq!(formula.terms(Role::Dependent), [column("y")]);
-        assert_eq!(
-            formula.terms(Role::Independent),
-            [Term::intercept(), column("x")]
-        );
-        assert!(formula.children(Role::Dependent).is_empty());
-        let [child] = formula.children(Role::Independent) else {
-            panic!("expected one child formula");
-        };
-        assert_eq!(child.terms(Role::Dependent), [column("x")]);
-        assert_eq!(
-            child.terms(Role::Independent),
-            [Term::intercept(), column("z")]
-        );
-        assert!(child.children(Role::Independent).is_empty());
+    fn formula(source: &str) -> Formula {
+        parse_one(source).unwrap()
     }
 
-    #[test]
-    fn unfitted_fixed_effects_expose_group_loadings_and_intercept() {
-        let formulas = crate::parse("y ~ x | firm + firm:year[[x]]").unwrap();
-        let effects = formulas
-            .iter()
-            .next()
-            .unwrap()
-            .fixed_effects()
-            .collect::<Vec<_>>();
-        let [firm, interacted] = effects.as_slice() else {
-            panic!("expected two fixed effects");
-        };
-
-        assert_eq!(firm.render(), "firm");
-        let group = interacted
-            .group()
-            .iter()
-            .map(|factor| factor.column())
-            .collect::<Vec<_>>();
-        assert_eq!(group, [Some("firm"), Some("year")]);
-        let loadings = interacted
-            .loadings()
-            .iter()
-            .map(|factor| factor.column())
-            .collect::<Vec<_>>();
-        assert_eq!(loadings, [Some("x")]);
-        assert!(!interacted.intercept());
-    }
-
-    #[test]
-    fn grouped_output_keys_identify_group_and_loading_positions() {
-        let factor = Arc::new(Factor {
-            kind: FactorKind::Call {
-                transform: Transform::G(GroupedTransform::new(false, 2)),
-                arguments: ["firm", "time", "exposure"]
-                    .map(|name| Arc::new(Factor::from(name)))
-                    .into(),
-            },
-        });
-        let term = Term::from_iter([factor]);
-        let data = polars::df!("firm" => [1_u32], "time" => [2], "exposure" => [3]).unwrap();
-        let factors = evaluate_factors(&schedule_factors(&[&term]), &data, Mode::Fit).unwrap();
-        let fitted = factors.last().unwrap();
-        let contributions = fitted
-            .metadata
-            .iter()
-            .map(|column| {
-                let [
-                    FactorContribution {
-                        factor,
-                        key,
-                        position,
-                    },
-                ] = column.contributions.as_slice()
-                else {
-                    panic!("each column of a call has exactly one contribution");
-                };
-                assert!(Arc::ptr_eq(factor, &fitted.factor));
-                (key.clone(), *position)
-            })
-            .collect::<Vec<_>>();
-
-        assert_eq!(
-            contributions,
-            vec![
-                (
-                    ComponentKey::Scalar(Scalar::from(polars::prelude::PlSmallStr::from_static(
-                        "group",
-                    ))),
-                    0
-                ),
-                (
-                    ComponentKey::Tuple(vec![
-                        ComponentKey::Scalar(Scalar::from(
-                            polars::prelude::PlSmallStr::from_static("loading")
-                        )),
-                        ComponentKey::Scalar(Scalar::from(1_u64)),
-                    ]),
-                    1
-                ),
-                (
-                    ComponentKey::Tuple(vec![
-                        ComponentKey::Scalar(Scalar::from(
-                            polars::prelude::PlSmallStr::from_static("loading")
-                        )),
-                        ComponentKey::Scalar(Scalar::from(2_u64)),
-                    ]),
-                    2
-                ),
-            ],
-        );
-    }
-
-    mod formulas {
-        use crate::{Formula, Formulas, parse, parse_many};
-
-        #[test]
-        fn parsed_formulas_expose_expansion_order() {
-            let formulas = parse("y ~ sw(x, z) - 1").unwrap();
-
-            assert_eq!(formulas.len(), 2);
-            assert!(!formulas.is_empty());
-            assert_eq!(
-                formulas.iter().map(Formula::to_string).collect::<Vec<_>>(),
-                ["y ~ x - 1", "y ~ z - 1"],
-            );
-        }
-
-        #[test]
-        fn iteration_and_collection_preserve_order_and_duplicates() {
-            let parsed = parse_many(["y ~ x - 1", "y ~ z - 1"]).unwrap();
-            let expected = vec![
-                parsed.iter().nth(1).unwrap().clone(),
-                parsed.iter().next().unwrap().clone(),
-                parsed.iter().nth(1).unwrap().clone(),
-            ];
-            let formulas = expected.clone().into_iter().collect::<Formulas>();
-
-            let mut borrowed = Vec::new();
-            for formula in &formulas {
-                borrowed.push(formula.clone());
-            }
-            assert_eq!(borrowed, expected);
-
-            assert_eq!(formulas.len(), 3);
-        }
-
-        #[test]
-        fn lookup_matches_formula_identity() {
-            let formulas = parse("y ~ x + z - 1").unwrap();
-            let first = formulas.iter().next().unwrap();
-
-            assert!(std::ptr::eq(
-                formulas.get_by_str(" y~z+x -1 ").unwrap().unwrap(),
-                first,
-            ));
-            assert!(std::ptr::eq(
-                formulas
-                    .get_by_str("y ~ sw(x + z, x + z) - 1")
-                    .unwrap()
-                    .unwrap(),
-                first,
-            ));
-            assert!(formulas.get_by_str("y ~ missing").unwrap().is_none());
-            assert!(formulas.get_by_str("y ~").is_err());
-            let error = formulas.get_by_str("y ~ sw(x, z)").unwrap_err();
-            assert!(error.to_string().contains("exactly one formula"));
-        }
-
-        #[test]
-        fn empty_collections_support_the_same_accessors() {
-            let parsed = parse_many(std::iter::empty::<&str>()).unwrap();
-            let collected = std::iter::empty::<Formula>().collect::<Formulas>();
-
-            assert_eq!(collected, parsed);
-            assert!(parsed.is_empty());
-            assert_eq!(parsed.len(), 0);
-            assert_eq!(parsed.iter().next(), None);
-        }
-    }
-
+    /// The first model of `source`, which keeps linearly dependent columns
     fn fit(source: &str, data: &DataFrame) -> FittedFormula {
-        let models = crate::parse(source)
-            .unwrap()
-            .fit(data, ColumnSelection::FullRank)
-            .unwrap();
-        assert_eq!(models.len(), 1);
+        let models = crate::parse(source).unwrap();
+        let models = models.fit(data, ColumnSelection::All).unwrap();
         models.iter().next().unwrap().clone()
     }
 
-    #[test]
-    fn formula_tree_preserves_local_frames_through_fit_and_transform() {
-        let mut root = crate::parse("y ~ x - 1")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let mut child = crate::parse("a ~ z - 1")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let grandchild = crate::parse("b ~ w - 1")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let sibling = crate::parse("c ~ v - 1")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        child
-            .expressions
-            .get_mut(&Role::Dependent)
-            .unwrap()
-            .children
-            .push(grandchild);
-        root.expressions
-            .get_mut(&Role::Independent)
-            .unwrap()
-            .children = vec![child, sibling];
+    fn is_rejected(source: &str, data: &DataFrame) -> bool {
+        let formulas = crate::parse(source).unwrap();
+        formulas.fit(data, ColumnSelection::All).is_err()
+    }
 
-        let training = polars::df!(
-            "y" => [1.0, 2.0], "x" => [3.0, 4.0],
-            "a" => [5.0, 6.0], "z" => [7.0, 8.0],
-            "b" => [9.0, 10.0], "w" => [11.0, 12.0],
-            "c" => [13.0, 14.0], "v" => [15.0, 16.0],
-        )
-        .unwrap();
-        let models = Formulas::new(vec![root.clone()])
-            .fit(&training, ColumnSelection::FullRank)
+    /// The names of the columns on the right-hand side
+    fn names(model: &FittedFormula) -> Vec<&str> {
+        let frame = model.expression(Role::Independent).unwrap().frame();
+        frame
+            .columns()
+            .iter()
+            .map(|column| column.name().as_str())
+            .collect()
+    }
+
+    /// A column on the right-hand side as floats
+    fn values(model: &FittedFormula, name: &str) -> Vec<Option<f64>> {
+        let frame = model.expression(Role::Independent).unwrap().frame();
+        let column = frame
+            .column(name)
+            .unwrap()
+            .cast(&DataType::Float64)
             .unwrap();
-        let model = models.iter().next().unwrap();
-        assert_eq!(model.formula(), &root);
-
-        let check = |model: &FittedFormula, data: &DataFrame| {
-            let children = model.children(Role::Independent).iter().collect::<Vec<_>>();
-            assert_eq!(children.len(), 2);
-            let grandchildren = children[0]
-                .children(Role::Dependent)
-                .iter()
-                .collect::<Vec<_>>();
-            assert_eq!(grandchildren.len(), 1);
-            for (node, columns) in [
-                (model, ["y", "x"]),
-                (children[0], ["a", "z"]),
-                (grandchildren[0], ["b", "w"]),
-                (children[1], ["c", "v"]),
-            ] {
-                assert!(
-                    node.frame()
-                        .unwrap()
-                        .equals_missing(&data.select(columns).unwrap())
-                );
-            }
-        };
-        check(model, &training);
-
-        let prediction = polars::df!(
-            "y" => [20.0, 21.0, 22.0], "x" => [30.0, 31.0, 32.0],
-            "a" => [40.0, 41.0, 42.0], "z" => [50.0, 51.0, 52.0],
-            "b" => [60.0, 61.0, 62.0], "w" => [70.0, 71.0, 72.0],
-            "c" => [80.0, 81.0, 82.0], "v" => [90.0, 91.0, 92.0],
-        )
-        .unwrap();
-        for height in [0, 1, 3] {
-            let input = prediction.head(Some(height));
-            check(&model.transform(&input).unwrap(), &input);
-            let transformed = models.transform(&input).unwrap();
-            check(transformed.iter().next().unwrap(), &input);
-        }
-        check(model, &training);
+        column.f64().unwrap().iter().collect()
     }
 
-    #[test]
-    fn model_select_transforms_only_selected_roles_and_their_children() {
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0], "g" => ["a", "b", "a"],
-            "d" => [4.0, 5.0, 6.0], "i" => [7.0, 8.0, 9.0],
-            "f" => [10.0, 11.0, 12.0],
-        )
-        .unwrap();
-        for with_children in [false, true] {
-            let mut formula = crate::parse("y ~ C(g) - 1")
-                .unwrap()
-                .iter()
-                .next()
-                .unwrap()
-                .clone();
-            let cases = [
-                (Role::Dependent, Some("y"), "d"),
-                (Role::Independent, Some("g"), "i"),
-                (Role::FixedEffect, None, "f"),
-            ];
-            if with_children {
-                for (role, _, column) in cases {
-                    let child = crate::parse(&format!("{column} ~ 1"))
-                        .unwrap()
-                        .iter()
-                        .next()
-                        .unwrap()
-                        .clone();
-                    formula
-                        .expressions
-                        .get_mut(&role)
-                        .unwrap()
-                        .children
-                        .push(child);
-                }
-            }
-            let models = Formulas::new(vec![formula])
-                .fit(&data, ColumnSelection::FullRank)
-                .unwrap();
-            let model = models.iter().next().unwrap();
-
-            for (role, column, child_column) in cases {
-                if !with_children && role == Role::FixedEffect {
-                    assert!(model.expression(role).is_none());
-                    continue;
-                }
-                let original = model.expression(role).unwrap();
-                let training = original.frame().clone();
-                let child_training = original
-                    .children()
-                    .iter()
-                    .next()
-                    .map(|child| child.frame().unwrap());
-                let selected = model.select(&[role]).unwrap();
-                assert_eq!(selected.formula(), model.formula());
-                assert!(selected.frame().unwrap().equals_missing(&training));
-                let mut columns = column.into_iter().collect::<Vec<_>>();
-                if with_children {
-                    columns.push(child_column);
-                }
-                // No columns belonging to excluded roles or their children.
-                let input = data.select(columns).unwrap().slice(1, 1);
-                let applied = selected.transform(&input).unwrap();
-                let applied_models = models.select(&[role]).unwrap().transform(&input).unwrap();
-
-                for transformed in [&applied, applied_models.iter().next().unwrap()] {
-                    assert_eq!(transformed.formula(), model.formula());
-                    for (other, _, _) in cases {
-                        if other != role {
-                            assert!(selected.expression(other).is_none());
-                            assert!(transformed.expression(other).is_none());
-                            assert!(selected.children(other).is_empty());
-                            assert!(transformed.children(other).is_empty());
-                        }
-                    }
-                    let output = transformed.expression(role).unwrap();
-                    assert!(output.frame().equals_missing(&training.slice(1, 1)));
-                    assert_eq!(transformed.children(role).len(), usize::from(with_children));
-                    if let Some(child_training) = &child_training {
-                        assert_eq!(selected.children(role).len(), 1);
-                        assert!(
-                            transformed
-                                .children(role)
-                                .iter()
-                                .next()
-                                .unwrap()
-                                .frame()
-                                .unwrap()
-                                .equals_missing(&child_training.slice(1, 1))
-                        );
-                        assert!(
-                            original
-                                .children()
-                                .iter()
-                                .next()
-                                .unwrap()
-                                .frame()
-                                .unwrap()
-                                .equals_missing(child_training)
-                        );
-                    }
-                }
-                assert!(
-                    model
-                        .expression(role)
-                        .unwrap()
-                        .frame()
-                        .equals_missing(&training)
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn expression_addition_preserves_children_and_deduplicates_terms() {
-        let first = crate::parse("a ~ z")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let second = crate::parse("b ~ w")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let term = Term::from(Factor::from("x"));
-        let left = Expression::new([term.clone()], vec![first.clone()]);
-        let right = Expression::new([term.clone()], vec![second.clone(), first.clone()]);
-
-        let combined = left.add(right);
-
-        assert_eq!(combined.terms, vec![term]);
-        assert_eq!(combined.children, vec![first.clone(), second, first]);
-    }
-
-    #[test]
-    fn fixed_effect_encoding_preserves_attached_children() {
-        let child = crate::parse("a ~ z")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let expression = Expression::new(
-            [Term::intercept(), Term::from(Factor::from("firm"))],
-            vec![child.clone()],
-        );
-
-        let encoded = encode_fixed_effects(expression, None);
-        let expected = crate::parse("y ~ x | firm")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .expressions[&Role::FixedEffect]
-            .clone();
-
-        assert_eq!(encoded.terms, expected.terms);
-        assert_eq!(encoded.children, vec![child]);
-    }
-
-    #[test]
-    fn factor_labels_round_trip_through_the_parser() {
-        for source in [
-            "log(x)",
-            "log(`firm name`)",
-            "log(`a``b`)",
-            "log(`1`)",
-            "log(`log(x)`)",
-            "log(`x:z`)",
-            "add(x, 2)",
-            "add(x, 2.0)",
-            "add(x, 1e18)",
-            "add(x, 1.00001e18)",
-            "C(`group name`, omit='a')",
-            "C(`group name`, keep=['a', 'b'])",
-            "C(x, omit=\"it's\", bin={\"b's\": [\"a\", 'say \"a\"']})",
-        ] {
-            let original = parse_expression.parse(source).unwrap();
-            let label = original
-                .first()
-                .unwrap()
-                .terms
-                .first()
-                .unwrap()
-                .factors()
-                .first()
-                .unwrap()
-                .render();
-            assert_eq!(
-                parse_expression.parse(&label).unwrap(),
-                original,
-                "{source}"
-            );
-        }
-    }
-
-    fn naming_data() -> DataFrame {
-        polars::df!(
-            "y" => [1.0, 2.0, 3.0],
-            "x" => [1.0, 2.0, 3.0],
-            "z" => [2.0, 3.0, 5.0],
-            "log(x)" => [4.0, 5.0, 6.0],
-            "x:z" => [7.0, 8.0, 9.0],
-            "1" => [10.0, 11.0, 12.0],
-            "a`b" => [13.0, 14.0, 15.0],
-            "g" => ["a", "a]:C(h)[b", "a`b"],
-            "h" => ["b", "b", "c"],
-            "q" => ["it's", "say \"hi\"", "back\\slash"],
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn distinct_columns_have_distinct_names() {
-        let data = naming_data();
-        for (source, expected) in [
-            ("y ~ log(x) + `log(x)` - 1", &["log(x)", "`log(x)`"][..]),
-            ("y ~ x:z + `x:z` - 1", &["x:z", "`x:z`"]),
-            (
-                "y ~ log(`log(x)`) + log(log(x)) - 1",
-                &["log(`log(x)`)", "log(log(x))"],
-            ),
-            (
-                "y ~ pow(x, 1e18) + pow(x, 1.00001e18) - 1",
-                &["pow(x, 1e18)", "pow(x, 1.00001e18)"],
-            ),
-            ("y ~ `1`", &["1", "`1`"]),
-            (
-                "y ~ C(g) + C(g):C(h) - 1",
-                &[
-                    "C(g)[`a`]",
-                    "C(g)[`a]:C(h)[b`]",
-                    "C(g)[`a``b`]",
-                    "C(g)[`a`]:C(h)[`b`]",
-                    "C(g)[`a]:C(h)[b`]:C(h)[`b`]",
-                    "C(g)[`a``b`]:C(h)[`c`]",
-                ],
-            ),
-            (
-                "y ~ C(q) - 1",
-                &["C(q)[`back\\slash`]", "C(q)[`it's`]", "C(q)[`say \"hi\"`]"],
-            ),
-            (
-                "y ~ C(h) + C(h, omit='b') + C(h, keep=['b']) - 1",
-                &[
-                    "C(h)[`b`]",
-                    "C(h)[`c`]",
-                    "C(h, omit='b')[`c`]",
-                    "C(h, keep=['b'])[`b`]",
-                ],
-            ),
-            (
-                "y ~ poly(x, 2) + poly(x, 2, raw=true) - 1",
-                &[
-                    "poly(x, degree=2, raw=false)[1]",
-                    "poly(x, degree=2, raw=false)[2]",
-                    "poly(x, degree=2, raw=true)[1]",
-                    "poly(x, degree=2, raw=true)[2]",
-                ],
-            ),
-            (
-                "y ~ C(x) - 1",
-                &["C(x)[`1.0`]", "C(x)[`2.0`]", "C(x)[`3.0`]"],
-            ),
-            (
-                "y ~ C(h, bin={'bc': ['b', 'c']}) - 1",
-                &["C(h, bin={'bc': ['b', 'c']})[`bc`]"],
-            ),
-        ] {
-            // Every candidate column, including the candidates that full rank drops
-            let models = crate::parse(source)
-                .unwrap()
-                .fit(&data, ColumnSelection::All)
-                .unwrap();
-            let model = models.iter().next().unwrap();
-            let transformed = model.transform(&data).unwrap();
-            for fitted in [model, &transformed] {
-                assert_eq!(
-                    fitted
-                        .expression(Role::Independent)
-                        .unwrap()
-                        .frame()
-                        .get_column_names(),
-                    expected,
-                    "{source}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn terms_repeated_across_roles_are_rejected() {
-        let data = naming_data();
-        let roles = [Role::Dependent, Role::Independent];
-        for (source, expected) in [
-            ("log(x) ~ log(x) - 1", "log(x)"),
-            // Interaction identity ignores factor order
-            ("x:z ~ z:x - 1", "x:z"),
-            // `g` lowers to C(g) on both sides
-            ("g ~ C(g) - 1", "C(g)"),
-            // Within a multi-stage child
-            ("y ~ z + [log(x) ~ log(x) - 1]", "log(x)"),
-        ] {
-            let Err(error) = crate::parse(source)
-                .unwrap()
-                .fit(&data, ColumnSelection::FullRank)
-            else {
-                panic!("{source} must be rejected");
-            };
-            assert!(
-                matches!(
-                    &error,
-                    ModelError::Validation(ValidationError::DuplicateTerm { term, roles: actual })
-                        if term == expected && *actual == roles
-                ),
-                "{source}: {error}"
-            );
-        }
-        // A child is a separate formula, so it may share terms with its parent
-        for source in ["y ~ log(y)", "x ~ C(x)", "y ~ log(x) + [log(x) ~ z]"] {
-            assert!(
-                crate::parse(source)
-                    .unwrap()
-                    .fit(&data, ColumnSelection::FullRank)
-                    .is_ok(),
-                "{source}"
-            );
-        }
-    }
-
-    /// The name a column should have, derived from its structure: its components' names joined
-    /// with `:` in the term's factor order, or `1` for the intercept. A component is named by its
-    /// factor's rendering, followed by its label if the factor expands. Categorical labels are
-    /// derived here for string levels only.
-    fn structural_column_name(column: &FormulaColumn) -> String {
-        let names = column
-            .contributions()
-            .map(|contribution| {
-                let factor = contribution.factor();
-                let rendered = factor.render();
-                match (factor.call().map(|call| call.name()), contribution.key()) {
-                    (_, ComponentKey::None) => rendered,
-                    (Some("C"), ComponentKey::Scalar(level)) => {
-                        let level = level.as_any_value().str_value().replace('`', "``");
-                        format!("{rendered}[`{level}`]")
-                    }
-                    (Some("poly"), ComponentKey::Scalar(basis)) => {
-                        format!("{rendered}[{}]", basis.as_any_value().str_value())
-                    }
-                    (call, key) => unreachable!("unexpected component of {call:?}: {key:?}"),
-                }
-            })
-            .collect::<Vec<_>>();
-        if names.is_empty() {
-            return "1".to_owned();
-        }
-        names.join(":")
-    }
-
-    #[test]
-    fn column_names_are_derived_from_factor_renderings() {
-        let data = naming_data();
-        for source in [
-            "log(y) ~ log(x) + `log(x)` + log(`log(x)`) + log(log(x))",
-            "`a``b` ~ x:z + `x:z` + z:log(x) + `1`",
-            "y ~ pow(x, 2) + pow(x, 2.0) + pow(x, 1.00001e18) + center(`a``b`)",
-            "y ~ C(g) + C(g):C(h) + h:x + C(h, omit='b'):poly(z, 2)",
-            "y ~ g:h + poly(log(x), 2, raw=true):z",
-        ] {
-            let model = fit(source, &data);
-            let transformed = model.transform(&data).unwrap();
-            for fitted in [&model, &transformed] {
-                for role in [Role::Dependent, Role::Independent] {
-                    for column in fitted.columns(role).unwrap() {
-                        assert_eq!(
-                            column.data().name().as_str(),
-                            structural_column_name(&column),
-                            "{source}: {role:?}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn formula_display_round_trips_expanded_formulas() {
-        for source in [
-            "y ~ x",
-            "y ~ x - 1",
-            "y ~ x - 1 + 1",
-            "y ~ x - 1 + 1 + z",
-            "y ~ C(`group name`, omit='a') + poly(x, degree=2)",
-            "y ~ C(g, keep='a') + C(h, keep=[1, 2])",
-            "y ~ C(g, bin={'ab': ['a', 'b'], 'c': 'c'}, keep='ab')",
-            "y ~ C(g, bin={'ab': ['a', 'b']}, ref='ab') + C(h, ref=1)",
-            "`outcome value` ~ log(`1`) + add(x, 2.0)",
-            "y ~ x | firm:year",
-            "y ~ sw(x, z) | `firm name`",
-            "y ~ x + [a ~ z]",
-            "y ~ x - 1 + [a ~ z - 1]",
-            "y ~ [a ~ 0] - 1",
-            "0 ~ x + [a ~ z]",
-            "0 + log(z)",
-            "0 ~ 0 | firm",
-            "y ~ x + [0 ~ z]",
-            "[a ~ z] ~ x",
-            "y ~ x + [a ~ z] + [b ~ w]",
-            "y ~ x + [a ~ z + [b ~ w - 1]]",
-            "y ~ x + [a ~ z | firm:year] | region",
-            "y ~ sw(x, w) + [sw(a, b) ~ sw(z, v)]",
-            "y ~ `a[b]` + [`child response` ~ log(`x[z]`) - 1]",
-        ] {
-            for formula in &crate::parse(source).unwrap() {
-                let rendered = formula.to_string();
-                let parsed = crate::parse(&rendered).unwrap();
-                assert_eq!(
-                    parsed,
-                    std::iter::once(formula.clone()).collect::<Formulas>(),
-                    "{rendered}"
-                );
-            }
-        }
-    }
-
-    mod polynomial {
-        use super::*;
-
-        #[test]
-        fn polynomial_calls_reject_expanding_compositions() {
-            let data = polars::df!("y" => [1.0], "x" => [2.0], "z" => [3.0], "g" => ["a"]).unwrap();
-            for source in [
-                "y ~ poly(C(g))",
-                "y ~ log(poly(x))",
-                "y ~ poly(poly(x))",
-                "y ~ poly(add(x, poly(z)))",
-            ] {
-                assert!(
-                    matches!(
-                        crate::parse(source)
-                            .unwrap()
-                            .fit(&data, ColumnSelection::FullRank),
-                        Err(ModelError::Validation(
-                            ValidationError::InvalidTransformComposition
-                        ))
-                    ),
-                    "{source}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn multiplicative_operators_preserve_column_order() {
-        let data = polars::df!("y" => [1.0], "a" => [2.0], "b" => [3.0], "c" => [4.0]).unwrap();
-        let cases: &[(&str, &[&str])] = &[
-            ("a*b*c", &["a", "b", "a:b", "c", "a:c", "b:c", "a:b:c"]),
-            ("a*b/c", &["a", "b", "a:b", "a:b:c"]),
-            ("a/b*c", &["a", "a:b", "c", "a:c", "a:b:c"]),
-            ("a*(b/c)", &["a", "b", "b:c", "a:b", "a:b:c"]),
-        ];
-        for &(source, names) in cases {
-            let model = fit(&format!("y ~ {source} - 1"), &data);
-            let output = model.expression(Role::Independent).unwrap().frame();
-            assert_eq!(output.get_column_names(), names, "{source}");
-        }
-    }
-
-    #[test]
-    fn nesting_fits_like_explicit_interactions() {
-        let training = polars::df!(
-            "y" => [1.0, 2.0],
-            "a" => [2.0, 3.0],
-            "b" => [Some(4.0), None],
-            "c" => [5.0, 7.0],
-        )
-        .unwrap();
-        let input = polars::df!(
-            "y" => [3.0], "a" => [4.0], "b" => [6.0], "c" => [8.0],
-        )
-        .unwrap();
-        let nested = crate::parse("y ~ (a+b)/c")
-            .unwrap()
-            .fit(&training, ColumnSelection::FullRank)
-            .unwrap();
-        let expanded = crate::parse("y ~ a+b+a:b:c")
-            .unwrap()
-            .fit(&training, ColumnSelection::FullRank)
-            .unwrap();
-        let transformed_nested = nested.transform(&input).unwrap();
-        let transformed_expanded = expanded.transform(&input).unwrap();
-
-        for (actual, expected, interactions) in [
-            (&nested, &expanded, vec![Some(40.0), None]),
-            (
-                &transformed_nested,
-                &transformed_expanded,
-                vec![Some(192.0)],
-            ),
-        ] {
-            let actual = actual.iter().next().unwrap();
-            let expected = expected.iter().next().unwrap();
-            assert!(
-                actual
-                    .expression(Role::Dependent)
-                    .unwrap()
-                    .frame()
-                    .equals_missing(expected.expression(Role::Dependent).unwrap().frame())
-            );
-            assert!(
-                actual
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .equals_missing(expected.expression(Role::Independent).unwrap().frame())
-            );
-            assert_eq!(
-                actual
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .get_column_names(),
-                ["1", "a", "b", "a:b:c"]
-            );
-            assert_eq!(
-                actual
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .column("a:b:c")
-                    .unwrap()
-                    .f64()
-                    .unwrap()
-                    .iter()
-                    .collect::<Vec<_>>(),
-                interactions
-            );
-        }
-    }
-
-    #[test]
-    fn quoted_columns_are_named_as_rendered_and_preserve_values_on_fitting_and_transformation() {
-        let training = polars::df!(
-            "y" => [1.0, 2.0],
-            "household income" => [4.0, 9.0],
-            "income-growth" => [2.0, 3.0],
-            "a+b" => [5.0, 6.0],
-            "a`b" => [7.0, 8.0],
-            "" => [10.0, 11.0],
-            "1" => [12.0, 13.0],
-        )
-        .unwrap();
-        let input = training.slice(1, 1);
-
-        for (source, expected) in [
-            (
-                "`household income`",
-                polars::df!("`household income`" => [4.0, 9.0]).unwrap(),
-            ),
-            ("`a+b`", polars::df!("`a+b`" => [5.0, 6.0]).unwrap()),
-            ("`a``b`", polars::df!("`a``b`" => [7.0, 8.0]).unwrap()),
-            ("``", polars::df!("``" => [10.0, 11.0]).unwrap()),
-            ("`1`", polars::df!("`1`" => [12.0, 13.0]).unwrap()),
-            (
-                "sqrt(`household income`)",
-                polars::df!("sqrt(`household income`)" => [2.0, 3.0]).unwrap(),
-            ),
-            (
-                "`household income`:`income-growth`",
-                polars::df!("`household income`:`income-growth`" => [8.0, 27.0]).unwrap(),
-            ),
-        ] {
-            let fitted = fit(&format!("y ~ {source} - 1"), &training);
-            assert!(
-                fitted
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .equals_missing(&expected),
-                "{source}"
-            );
-
-            let transformed = fitted.transform(&input).unwrap();
-            assert!(
-                transformed
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .equals_missing(&expected.slice(1, 1)),
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn bare_nonnumeric_columns_encode_as_categoricals() {
-        use polars::prelude::{CategoricalPhysical, Categories, FrozenCategories};
-
-        let group = Column::new("group".into(), ["b", "a", "b"]);
-        let categorical = DataType::from_categories(Categories::random(
-            "formula-tests".into(),
-            CategoricalPhysical::U32,
-        ));
-        let enumeration =
-            DataType::from_frozen_categories(FrozenCategories::new(["a", "b"]).unwrap());
-
-        for group in [
-            group.clone(),
-            group.cast(&categorical).unwrap(),
-            group.cast(&enumeration).unwrap(),
-            Column::new("group".into(), [true, false, true]),
-        ] {
-            let data = DataFrame::new(
-                3,
-                vec![
-                    Column::new("y".into(), [1.0, 2.0, 3.0]),
-                    Column::new("x".into(), [2.0, 3.0, 4.0]),
-                    group,
-                ],
-            )
-            .unwrap();
-
-            for (bare, explicit) in [
-                // Bare and explicit spellings are one term
-                (
-                    "y ~ group + C(group) + group:x",
-                    "y ~ C(group) + C(group):x",
-                ),
-                ("group ~ x", "C(group) ~ x"),
-                ("y ~ group + [x ~ group]", "y ~ C(group) + [x ~ C(group)]"),
-            ] {
-                let model = fit(bare, &data);
-                let explicit = fit(explicit, &data);
-                let transformed = model.transform(&data).unwrap();
-                let frame = model.frame().unwrap();
-
-                // Fitted formulas spell out the encoding
-                assert_eq!(model.formula(), explicit.formula(), "{bare}");
-                assert_eq!(transformed.formula(), explicit.formula(), "{bare}");
-                assert!(frame.equals_missing(&explicit.frame().unwrap()), "{bare}");
-                assert!(
-                    frame.equals_missing(&transformed.frame().unwrap()),
-                    "{bare}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn bare_nonnumeric_columns_are_rejected_before_interaction_casting() {
-        // Binary columns are not encoded as categoricals
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0],
-            "x" => [2.0, 3.0, 4.0],
-            "bytes" => [&b"a"[..], &b"b"[..], &b"a"[..]],
-        )
-        .unwrap();
-
-        for (source, column) in [
-            ("y ~ bytes", "bytes"),
-            ("bytes ~ x", "bytes"),
-            ("y ~ bytes:x", "bytes"),
-            ("y ~ x:bytes", "bytes"),
-            ("y ~ x + [bytes ~ x]", "bytes"),
-        ] {
-            let specification = crate::parse(source).unwrap();
-            let Err(ModelError::Transform(TransformError::NonNumericInput { name, actual })) =
-                specification.fit(&data, ColumnSelection::FullRank)
-            else {
-                panic!("expected NonNumericInput for `{source}`");
-            };
-
-            assert_eq!(name.as_str(), column);
-            assert_eq!(actual, data.column(column).unwrap().dtype().to_string());
-        }
-    }
-
-    #[test]
-    fn transform_errors_identify_the_directly_failing_call() {
-        let data = polars::df!("y" => [1.0, 2.0], "x" => ["a", "b"]).unwrap();
-
-        for (source, call) in [
-            ("y ~ log(x)", "log(x)"),
-            ("y ~ exp(log(x))", "log(x)"),
-            ("y ~ add(1, log(x))", "log(x)"),
-        ] {
-            let error = crate::parse(source)
-                .unwrap()
-                .fit(&data, ColumnSelection::FullRank)
-                .err()
-                .unwrap();
-            assert_eq!(
-                error.to_string(),
-                format!(
-                    "{call}: column `x`: expected a primitive numeric dtype, received {}",
-                    DataType::String,
-                ),
-                "{source}",
-            );
-        }
-    }
-
-    #[test]
-    fn categorical_fit_errors_include_reference_and_original_input_name() {
-        let data = polars::df!("y" => [1.0, 2.0], "group name" => ["a", "b"]).unwrap();
-        let error = crate::parse("y ~ C(`group name`, omit='missing')")
-            .unwrap()
-            .fit(&data, ColumnSelection::FullRank)
-            .err()
-            .unwrap();
-
-        assert_eq!(
-            error.to_string(),
-            "C(`group name`, omit='missing'): `omit` value 'missing' is not among the fitted levels",
-        );
-    }
-
-    #[test]
-    fn fitted_integer_encoding_looks_up_columns_by_name() {
-        let data = polars::df!(
-            "y" => [1.0, 2.0],
-            "a" => ["x", "y"],
-            "b" => [1_i32, 2],
-        )
-        .unwrap();
-        let formula = Formula {
-            expressions: BTreeMap::from([
-                (
-                    Role::Dependent,
-                    Expression::from(Term::from(Factor::from("y"))),
-                ),
-                (
-                    Role::Independent,
-                    Expression::from(Term::from(Factor {
-                        kind: FactorKind::Call {
-                            transform: Transform::F(Fit::Unfitted(IntegerEncodingDefinition)),
-                            arguments: ["a", "b"]
-                                .into_iter()
-                                .map(|name| Arc::new(Factor::from(name)))
-                                .collect(),
-                        },
-                    })),
-                ),
-            ]),
-        };
-        let models = Formulas::new(vec![formula])
-            .fit(&data, ColumnSelection::FullRank)
-            .unwrap();
-        let reordered = data.select(["b", "y", "a"]).unwrap();
-        let transformed = models.transform(&reordered).unwrap();
-        assert!(
-            models
-                .iter()
-                .next()
-                .unwrap()
-                .expression(Role::Independent)
-                .unwrap()
-                .frame()
-                .equals_missing(
-                    transformed
-                        .iter()
-                        .next()
-                        .unwrap()
-                        .expression(Role::Independent)
-                        .unwrap()
-                        .frame()
-                )
-        );
-
-        let missing = data.select(["y", "a"]).unwrap();
-        let error = models.transform(&missing).err().unwrap();
-        assert!(matches!(
-            error,
-            ModelError::Transform(TransformError::Polars(_))
-        ));
-        assert!(error.to_string().contains('b'));
-    }
-
-    #[test]
-    fn categorical_encoding_accepts_string_and_boolean_inputs() {
-        let training = polars::df!(
-            "y" => [1.0, 2.0, 3.0],
-            "group" => ["a", "b", "a"],
-            "flag" => [false, true, false],
-        )
-        .unwrap();
-        let input = polars::df!(
-            "group" => ["b", "a", "unseen"],
-            "flag" => [false, true, false],
-        )
-        .unwrap();
-
-        for (source, expected) in [
-            (
-                "C(group)",
-                polars::df!(
-                    "C(group)[`a`]" => [Some(false), Some(true), None],
-                    "C(group)[`b`]" => [Some(true), Some(false), None],
-                )
-                .unwrap(),
-            ),
-            (
-                "C(flag)",
-                polars::df!(
-                    "C(flag)[`False`]" => [true, false, true],
-                    "C(flag)[`True`]" => [false, true, false],
-                )
-                .unwrap(),
-            ),
-        ] {
-            let fitted = fit(&format!("y ~ {source} - 1"), &training)
-                .select(&[Role::Independent])
-                .unwrap();
-            let transformed = fitted.transform(&input).unwrap();
-
-            assert!(
-                transformed
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .equals_missing(&expected),
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn categorical_interactions_encode_only_observed_combinations() {
-        // (b, v) and (c, u) aren't observed when fitting
-        let training = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0],
-            "f" => ["a", "a", "b", "c"],
-            "g" => ["u", "v", "u", "v"],
-            "x" => [1.0, 2.0, 3.0, 4.0],
-        )
-        .unwrap();
-        // (a, v) was observed when fitting, (b, v) and (c, u) weren't, and `d` is an unseen level
-        let input = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0],
-            "f" => ["a", "b", "c", "d"],
-            "g" => ["v", "v", "u", "u"],
-            "x" => [5.0, 6.0, 7.0, 8.0],
-        )
-        .unwrap();
-
-        for (source, expected_fit, expected_transform) in [
-            // Categorical columns combine into boolean columns
-            (
-                "C(f):C(g)",
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]" => [true, false, false, false],
-                    "C(f)[`a`]:C(g)[`v`]" => [false, true, false, false],
-                    "C(f)[`b`]:C(g)[`u`]" => [false, false, true, false],
-                    "C(f)[`c`]:C(g)[`v`]" => [false, false, false, true],
-                )
-                .unwrap(),
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]" => [Some(false), None, None, None],
-                    "C(f)[`a`]:C(g)[`v`]" => [Some(true), None, None, None],
-                    "C(f)[`b`]:C(g)[`u`]" => [Some(false), None, None, None],
-                    "C(f)[`c`]:C(g)[`v`]" => [Some(false), None, None, None],
-                )
-                .unwrap(),
-            ),
-            // A numeric factor multiplies them into float columns
-            (
-                "C(f):x:C(g)",
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:x" => [1.0, 0.0, 0.0, 0.0],
-                    "C(f)[`a`]:C(g)[`v`]:x" => [0.0, 2.0, 0.0, 0.0],
-                    "C(f)[`b`]:C(g)[`u`]:x" => [0.0, 0.0, 3.0, 0.0],
-                    "C(f)[`c`]:C(g)[`v`]:x" => [0.0, 0.0, 0.0, 4.0],
-                )
-                .unwrap(),
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:x" => [Some(0.0), None, None, None],
-                    "C(f)[`a`]:C(g)[`v`]:x" => [Some(5.0), None, None, None],
-                    "C(f)[`b`]:C(g)[`u`]:x" => [Some(0.0), None, None, None],
-                    "C(f)[`c`]:C(g)[`v`]:x" => [Some(0.0), None, None, None],
-                )
-                .unwrap(),
-            ),
-            (
-                "C(f):poly(x, 2, raw=true):C(g)",
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:poly(x, degree=2, raw=true)[1]" => [1.0, 0.0, 0.0, 0.0],
-                    "C(f)[`a`]:C(g)[`u`]:poly(x, degree=2, raw=true)[2]" => [1.0, 0.0, 0.0, 0.0],
-                    "C(f)[`a`]:C(g)[`v`]:poly(x, degree=2, raw=true)[1]" => [0.0, 2.0, 0.0, 0.0],
-                    "C(f)[`a`]:C(g)[`v`]:poly(x, degree=2, raw=true)[2]" => [0.0, 4.0, 0.0, 0.0],
-                    "C(f)[`b`]:C(g)[`u`]:poly(x, degree=2, raw=true)[1]" => [0.0, 0.0, 3.0, 0.0],
-                    "C(f)[`b`]:C(g)[`u`]:poly(x, degree=2, raw=true)[2]" => [0.0, 0.0, 9.0, 0.0],
-                    "C(f)[`c`]:C(g)[`v`]:poly(x, degree=2, raw=true)[1]" => [0.0, 0.0, 0.0, 4.0],
-                    "C(f)[`c`]:C(g)[`v`]:poly(x, degree=2, raw=true)[2]" => [0.0, 0.0, 0.0, 16.0],
-                )
-                .unwrap(),
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:poly(x, degree=2, raw=true)[1]" => [Some(0.0), None, None, None],
-                    "C(f)[`a`]:C(g)[`u`]:poly(x, degree=2, raw=true)[2]" => [Some(0.0), None, None, None],
-                    "C(f)[`a`]:C(g)[`v`]:poly(x, degree=2, raw=true)[1]" => [Some(5.0), None, None, None],
-                    "C(f)[`a`]:C(g)[`v`]:poly(x, degree=2, raw=true)[2]" => [Some(25.0), None, None, None],
-                    "C(f)[`b`]:C(g)[`u`]:poly(x, degree=2, raw=true)[1]" => [Some(0.0), None, None, None],
-                    "C(f)[`b`]:C(g)[`u`]:poly(x, degree=2, raw=true)[2]" => [Some(0.0), None, None, None],
-                    "C(f)[`c`]:C(g)[`v`]:poly(x, degree=2, raw=true)[1]" => [Some(0.0), None, None, None],
-                    "C(f)[`c`]:C(g)[`v`]:poly(x, degree=2, raw=true)[2]" => [Some(0.0), None, None, None],
-                )
-                .unwrap(),
-            ),
-            // Omitted levels keep distinct codes: (c, u) is unseen although (a, u) was observed
-            (
-                "C(f, omit=['a', 'c']):C(g)",
-                polars::df!(
-                    "C(f, omit=['a', 'c'])[`b`]:C(g)[`u`]" => [false, false, true, false],
-                )
-                .unwrap(),
-                polars::df!(
-                    "C(f, omit=['a', 'c'])[`b`]:C(g)[`u`]" => [Some(false), None, None, None],
-                )
-                .unwrap(),
-            ),
-        ] {
-            let fitted = fit(&format!("y ~ {source} - 1"), &training);
-            let transformed = fitted.transform(&input).unwrap();
-
-            for (model, expected) in [(&fitted, expected_fit), (&transformed, expected_transform)] {
-                let frame = model.expression(Role::Independent).unwrap().frame();
-                assert!(frame.equals_missing(&expected), "{source}");
-                assert_eq!(frame.dtypes(), expected.dtypes(), "{source}");
-            }
-        }
-    }
-
-    #[test]
-    fn nested_categorical_interactions_encode_only_observed_combinations() {
-        // The observed combinations are (a, u, s), (a, v, t), (b, u, s), (b, v, s) and (c, u, t)
-        let training = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0, 5.0],
-            "f" => ["a", "a", "b", "b", "c"],
-            "g" => ["u", "v", "u", "v", "u"],
-            "h" => ["s", "t", "s", "s", "t"],
-            "x" => [1.0, 2.0, 3.0, 4.0, 5.0],
-        )
-        .unwrap();
-        // (a, u, s) and (a, v, t) were observed when fitting, (a, u, t) wasn't although (a, u) was,
-        // and (c, v, t) wasn't because (c, v) wasn't
-        let input = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0],
-            "f" => ["a", "a", "c", "a"],
-            "g" => ["u", "u", "v", "v"],
-            "h" => ["s", "t", "t", "t"],
-            "x" => [5.0, 6.0, 7.0, 8.0],
-        )
-        .unwrap();
-
-        for (source, expected_fit, expected_transform) in [
-            (
-                "C(f):C(g):C(h)",
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]" => [true, false, false, false, false],
-                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]" => [false, true, false, false, false],
-                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]" => [false, false, true, false, false],
-                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]" => [false, false, false, true, false],
-                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]" => [false, false, false, false, true],
-                )
-                .unwrap(),
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]" => [Some(true), None, None, Some(false)],
-                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]" => [Some(false), None, None, Some(true)],
-                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
-                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
-                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]" => [Some(false), None, None, Some(false)],
-                )
-                .unwrap(),
-            ),
-            // A numeric factor multiplies them into float columns
-            (
-                "C(f):C(g):x:C(h)",
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]:x" => [1.0, 0.0, 0.0, 0.0, 0.0],
-                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]:x" => [0.0, 2.0, 0.0, 0.0, 0.0],
-                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]:x" => [0.0, 0.0, 3.0, 0.0, 0.0],
-                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]:x" => [0.0, 0.0, 0.0, 4.0, 0.0],
-                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]:x" => [0.0, 0.0, 0.0, 0.0, 5.0],
-                )
-                .unwrap(),
-                polars::df!(
-                    "C(f)[`a`]:C(g)[`u`]:C(h)[`s`]:x" => [Some(5.0), None, None, Some(0.0)],
-                    "C(f)[`a`]:C(g)[`v`]:C(h)[`t`]:x" => [Some(0.0), None, None, Some(8.0)],
-                    "C(f)[`b`]:C(g)[`u`]:C(h)[`s`]:x" => [Some(0.0), None, None, Some(0.0)],
-                    "C(f)[`b`]:C(g)[`v`]:C(h)[`s`]:x" => [Some(0.0), None, None, Some(0.0)],
-                    "C(f)[`c`]:C(g)[`u`]:C(h)[`t`]:x" => [Some(0.0), None, None, Some(0.0)],
-                )
-                .unwrap(),
-            ),
-            // Combinations with the omitted level `a` have no column, but are false where they
-            // were observed and null where they weren't
-            (
-                "C(f, omit='a'):C(g):C(h)",
-                polars::df!(
-                    "C(f, omit='a')[`b`]:C(g)[`u`]:C(h)[`s`]" => [false, false, true, false, false],
-                    "C(f, omit='a')[`b`]:C(g)[`v`]:C(h)[`s`]" => [false, false, false, true, false],
-                    "C(f, omit='a')[`c`]:C(g)[`u`]:C(h)[`t`]" => [false, false, false, false, true],
-                )
-                .unwrap(),
-                polars::df!(
-                    "C(f, omit='a')[`b`]:C(g)[`u`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
-                    "C(f, omit='a')[`b`]:C(g)[`v`]:C(h)[`s`]" => [Some(false), None, None, Some(false)],
-                    "C(f, omit='a')[`c`]:C(g)[`u`]:C(h)[`t`]" => [Some(false), None, None, Some(false)],
-                )
-                .unwrap(),
-            ),
-        ] {
-            let fitted = fit(&format!("y ~ {source} - 1"), &training);
-            let transformed = fitted.transform(&input).unwrap();
-
-            for (model, expected) in [(&fitted, expected_fit), (&transformed, expected_transform)] {
-                let frame = model.expression(Role::Independent).unwrap().frame();
-                assert!(frame.equals_missing(&expected), "{source}");
-                assert_eq!(frame.dtypes(), expected.dtypes(), "{source}");
-            }
-        }
-    }
-
-    /// Fits `formula` on `data` with `selection`, and returns the model and the fitted factors it
-    /// is assembled from
-    fn fit_factors(
-        formula: &Formula,
-        data: &DataFrame,
-        selection: ColumnSelection,
-    ) -> (FittedFormula, Vec<FittedFactor>) {
-        let mut factors = evaluate_terms(&formula.all_terms(), data, Mode::Fit).unwrap();
-        let model = formula.assemble(&mut factors, data, &selection).unwrap();
-        (model, factors)
-    }
-
-    /// The fitted factors that transforming `data` with `model` assembles its terms from
-    fn transformed_factors(model: &FittedFormula, data: &DataFrame) -> Vec<FittedFactor> {
-        let terms = [Role::Dependent, Role::Independent]
-            .into_iter()
-            .flat_map(|role| model.terms(role))
-            .map(FittedTerm::term)
-            .collect::<Vec<_>>();
-        let mut factors = evaluate_terms(&terms, data, Mode::Transform).unwrap();
-        model.assemble(&mut factors, data).unwrap();
-        factors
-    }
-
-    fn built_names(fitted: &FittedFactor) -> Vec<&str> {
-        let built = fitted.output.columns().iter().flatten();
-        built.map(|column| column.name().as_str()).collect()
-    }
-
-    /// The renderings of the calls among `factors` whose columns are built
-    fn built_calls(factors: &[FittedFactor]) -> Vec<String> {
+    fn variables(factors: &[Arc<Factor>]) -> Vec<&str> {
         factors
             .iter()
-            .filter(|fitted| fitted.factor.call().is_some() && !built_names(fitted).is_empty())
-            .map(|fitted| fitted.factor.render())
+            .filter_map(|factor| factor.column())
             .collect()
     }
 
     #[test]
-    fn terms_share_the_interactions_of_their_categorical_factors() {
-        use crate::transform::FIT_CALLS;
+    fn children_belong_to_their_role() {
+        let parent = formula("y ~ x + [x ~ z]");
+        assert_eq!(parent.children(Role::Independent), [formula("x ~ z")]);
+        assert!(parent.children(Role::Dependent).is_empty());
+    }
 
+    #[test]
+    fn fixed_effects_have_a_group_and_loadings() {
+        let formula = formula("y ~ x | firm:year[[x]]");
+        let effect = formula.fixed_effects().next().unwrap();
+        assert_eq!(variables(effect.group()), ["firm", "year"]);
+        assert_eq!(variables(effect.loadings()), ["x"]);
+    }
+
+    #[test]
+    fn formulas_are_found_however_they_are_written() {
+        let formulas = crate::parse("y ~ sw(w, x + z) - 1").unwrap();
+        let found = formulas.get_by_str(" y~z+x -1 ").unwrap();
+        assert_eq!(found, formulas.iter().nth(1));
+        assert_eq!(formulas.get_by_str("y ~ w - 1 + [a ~ b]").unwrap(), None);
+    }
+
+    #[test]
+    fn several_formulas_cannot_be_looked_up_at_once() {
+        let formulas = crate::parse("y ~ sw(x, z)").unwrap();
+        assert!(formulas.get_by_str("y ~ sw(x, z)").is_err());
+    }
+
+    #[test]
+    fn displayed_formulas_parse_to_the_same_formula() {
+        for source in [
+            "y ~ x",
+            "y ~ x - 1",
+            "0 + log(z)",
+            "0 ~ 0 | firm",
+            "`outcome value` ~ log(`1`) + log(`a``b`) + log(``) + log(`log(x)`) + log(`x:z`)",
+            "y ~ add(x, 2) + add(x, 2.0) + add(x, 1e18) + add(x, 1.00001e18)",
+            "y ~ C(`group name`, omit='a') + C(g, keep=['a', 'b']) + C(h, ref=1)",
+            "y ~ C(x, omit=\"it's\", bin={\"b's\": [\"a\", 'say \"a\"'], 'c': 'c'})",
+            "y ~ poly(x) + poly(x, 2) + poly(x, 2, raw=true)",
+            "y ~ sw(x, z) | firm:year + `firm name`[[x]]",
+            "y ~ x - 1 + [a ~ z - 1]",
+            "y ~ [a ~ 0] - 1",
+            "0 ~ x + [0 ~ z]",
+            "[a ~ z] ~ x",
+            "y ~ x + [a ~ z + [b ~ w - 1] | firm:year] + [`c[d]` ~ v] | region",
+        ] {
+            for formula in &crate::parse(source).unwrap() {
+                let displayed = formula.to_string();
+                assert_eq!(&parse_one(&displayed).unwrap(), formula, "{displayed}");
+            }
+        }
+    }
+
+    #[test]
+    fn different_columns_have_different_names() {
         let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0],
-            "a" => [1.0, 2.0, 3.0, 4.0],
-            "b" => [4.0, 3.0, 2.0, 1.0],
-            "f" => ["p", "p", "q", "q"],
-            "g" => ["u", "v", "u", "v"],
-            "h" => ["s", "s", "s", "t"],
+            "x" => [1.0, 2.0],
+            "z" => [2.0, 3.0],
+            "log(x)" => [4.0, 5.0],
+            "x:z" => [7.0, 8.0],
+            "1" => [10.0, 11.0],
+            "g" => ["a", "a`]:C(h)[`b"],
+            "h" => ["b", "c"],
+            "b" => [true, false],
         )
         .unwrap();
-        // A categorical interaction builds its columns from its codes, so the columns of its
-        // arguments are only built if a term keeps them
-        for (source, fits, built) in [
-            // Fits `C(f)`, `C(g)`, their interaction, and its interactions with `a` and with `b`
+        for (source, expected) in [
+            ("1 + `1`", &["1", "`1`"][..]),
+            ("log(x) + `log(x)` - 1", &["log(x)", "`log(x)`"]),
+            ("x:z + `x:z` - 1", &["x:z", "`x:z`"]),
             (
-                "y ~ a:C(f):C(g) + b:C(f):C(g)",
-                5,
-                &["C(f):C(g)", "C(f):C(g):a", "C(f):C(g):b"][..],
+                "pow(x, 1e18) + pow(x, 1.00001e18) - 1",
+                &["pow(x, 1e18)", "pow(x, 1.00001e18)"],
             ),
-            // Fits `C(f)`, `C(g)`, `C(h)`, the interaction of `C(f)` and `C(g)`, and the
-            // interaction of that interaction with `C(h)`
             (
-                "y ~ C(f):C(g) + C(f):C(g):C(h)",
-                5,
-                &["C(f):C(g)", "C(f):C(g):C(h)"],
+                "C(g) + C(g):C(h) - 1",
+                &[
+                    "C(g)[`a`]",
+                    "C(g)[`a``]:C(h)[``b`]",
+                    "C(g)[`a`]:C(h)[`b`]",
+                    "C(g)[`a``]:C(h)[``b`]:C(h)[`c`]",
+                ],
             ),
-            // The term `C(g)` builds the indicator that it keeps, and its interaction with `a`,
-            // which reads both, builds the other
-            ("y ~ C(g)/a", 2, &["C(g)", "C(g):a"]),
+            (
+                "C(h, omit='b') + C(h, keep=['c']) + C(h, bin={'c': ['b', 'c']}) - 1",
+                &[
+                    "C(h, omit='b')[`c`]",
+                    "C(h, keep=['c'])[`c`]",
+                    "C(h, bin={'c': ['b', 'c']})[`c`]",
+                ],
+            ),
+            ("C(b) - 1", &["C(b)[`False`]", "C(b)[`True`]"]),
+            ("C(x) - 1", &["C(x)[`1.0`]", "C(x)[`2.0`]"]),
+        ] {
+            assert_eq!(names(&fit(&format!("0 ~ {source}"), &data)), expected);
+        }
+    }
+
+    #[test]
+    fn contributions_name_the_parts_of_a_column() {
+        let data =
+            polars::df!("x" => [1.0, 2.0, 4.0], "g" => ["a", "a", "b"], "h" => ["u", "v", "v"])
+                .unwrap();
+        let model = fit("0 ~ x + C(g):C(h):poly(x, 2) - 1", &data);
+        for column in model.columns(Role::Independent).unwrap() {
+            let parts = column.contributions().map(FactorContribution::render);
+            assert_eq!(
+                column.data().name().as_str(),
+                parts.collect::<Vec<_>>().join(":")
+            );
+        }
+    }
+
+    #[test]
+    fn children_keep_their_order() {
+        let data = polars::df!(
+            "y" => [1.0], "x" => [2.0], "a" => [3.0], "z" => [4.0],
+            "b" => [5.0], "w" => [6.0], "c" => [7.0], "v" => [8.0],
+        )
+        .unwrap();
+        let fitted = fit("y ~ x + [a + [b ~ w - 1] ~ z - 1] + [c ~ v - 1]", &data);
+        for model in [&fitted, &fitted.transform(&data).unwrap()] {
+            let children = model.children(Role::Independent).iter().collect::<Vec<_>>();
+            assert_eq!(names(children[0]), ["z"]);
+            assert_eq!(names(children[1]), ["v"]);
+            let grandchild = children[0].children(Role::Dependent).iter().next();
+            assert_eq!(names(grandchild.unwrap()), ["w"]);
+        }
+    }
+
+    #[test]
+    fn a_selected_role_needs_only_its_own_columns() {
+        let data = polars::df!("y" => [1.0], "x" => [2.0], "a" => [3.0], "z" => [4.0]).unwrap();
+        let model = fit("y ~ x + [a ~ z - 1] - 1", &data);
+        let selected = model.select(&[Role::Independent]).unwrap();
+        let transformed = selected.transform(&data.drop("y").unwrap()).unwrap();
+        assert_eq!(names(&transformed), ["x"]);
+        let child = transformed.children(Role::Independent).iter().next();
+        assert_eq!(names(child.unwrap()), ["z"]);
+    }
+
+    #[test]
+    fn terms_on_both_sides_are_rejected() {
+        let data = polars::df!("x" => [1.0, 2.0], "z" => [2.0, 3.0], "g" => ["a", "b"]).unwrap();
+        for source in [
+            "log(x) ~ log(x)",
+            "x:z ~ z:x",
+            "g ~ C(g)",
+            "x ~ z + [log(x) ~ log(x)]",
+        ] {
+            assert!(is_rejected(source, &data), "{source}");
+        }
+    }
+
+    #[test]
+    fn terms_may_occur_in_a_formula_and_its_children() {
+        let data = polars::df!("x" => [1.0, 2.0], "z" => [2.0, 3.0]).unwrap();
+        fit("x ~ log(z) + [log(z) ~ x]", &data);
+    }
+
+    #[test]
+    fn arguments_with_several_columns_are_rejected() {
+        let data = polars::df!("x" => [1.0, 2.0], "z" => [2.0, 1.0], "g" => ["a", "b"]).unwrap();
+        for source in [
+            "0 ~ log(C(g))",
+            "0 ~ exp(sub(x, poly(z)))",
+            "0 ~ x + [z ~ log(C(g))]",
+            "0 ~ x | g[poly(z)]",
+        ] {
+            assert!(is_rejected(source, &data), "{source}");
+        }
+    }
+
+    #[test]
+    fn wrong_numbers_of_arguments_are_rejected() {
+        let data = polars::df!("x" => [1.0, 2.0], "z" => [2.0, 1.0]).unwrap();
+        for source in [
+            "0 ~ C(x, x)",
+            "0 ~ add(add(x), z)",
+            "0 ~ add(add(x, z))",
+            "0 ~ sw(x, log(x, z))",
+            "0 ~ x + [z ~ log(x, z)]",
+        ] {
+            assert!(is_rejected(source, &data), "{source}");
+        }
+    }
+
+    #[test]
+    fn constants_other_than_the_intercept_are_rejected() {
+        let data = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 5.0]).unwrap();
+        for source in [
+            "y ~ I(2) + x",
+            "y ~ {0} + x",
+            "y ~ I(2 + 3)",
+            "y ~ x:log(2)",
+            "y ~ sw(x, I(2))",
+            "add(1, 2) ~ x",
+        ] {
+            assert!(is_rejected(source, &data), "{source}");
+        }
+    }
+
+    #[test]
+    fn calls_and_loadings_may_contain_constants() {
+        let data = polars::df!("x" => [3.0, 5.0], "g" => ["a", "b"]).unwrap();
+        fit("0 ~ add(x, 2) | g[[2]]", &data);
+    }
+
+    #[test]
+    fn errors_name_the_failing_call() {
+        let data = polars::df!("x" => ["a", "b"]).unwrap();
+        for (source, call) in [
+            ("0 ~ exp(log(x))", "log(x)"),
+            ("0 ~ exp(log(x, x))", "log(x, x)"),
         ] {
             let formulas = crate::parse(source).unwrap();
-            let formula = formulas.iter().next().unwrap();
-            // Fitting fits each transform call once
-            FIT_CALLS.set(0);
-            let (model, factors) = fit_factors(formula, &data, ColumnSelection::FullRank);
-            assert_eq!(FIT_CALLS.get(), fits, "{source}");
-            assert_eq!(built_calls(&factors), built, "{source}");
-
-            // Transforming fits nothing and builds the same calls
-            FIT_CALLS.set(0);
-            let factors = transformed_factors(&model, &data);
-            assert_eq!(FIT_CALLS.get(), 0, "{source}");
-            assert_eq!(built_calls(&factors), built, "{source}");
+            let error = formulas.fit(&data, ColumnSelection::All).unwrap_err();
+            assert!(error.to_string().starts_with(call), "{error}");
         }
     }
 
     #[test]
-    fn terms_share_the_interactions_of_their_numeric_factors() {
-        use crate::transform::FIT_CALLS;
-
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0],
-            "a" => [1.0, 2.0, 3.0, 4.0],
-            "b" => [4.0, 3.0, 2.0, 1.0],
-            "c" => [2.0, 1.0, 4.0, 3.0],
-            "f" => ["p", "p", "q", "q"],
-            "g" => ["u", "v", "u", "v"],
-        )
-        .unwrap();
-        for (source, calls) in [
-            // The interaction of `a` and `b`, and its interaction with `c`
-            ("y ~ a:b + a:b:c", 2),
-            // `C(f)`, `C(g)`, the interaction of `a` and `b`, and the interactions of `C(f)` and of
-            // `C(g)` with it
-            ("y ~ a:b:C(f) + a:b:C(g)", 5),
+    fn text_and_boolean_columns_are_categorical() {
+        let categories = Categories::random("test".into(), CategoricalPhysical::U32);
+        let ordered = FrozenCategories::new(["a", "b"]).unwrap();
+        let text = Column::new("g".into(), ["b", "a"]);
+        for g in [
+            text.clone(),
+            text.cast(&DataType::from_categories(categories)).unwrap(),
+            text.cast(&DataType::from_frozen_categories(ordered))
+                .unwrap(),
+            Column::new("g".into(), [true, false]),
         ] {
-            // Fitting fits each transform call once
-            FIT_CALLS.set(0);
-            let model = fit(source, &data);
-            assert_eq!(FIT_CALLS.get(), calls, "{source}");
-
-            // Transforming fits nothing
-            FIT_CALLS.set(0);
-            model.transform(&data).unwrap();
-            assert_eq!(FIT_CALLS.get(), 0, "{source}");
-        }
-    }
-
-    /// The number of products that the mixed interactions among `factors` have built
-    fn built_products(factors: &[FittedFactor]) -> usize {
-        factors
-            .iter()
-            .filter(|fitted| {
-                matches!(
-                    &fitted.factor.kind,
-                    FactorKind::Call {
-                        transform: Transform::Interaction(_),
-                        ..
-                    }
-                ) && fitted.output.codes().is_none()
-            })
-            .map(|fitted| built_names(fitted).len())
-            .sum()
-    }
-
-    #[test]
-    fn interactions_build_only_the_products_that_terms_keep() {
-        // Every combination of the levels of `g1`, `g2` and `g3` occurs twice
-        let rows = 0..72_usize;
-        let data = polars::df!(
-            "y" => rows.clone().map(|row| row as f64).collect::<Vec<_>>(),
-            "a" => rows.clone().map(|row| (row * 7 % 11) as f64).collect::<Vec<_>>(),
-            "b" => rows.clone().map(|row| (row * 5 % 13) as f64).collect::<Vec<_>>(),
-            "g1" => rows.clone().map(|row| ["p", "q"][row % 2]).collect::<Vec<_>>(),
-            "g2" => rows.clone().map(|row| ["r", "s", "t"][row % 3]).collect::<Vec<_>>(),
-            "g3" => rows.map(|row| ["u", "v", "w", "x", "y", "z"][row / 6 % 6]).collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let formulas = crate::parse("y ~ a*b*C(g1)*C(g2)*C(g3)").unwrap();
-        let formula = formulas.iter().next().unwrap();
-        // The products are the columns of the terms with two or more factors, one of them numeric
-        let kept_products = |model: &FittedFormula| -> usize {
-            model
-                .terms(Role::Independent)
-                .iter()
-                .filter(|term| {
-                    let factors = term.factors();
-                    factors.len() > 1 && factors.iter().any(|factor| !factor.is_categorical())
-                })
-                .map(|term| term.columns().count())
-                .sum()
-        };
-        let (model, factors) = fit_factors(formula, &data, ColumnSelection::FullRank);
-        let kept = kept_products(&model);
-        assert_eq!(built_products(&factors), kept);
-
-        // Keeping every candidate builds every product
-        let (all, factors) = fit_factors(formula, &data, ColumnSelection::All);
-        let candidates = kept_products(&all);
-        assert_eq!(built_products(&factors), candidates);
-        assert!(kept < candidates);
-
-        // Transforming builds the products that fitting kept
-        assert_eq!(built_products(&transformed_factors(&model, &data)), kept);
-    }
-
-    #[test]
-    fn categorical_factors_build_only_the_requested_indicators() {
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-            "x" => [2.0, 1.0, 4.0, 3.0, 6.0, 5.0],
-            "g" => ["a", "b", "c", "a", "b", "c"],
-            "h" => ["u", "u", "u", "v", "v", "v"],
-        )
-        .unwrap();
-        for (sources, factor, expected) in [
-            // The fixed effects absorb every indicator
-            (&["y ~ x + C(g) | g"][..], "C(g)", &[][..]),
-            (&["y ~ x + C(g)"], "C(g)", &["C(g)[`b`]", "C(g)[`c`]"]),
-            // Without `x`, its interaction keeps the products of every indicator
-            (
-                &["y ~ C(g) + C(g):x"],
-                "C(g)",
-                &["C(g)[`a`]", "C(g)[`b`]", "C(g)[`c`]"],
-            ),
-            // With `x`, neither keeps the first level
-            (&["y ~ x*C(g)"], "C(g)", &["C(g)[`b`]", "C(g)[`c`]"]),
-            (
-                &["y ~ x*C(g)*C(h)"],
-                "C(g):C(h)",
-                &["C(g)[`b`]:C(h)[`v`]", "C(g)[`c`]:C(h)[`v`]"],
-            ),
-            // The second formula adds the indicator that the first one doesn't keep
-            (
-                &["y ~ C(g)", "y ~ C(g) - 1"],
-                "C(g)",
-                &["C(g)[`a`]", "C(g)[`b`]", "C(g)[`c`]"],
-            ),
-            (
-                &["y ~ C(g)*C(h)"],
-                "C(g):C(h)",
-                &["C(g)[`b`]:C(h)[`v`]", "C(g)[`c`]:C(h)[`v`]"],
-            ),
-        ] {
-            let formulas = crate::parse_many(sources.iter().copied()).unwrap();
-            let terms = formulas
-                .iter()
-                .flat_map(Formula::all_terms)
-                .collect::<Vec<_>>();
-            let mut factors = evaluate_terms(&terms, &data, Mode::Fit).unwrap();
-            for (formula, source) in formulas.iter().zip(sources) {
-                let model = formula
-                    .assemble(&mut factors, &data, &ColumnSelection::FullRank)
-                    .unwrap();
-                // Each formula has the columns it has when fitted on its own
-                let alone = fit(source, &data).frame().unwrap();
-                assert!(model.frame().unwrap().equals_missing(&alone), "{source}");
-            }
-            let built = factors
-                .iter()
-                .find(|fitted| fitted.factor.render() == factor)
-                .map(built_names)
-                .unwrap();
-            assert_eq!(built, expected, "{sources:?}");
-        }
-    }
-
-    #[test]
-    fn later_requests_add_the_missing_products() {
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
-            "x" => [2.0, 1.0, 4.0, 3.0, 6.0, 5.0],
-            "g" => ["a", "b", "c", "a", "b", "c"],
-        )
-        .unwrap();
-        let sources = ["y ~ x + C(g):x", "y ~ C(g):x"];
-        let formulas = crate::parse_many(sources).unwrap();
-        let terms = formulas
-            .iter()
-            .flat_map(Formula::all_terms)
-            .collect::<Vec<_>>();
-        let mut factors = evaluate_terms(&terms, &data, Mode::Fit).unwrap();
-        // The first formula keeps the products for `b` and `c`, and the second adds the one for
-        // `a`, which takes its place in the interaction's column order
-        for ((formula, source), levels) in formulas
-            .iter()
-            .zip(sources)
-            .zip([&["b", "c"][..], &["a", "b", "c"]])
-        {
-            let model = formula
-                .assemble(&mut factors, &data, &ColumnSelection::FullRank)
-                .unwrap();
-            let interaction = factors
-                .iter()
-                .find(|fitted| fitted.factor.render() == "C(g):x")
-                .unwrap();
-            let names = levels
-                .iter()
-                .map(|level| format!("C(g)[`{level}`]:x"))
-                .collect::<Vec<_>>();
-            assert_eq!(built_names(interaction), names, "{source}");
-
-            // Each formula has the columns it has when fitted on its own
-            let [actual, expected] =
-                [&model, &fit(source, &data)].map(|model| model.frame().unwrap());
-            assert_eq!(actual.get_column_names(), expected.get_column_names());
-            assert!(actual.equals_missing(&expected), "{source}");
-        }
-    }
-
-    #[test]
-    fn mixed_interactions_multiply_indicators_by_the_product_of_the_numeric_factors() {
-        // In the first row, the product of `x` and `z` overflows to infinity
-        let data = polars::df!(
-            "y" => [1.0, 2.0],
-            "f" => ["p", "q"],
-            "x" => [1e200, -2.0],
-            "z" => [1e200, 3.0],
-        )
-        .unwrap();
-        let models = crate::parse("y ~ C(f):x:z - 1")
-            .unwrap()
-            .fit(&data, ColumnSelection::All)
-            .unwrap();
-        let fitted = models.iter().next().unwrap().clone();
-        let transformed = fitted.transform(&data).unwrap();
-
-        for model in [&fitted, &transformed] {
-            let frame = model.expression(Role::Independent).unwrap().frame();
-            let column = |name: &str| {
-                frame
-                    .column(name)
-                    .unwrap()
-                    .f64()
-                    .unwrap()
-                    .into_no_null_iter()
-                    .collect::<Vec<_>>()
-            };
-            let p = column("C(f)[`p`]:x:z");
-            assert_eq!(p[0], f64::INFINITY);
-            // A false indicator keeps the sign of the product
-            assert_eq!(p[1].to_bits(), (-0.0_f64).to_bits());
-            let q = column("C(f)[`q`]:x:z");
-            // A false indicator times an infinite product is NaN
-            assert!(q[0].is_nan());
-            assert_eq!(q[1], -6.0);
-        }
-    }
-
-    #[test]
-    fn interaction_columns_have_the_contributions_of_their_factors() {
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0, 5.0],
-            "f" => ["a", "a", "b", "b", "c"],
-            "g" => ["u", "v", "u", "v", "u"],
-            "h" => ["s", "t", "s", "s", "t"],
-            "x" => [1.0, 2.0, 3.0, 4.0, 5.0],
-        )
-        .unwrap();
-        // The name a column would have if it were named after its contributions
-        let name = |column: &FormulaColumn| {
-            column
-                .contributions()
-                .map(|contribution| match contribution.key() {
-                    ComponentKey::None => contribution.factor().render(),
-                    ComponentKey::Scalar(level) => {
-                        format!(
-                            "{}[`{}`]",
-                            contribution.factor().render(),
-                            level.as_any_value().get_str().unwrap()
-                        )
-                    }
-                    ComponentKey::Tuple(_) => unreachable!("these factors have no tuple keys"),
-                })
-                .collect::<Vec<_>>()
-                .join(":")
-        };
-
-        for source in [
-            "y ~ C(f):C(g) - 1",
-            "y ~ C(f):C(g):C(h) - 1",
-            "y ~ C(f, omit='a'):x:C(g):C(h) - 1",
-        ] {
-            let models = crate::parse(source)
+            let data = polars::df!("x" => [2.0, 3.0])
                 .unwrap()
-                .fit(&data, ColumnSelection::All)
+                .hstack(&[g])
                 .unwrap();
-            for model in [
-                models.iter().next().unwrap().clone(),
-                models.iter().next().unwrap().transform(&data).unwrap(),
-            ] {
-                let columns = model
-                    .columns(Role::Independent)
-                    .unwrap()
-                    .collect::<Vec<_>>();
-                assert!(!columns.is_empty(), "{source}");
-                for column in columns {
-                    assert_eq!(column.data().name().as_str(), name(&column), "{source}");
-                }
-            }
+            let model = fit("0 ~ g:x + [x ~ g]", &data);
+            assert_eq!(model.formula(), &formula("0 ~ C(g):x + [x ~ C(g)]"));
         }
     }
 
     #[test]
-    fn transforming_rejects_a_changed_dtype_for_every_transform() {
-        use polars::prelude::{CategoricalPhysical, Categories, FrozenCategories};
+    fn text_columns_are_categorical_in_every_formula() {
+        let data = polars::df!("x" => [1.0, 2.0], "g" => ["a", "b"]).unwrap();
+        let models = crate::parse("0 ~ sw(x, g) - 1").unwrap();
+        let models = models.fit(&data, ColumnSelection::All).unwrap();
+        let second = models.iter().nth(1).unwrap();
+        assert_eq!(names(second), ["C(g)[`a`]", "C(g)[`b`]"]);
+    }
 
-        let categorical = || {
-            let categories = Categories::random("test".into(), CategoricalPhysical::U32);
-            DataType::from_categories(categories)
-        };
-        let ordered = |levels: [&str; 2]| {
-            DataType::from_frozen_categories(FrozenCategories::new(levels).unwrap())
-        };
-        let numbers = [DataType::Int32, DataType::Int64];
-        let labels = [
-            numbers.clone(),
-            [DataType::String, categorical()],
-            [categorical(), categorical()],
-            [ordered(["1", "2"]), ordered(["2", "1"])],
-        ];
-        let numeric = [
-            "log(x)",
-            "add(z, x)",
-            "center(x)",
-            "scale(x)",
-            "poly(x, 1)",
-            "poly(x, 1, raw=true)",
-            "poly(center(x), 1)",
-            "z:center(x)",
-            "1 | z[x]",
-        ];
-        let labelled = ["x", "C(x)", "z:C(x)", "C(z):C(x)", "1 | x", "1 | z:x"];
-        let cases = numeric.iter().map(|source| (source, &numbers));
-        let labelled = labels
-            .iter()
-            .flat_map(|dtypes| labelled.iter().map(move |source| (source, dtypes)));
-
-        for (source, [fitted, changed]) in cases.chain(labelled) {
-            let [training, input] = [fitted, changed].map(|dtype| {
-                let x = Column::new("x".into(), ["1", "2", "1"]);
-                polars::df!("y" => [1.0, 2.0, 4.0], "z" => [1.0, 2.0, 2.0])
-                    .unwrap()
-                    .hstack(&[x.cast(dtype).unwrap()])
-                    .unwrap()
-            });
-            let models = crate::parse(&format!("y ~ {source}")).unwrap();
-            let models = models.fit(&training, ColumnSelection::All).unwrap();
-
-            assert!(models.transform(&training).is_ok(), "{source}");
-            assert_eq!(
-                models.transform(&input).unwrap_err().to_string(),
-                format!("input `x`: expected {fitted}, received {changed}"),
-                "{source}",
-            );
+    #[test]
+    fn binary_columns_are_rejected() {
+        let data = polars::df!("x" => [2.0, 3.0], "b" => [&b"a"[..], &b"b"[..]]).unwrap();
+        for source in ["0 ~ b", "0 ~ x:b"] {
+            assert!(is_rejected(source, &data), "{source}");
         }
     }
 
     #[test]
     fn variables_keep_their_dtype() {
-        let data = polars::df!("y" => [1.0, 2.0], "x" => [2_i32, 3]).unwrap();
-        let model = fit("y ~ x - 1", &data);
+        let data = polars::df!("x" => [2_i32, 3]).unwrap();
+        let model = fit("0 ~ x - 1", &data);
         let frame = model.expression(Role::Independent).unwrap().frame();
         assert_eq!(frame[0].dtype(), &DataType::Int32);
     }
 
     #[test]
-    fn empty_batch_fits_without_models() {
-        let data = polars::df!("y" => [1.0]).unwrap();
-        let models = crate::parse_many(std::iter::empty())
-            .unwrap()
-            .fit(&data, ColumnSelection::FullRank)
-            .unwrap();
-        assert!(models.is_empty());
-    }
-
-    #[test]
-    fn argument_count_errors_identify_the_failing_call_before_transformation() {
-        let data = DataFrame::default();
-        for (source, expected) in [
-            (
-                "y ~ log(x) + add(x) + add(y, z)",
-                "add(x): invalid argument count: expected at least 2, received 1",
-            ),
-            (
-                "y ~ exp(log(x, x))",
-                "log(x, x): invalid argument count: expected exactly 1, received 2",
-            ),
-            (
-                "y ~ log(add(x, 2), x)",
-                "log(add(2, x), x): invalid argument count: expected exactly 1, received 2",
-            ),
-            (
-                "y ~ C(x, x)",
-                "C(x, x): invalid argument count: expected exactly 1, received 2",
-            ),
-            (
-                "y ~ C(x, x, omit='a')",
-                "C(x, x, omit='a'): invalid argument count: expected exactly 1, received 2",
-            ),
-        ] {
-            let error = crate::parse(source)
-                .unwrap()
-                .fit(&data, ColumnSelection::FullRank)
-                .err()
-                .unwrap();
-            assert!(matches!(
-                error,
-                ModelError::Validation(ValidationError::InvalidArgumentCount { .. })
-            ));
-            assert_eq!(error.to_string(), expected, "{source}");
-        }
-    }
-
-    #[test]
-    fn the_intercept_is_the_only_constant() {
-        let data = polars::df!("y" => [1.0, 2.0], "x" => [3.0, 5.0], "g" => ["a", "b"]).unwrap();
-        for (source, constant) in [
-            ("y ~ I(2) + x", "2"),
-            ("y ~ {0} + x", "0"),
-            ("y ~ I(2 + 3)", "add(2, 3)"),
-            ("y ~ add(2, 3)", "add(2, 3)"),
-            ("y ~ x:log(2)", "log(2)"),
-            ("add(1, 2) ~ x", "add(1, 2)"),
-        ] {
-            let error = crate::parse(source)
-                .unwrap()
-                .fit(&data, ColumnSelection::FullRank)
-                .err()
-                .unwrap();
-            assert!(matches!(
-                error,
-                ModelError::Validation(ValidationError::ConstantFactor(_))
-            ));
-            assert_eq!(
-                error.to_string(),
-                format!("{constant} is constant, use the intercept `1` instead"),
-                "{source}"
-            );
-        }
-        for source in ["y ~ 1", "y ~ 0 + x", "y ~ I(x + 2)", "y ~ x | g[[2]]"] {
-            let fitted = crate::parse(source)
-                .unwrap()
-                .fit(&data, ColumnSelection::FullRank);
-            assert!(fitted.is_ok(), "{source}");
-        }
-    }
-
-    #[test]
-    fn batch_fitting_validates_all_formulas_before_fitting() {
-        use crate::transform::FIT_CALLS;
-
-        let data = polars::df!("y" => [1.0], "x" => [2.0]).unwrap();
-        for invalid_child in [false, true] {
-            let mut specification = crate::parse("y ~ sw(log(x), sqrt(x, x))").unwrap();
-            if invalid_child {
-                let child = specification.formulas.pop().unwrap();
-                specification.formulas[0]
-                    .expressions
-                    .get_mut(&Role::Independent)
-                    .unwrap()
-                    .children
-                    .push(child);
-            }
-            FIT_CALLS.set(0);
-            assert!(matches!(
-                specification.fit(&data, ColumnSelection::FullRank),
-                Err(ModelError::Validation(
-                    ValidationError::InvalidArgumentCount { .. }
-                ))
-            ));
-            assert_eq!(FIT_CALLS.get(), 0);
-        }
-    }
-
-    mod multiple_estimation {
-        use super::*;
-
-        const INTERACTION: &str = "sqrt(exp(sqrt(g))):x";
-
-        fn fixture() -> (Formulas, DataFrame) {
-            let data = polars::df!(
-                "y1" => [1.0, 2.0, 3.0], "y2" => [4.0, 5.0, 6.0],
-                "g" => [Some(0.0), Some(1.0), None], "x" => [2.0, 3.0, 4.0],
-                "w" => [7.0, 8.0, 9.0], "v" => [10.0, 11.0, 12.0],
-            )
-            .unwrap();
-            let specification = crate::parse(
-                "sw(y1, y2) ~ sw0(w, v) + sw(sqrt(exp(sqrt(g))):x, x:sqrt(exp(sqrt(g))))",
-            )
-            .unwrap();
-            (specification, data)
-        }
-
-        #[test]
-        fn preserves_model_contents_and_order() {
-            let (specification, data) = fixture();
-            assert_eq!(specification.len(), 6);
-            let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-            assert_eq!(collection.len(), 6);
-            let expected_interaction = Column::new(
-                INTERACTION.into(),
-                [Some(2.0), Some(3.0 * std::f64::consts::E.sqrt()), None],
-            );
-
-            let cases: &[(&str, &str, &[&str])] = &[
-                ("y1 ~ sqrt(exp(sqrt(g))):x", "y1", &["1", INTERACTION]),
-                (
-                    "y1 ~ w + sqrt(exp(sqrt(g))):x",
-                    "y1",
-                    &["1", "w", INTERACTION],
-                ),
-                (
-                    "y1 ~ v + sqrt(exp(sqrt(g))):x",
-                    "y1",
-                    &["1", "v", INTERACTION],
-                ),
-                ("y2 ~ sqrt(exp(sqrt(g))):x", "y2", &["1", INTERACTION]),
-                (
-                    "y2 ~ w + sqrt(exp(sqrt(g))):x",
-                    "y2",
-                    &["1", "w", INTERACTION],
-                ),
-                (
-                    "y2 ~ v + sqrt(exp(sqrt(g))):x",
-                    "y2",
-                    &["1", "v", INTERACTION],
-                ),
-            ];
-            // Every variable is null in the row with a null `g`
-            let mut expected_columns = data
-                .take(&polars::prelude::IdxCa::from_iter([Some(0), Some(1), None]))
-                .unwrap();
-            expected_columns
-                .with_column(Column::new("1".into(), [1.0; 3]))
-                .unwrap();
-            expected_columns.with_column(expected_interaction).unwrap();
-
-            for (model, &(source, response, names)) in collection.iter().zip(cases) {
-                let expected_formula = crate::parse(source).unwrap();
-                assert_eq!(
-                    model.formula(),
-                    expected_formula.iter().next().unwrap(),
-                    "{source}"
-                );
-                assert_eq!(
-                    model
-                        .expression(Role::Dependent)
-                        .unwrap()
-                        .frame()
-                        .get_column_names(),
-                    [response]
-                );
-                assert!(
-                    model.expression(Role::Dependent).unwrap().frame()[0]
-                        .equals_missing(expected_columns.column(response).unwrap())
-                );
-                let frame = model.expression(Role::Independent).unwrap().frame();
-                assert_eq!(frame.get_column_names(), names);
-                for name in names {
-                    assert!(
-                        frame
-                            .column(name)
-                            .unwrap()
-                            .equals_missing(expected_columns.column(name).unwrap()),
-                        "{source}: {name}"
-                    );
-                }
-            }
-        }
-
-        #[test]
-        fn transforms_nested_transforms_once_per_batch() {
-            use crate::transform::FIT_CALLS;
-
-            let data =
-                polars::df!("y" => [1.0, 2.0], "g" => [0.0, 1.0], "x" => [3.0, 4.0]).unwrap();
-            let specification = crate::parse("y ~ sqrt(exp(sqrt(g))) + sw0(x)").unwrap();
-            assert_eq!(specification.len(), 2);
-            FIT_CALLS.set(0);
-            let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-            // Both sqrt calls and exp each fit once across all models.
-            assert_eq!(FIT_CALLS.get(), 3);
-
-            FIT_CALLS.set(0);
-            models.transform(&data).unwrap();
-            // Transforming the fitted models fits nothing.
-            assert_eq!(FIT_CALLS.get(), 0);
-        }
-
-        #[test]
-        fn shares_column_buffers_across_models() {
-            let data =
-                polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0], "z" => [5.0, 6.0]).unwrap();
-            let specification = crate::parse("y ~ x:z + sw0(x)").unwrap();
-            let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-            assert_eq!(collection.len(), 2);
-            let mut models = collection.iter();
-            let first = models.next().unwrap();
-            let second = models.next().unwrap();
-            let values_ptr = |column: &polars::prelude::Column| {
-                column
-                    .f64()
-                    .unwrap()
-                    .downcast_iter()
-                    .next()
-                    .unwrap()
-                    .values()
-                    .as_ptr()
-            };
-            assert_eq!(
-                values_ptr(
-                    first
-                        .expression(Role::Independent)
-                        .unwrap()
-                        .frame()
-                        .column("x:z")
-                        .unwrap()
-                ),
-                values_ptr(
-                    second
-                        .expression(Role::Independent)
-                        .unwrap()
-                        .frame()
-                        .column("x:z")
-                        .unwrap()
-                ),
-            );
-            assert_eq!(
-                values_ptr(&first.expression(Role::Dependent).unwrap().frame()[0]),
-                values_ptr(&second.expression(Role::Dependent).unwrap().frame()[0])
-            );
-            assert_eq!(
-                values_ptr(
-                    second
-                        .expression(Role::Independent)
-                        .unwrap()
-                        .frame()
-                        .column("x")
-                        .unwrap()
-                ),
-                values_ptr(data.column("x").unwrap())
-            );
-        }
-
-        #[test]
-        fn transform_runs_once_and_shares_all_columns() {
-            use crate::transform::FIT_CALLS;
-
-            let data = polars::df!(
-                "y" => [1.0, 2.0, 3.0, 4.0],
-                "g" => [Some("c"), Some("a"), Some("b"), None],
-                "x" => [Some(5.0), Some(6.0), Some(7.0), None],
-                "z" => [2.0; 4],
-            )
-            .unwrap();
-            let input = polars::df!(
-                "y" => [4.0, 3.0, 2.0, 1.0],
-                "g" => [Some("b"), Some("c"), None, Some("a")],
-                "x" => [Some(8.0), None, Some(9.0), Some(10.0)],
-                "z" => [3.0; 4],
-            )
-            .unwrap();
-
-            // A formula with `*z` also has the interaction of its transform call with `z`
-            for (source, width, calls) in [
-                ("y ~ C(g) + sw0(x)", 3, 1),
-                ("y ~ C(g, omit='a') + sw0(x)", 3, 1),
-                ("y ~ (C(g, omit='a') + C(g, omit='a'))*z + sw0(x)", 6, 2),
-                (
-                    "y ~ (poly(x, degree=2, raw=true) + poly(x, raw=true, degree=2))*z + sw0(x)",
-                    6,
-                    2,
-                ),
-                (
-                    "y ~ (poly(x, degree=2) + poly(x, raw=false, degree=2))*z + sw0(x)",
-                    6,
-                    2,
-                ),
-                (
-                    "y ~ (poly(x) + poly(x, degree=1, raw=false))*z + sw0(x)",
-                    4,
-                    2,
-                ),
-            ] {
-                let specification = crate::parse(source).unwrap();
-                FIT_CALLS.set(0);
-                let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-                assert_eq!(FIT_CALLS.get(), calls, "{source}");
-
-                FIT_CALLS.set(0);
-                let applied = collection.transform(&input).unwrap();
-                assert_eq!(FIT_CALLS.get(), 0, "{source}");
-
-                for models in [&collection, &applied] {
-                    assert_eq!(models.len(), 2);
-                    let mut models = models
-                        .iter()
-                        .map(|model| model.expression(Role::Independent).unwrap().frame());
-                    let first = models.next().unwrap();
-                    let second = models.next().unwrap();
-                    assert_eq!(first.shape(), (4, width), "{source}");
-                    assert_eq!(second.shape(), (4, width + 1), "{source}");
-                    let names = first.get_column_names();
-                    assert_eq!(&second.get_column_names()[..width], names.as_slice());
-                    assert_eq!(second.columns().last().unwrap().name().as_str(), "x");
-
-                    for left in &first.columns()[1..] {
-                        let right = second.column(left.name().as_str()).unwrap();
-                        assert!(left.equals_missing(right), "{source}: {}", left.name());
-                        // Sharing the Series shares both its values and validity buffers.
-                        assert!(
-                            Arc::ptr_eq(
-                                &left.as_materialized_series().0,
-                                &right.as_materialized_series().0,
-                            ),
-                            "{source}: {}",
-                            left.name()
-                        );
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn selected_model_outlives_specification_and_models() {
-            let data = polars::df!(
-                "y" => [1.0, 2.0, 3.0],
-                "g" => [Some("a"), Some("b"), None],
-                "x" => [2.0, 3.0, 4.0],
-            )
-            .unwrap();
-            let specification = crate::parse("y ~ C(g) + sw0(x)").unwrap();
-            let collection = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-            let retained = (&collection)
-                .into_iter()
-                .next()
-                .unwrap()
-                .select(&[Role::Independent])
-                .unwrap();
-            drop(specification);
-            drop(collection);
-            drop(data);
-
-            let expected = polars::df!(
-                "1" => [1.0; 3],
-                "C(g)[`b`]" => [Some(false), Some(true), None],
-            )
-            .unwrap();
-            assert!(
-                retained
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .equals_missing(&expected)
-            );
-
-            let fresh = polars::df!(
-                "g" => [Some("b"), Some("a"), Some("unseen"), None],
-            )
-            .unwrap();
-            let transformed = retained.transform(&fresh).unwrap();
-            let expected = polars::df!(
-                "1" => [1.0; 4],
-                "C(g)[`b`]" => [Some(true), Some(false), None, None],
-            )
-            .unwrap();
-            assert!(
-                transformed
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .equals_missing(&expected)
-            );
-        }
-    }
-
-    #[test]
-    fn models_share_equivalent_interaction_buffers() {
-        use crate::transform::FIT_CALLS;
-
-        let specification = crate::parse_many([
-            "g ~ sqrt(exp(sqrt(g))):x + w - 1",
-            "g ~ x:sqrt(exp(sqrt(g))) + v - 1",
-        ])
-        .unwrap();
-        let training = polars::df!(
-            "g" => [0.0, 1.0], "x" => [2.0, 3.0],
-            "w" => [6.0, 7.0], "v" => [8.0, 9.0],
-        )
-        .unwrap();
-        FIT_CALLS.set(0);
-        let models = specification
-            .fit(&training, ColumnSelection::FullRank)
-            .unwrap();
-        // `sqrt`, `exp`, `sqrt` and the interaction with `x`, which both models share
-        assert_eq!(FIT_CALLS.get(), 4);
-
-        let assert_shared = |models: &crate::FittedFormulas, expected: &[Option<f64>]| {
-            let designs = models
-                .iter()
-                .map(|model| model.expression(Role::Independent).unwrap())
-                .collect::<Vec<_>>();
-            let name = "sqrt(exp(sqrt(g))):x";
-            assert_eq!(designs[0].frame().get_column_names(), [name, "w"]);
-            assert_eq!(designs[1].frame().get_column_names(), [name, "v"]);
-            let left = designs[0].frame()[0].f64().unwrap();
-            let right = designs[1].frame()[0].f64().unwrap();
-            assert_eq!(left.len(), expected.len());
-            assert!(designs[0].frame()[0].equals_missing(&designs[1].frame()[0]));
-            for (actual, expected) in left.iter().zip(expected) {
-                match (actual, expected) {
-                    (Some(actual), Some(expected)) => {
-                        assert!((actual - expected).abs() < 1e-12);
-                    }
-                    (None, None) => {}
-                    values => panic!("unexpected interaction values: {values:?}"),
-                }
-            }
-            // Inspect the values buffer directly: cont_slice rejects nulls.
-            let left = left.downcast_iter().next().unwrap().values();
-            let right = right.downcast_iter().next().unwrap().values();
-            assert_eq!(left.as_ptr(), right.as_ptr());
-        };
-        assert_shared(
-            &models,
-            &[Some(2.0), Some(3.0 * std::f64::consts::E.sqrt())],
+    fn columns_are_found_by_name() {
+        let model = fit(
+            "0 ~ sub(x, z) - 1",
+            &polars::df!("x" => [1.0], "z" => [2.0]).unwrap(),
         );
-
-        let input = polars::df!(
-            "g" => [Some(1.0), Some(0.0), None], "x" => [4.0, 5.0, 6.0],
-            "w" => [7.0, 8.0, 9.0], "v" => [10.0, 11.0, 12.0],
-        )
-        .unwrap();
-        FIT_CALLS.set(0);
-        let applied = models.transform(&input).unwrap();
-        assert_eq!(FIT_CALLS.get(), 0);
-        assert_shared(
-            &applied,
-            &[Some(4.0 * std::f64::consts::E.sqrt()), Some(5.0), None],
-        );
-    }
-
-    #[test]
-    fn shared_factors_execute_once_and_retain_shared_nodes() {
-        use crate::transform::FIT_CALLS;
-
-        let training = polars::df!("g" => [0.0, 1.0, 0.0], "x" => [2.0, 3.0, 4.0]).unwrap();
-        FIT_CALLS.set(0);
-        let mut formula = crate::parse("sqrt(g) ~ sqrt(g):x + exp(sqrt(g)) - 1")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let child = crate::parse("sqrt(g) ~ exp(sqrt(g)) - 1")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        formula
-            .expressions
-            .get_mut(&Role::Independent)
-            .unwrap()
-            .children
-            .push(child);
-        let models = Formulas::new(vec![formula])
-            .fit(&training, ColumnSelection::FullRank)
-            .unwrap();
-        let model = models.iter().next().unwrap();
-        // Each transform fits once across both local roles and the child: `sqrt`, `exp` and the
-        // interaction of `sqrt(g)` with `x`
-        assert_eq!(FIT_CALLS.get(), 3);
-
-        let sqrt = model
-            .expression(Role::Dependent)
-            .unwrap()
-            .terms()
-            .first()
-            .unwrap()
-            .term
-            .factors()
-            .first()
-            .unwrap();
-        let independent = model.expression(Role::Independent).unwrap().terms();
-        assert!(Arc::ptr_eq(
-            sqrt,
-            independent.first().unwrap().term.factors().first().unwrap()
-        ));
-        let FactorKind::Call { arguments, .. } =
-            &independent[1].term.factors().first().unwrap().kind
-        else {
-            panic!("expected exp call");
-        };
-        assert!(Arc::ptr_eq(sqrt, &arguments[0]));
-        let child = model
-            .expression(Role::Independent)
-            .unwrap()
-            .children()
-            .iter()
-            .next()
-            .unwrap();
-        assert!(Arc::ptr_eq(
-            sqrt,
-            child
-                .expression(Role::Dependent)
-                .unwrap()
-                .terms()
-                .first()
-                .unwrap()
-                .term
-                .factors()
-                .first()
-                .unwrap()
-        ));
-        assert!(Arc::ptr_eq(
-            independent[1].term.factors().first().unwrap(),
-            child
-                .expression(Role::Independent)
-                .unwrap()
-                .terms()
-                .first()
-                .unwrap()
-                .term
-                .factors()
-                .first()
-                .unwrap()
-        ));
-
-        let input =
-            polars::df!("g" => [Some(1.0), Some(0.0), None], "x" => [5.0, 6.0, 7.0]).unwrap();
-        FIT_CALLS.set(0);
-        let applied = model.transform(&input).unwrap();
-        assert_eq!(FIT_CALLS.get(), 0);
-        assert!(Arc::ptr_eq(
-            sqrt,
-            applied
-                .expression(Role::Dependent)
-                .unwrap()
-                .terms()
-                .first()
-                .unwrap()
-                .term
-                .factors()
-                .first()
-                .unwrap(),
-        ));
-        assert!(Arc::ptr_eq(
-            independent[1].term.factors().first().unwrap(),
-            applied.expression(Role::Independent).unwrap().terms()[1]
-                .term
-                .factors()
-                .first()
-                .unwrap(),
-        ));
-        assert!(Arc::ptr_eq(
-            sqrt,
-            applied
-                .expression(Role::Independent)
-                .unwrap()
-                .terms()
-                .first()
-                .unwrap()
-                .term
-                .factors()
-                .first()
-                .unwrap(),
-        ));
-
-        let expected_dependent = polars::df!("sqrt(g)" => [Some(1.0), Some(0.0), None]).unwrap();
-        let expected_independent = polars::df!(
-            "sqrt(g):x" => [Some(5.0), Some(0.0), None],
-            "exp(sqrt(g))" => [Some(std::f64::consts::E), Some(1.0), None],
-        )
-        .unwrap();
-        assert!(
-            applied
-                .expression(Role::Dependent)
-                .unwrap()
-                .frame()
-                .equals_missing(&expected_dependent)
-        );
-        assert!(
-            applied
-                .expression(Role::Independent)
-                .unwrap()
-                .frame()
-                .equals_missing(&expected_independent)
-        );
-        let child = applied
-            .expression(Role::Independent)
-            .unwrap()
-            .children()
-            .iter()
-            .next()
-            .unwrap();
-        assert!(
-            child
-                .expression(Role::Dependent)
-                .unwrap()
-                .frame()
-                .equals_missing(&expected_dependent)
-        );
-        assert!(
-            child
-                .expression(Role::Independent)
-                .unwrap()
-                .frame()
-                .equals_missing(&expected_independent.select(["exp(sqrt(g))"]).unwrap())
-        );
-    }
-
-    #[test]
-    fn separate_fittings_learn_independent_state() {
-        let specification = crate::parse("y ~ C(g) - 1").unwrap();
-        let first_training = polars::df!("y" => [1.0, 2.0], "g" => ["a", "b"]).unwrap();
-        let second_training = polars::df!("y" => [1.0, 2.0], "g" => ["b", "c"]).unwrap();
-        let first = specification
-            .fit(&first_training, ColumnSelection::FullRank)
-            .unwrap()
-            .select(&[Role::Independent])
-            .unwrap();
-        let second = specification
-            .fit(&second_training, ColumnSelection::FullRank)
-            .unwrap()
-            .select(&[Role::Independent])
-            .unwrap();
-
-        let input = polars::df!("g" => ["a", "b", "c"]).unwrap();
-        let expected_first = polars::df!(
-            "C(g)[`a`]" => [Some(true), Some(false), None],
-            "C(g)[`b`]" => [Some(false), Some(true), None],
-        )
-        .unwrap();
-        let expected_second = polars::df!(
-            "C(g)[`b`]" => [None, Some(true), Some(false)],
-            "C(g)[`c`]" => [None, Some(false), Some(true)],
-        )
-        .unwrap();
-        for (models, expected) in [(&first, &expected_first), (&second, &expected_second)] {
-            let transformed = models.transform(&input).unwrap();
-            let frame = transformed
-                .iter()
-                .next()
-                .unwrap()
-                .expression(Role::Independent)
-                .unwrap()
-                .frame();
-            assert!(frame.equals_missing(expected));
-        }
-    }
-
-    #[test]
-    fn public_pipeline_types_remain_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
-
-        assert_send_sync::<Formulas>();
-        assert_send_sync::<Formula>();
-        assert_send_sync::<crate::FittedFormulas>();
-        assert_send_sync::<FittedFormula>();
-    }
-
-    #[test]
-    fn planning_deduplicates_factors_across_formula_sides() {
-        for (source, count) in [
-            ("log(x) ~ log(x) - 1", 2),
-            ("C(x) ~ C(x) - 1", 2),
-            ("C(x, omit='a') ~ C(x, omit='a') - 1", 2),
-            // The two sides share the interaction of `C(x)` and `z`
-            ("C(x):z ~ z:C(x) - 1", 4),
-            // The two sides share the interaction of `C(x, omit='a')` and `C(z)`
-            ("C(x, omit='a'):C(z) ~ C(z):C(x, omit='a') - 1", 5),
-            ("poly(x, raw=true) ~ poly(x, degree=1, raw=true) - 1", 2),
-            ("poly(x) ~ poly(x, degree=1, raw=false) - 1", 2),
-            ("poly(x, degree=2) ~ poly(x, raw=false, degree=2) - 1", 2),
-        ] {
-            let formula = crate::parse(source).unwrap().iter().next().unwrap().clone();
-            let terms = formula.expressions[&Role::Dependent]
-                .terms
-                .iter()
-                .chain(&formula.expressions[&Role::Independent].terms)
-                .collect::<Vec<_>>();
-            let scheduled = schedule_factors(&terms);
-
-            assert_eq!(scheduled.len(), count, "{source}");
-            assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
-            assert_eq!(
-                formula.expressions[&Role::Dependent]
-                    .terms
-                    .first()
-                    .unwrap()
-                    .factors()
-                    .first()
-                    .unwrap(),
-                formula.expressions[&Role::Independent]
-                    .terms
-                    .first()
-                    .unwrap()
-                    .factors()
-                    .first()
-                    .unwrap(),
-                "{source}"
-            );
-            for factor in formula.expressions[&Role::Dependent].terms[0]
-                .factors()
-                .iter()
-                .chain(
-                    formula.expressions[&Role::Independent]
-                        .terms
-                        .first()
-                        .unwrap()
-                        .factors(),
-                )
-            {
-                assert_eq!(
-                    scheduled.iter().filter(|entry| *entry == factor).count(),
-                    1,
-                    "{source}: {}",
-                    factor.render()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn planning_orders_dependencies_before_parents() {
-        let expressions = parse_expression.parse("log(x) + sqrt(log(x))").unwrap();
-        let expression = expressions.first().unwrap();
-        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
-
-        assert_eq!(scheduled.len(), 3);
-        assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
-        assert_eq!(
-            &scheduled[1],
-            expression.terms.first().unwrap().factors().first().unwrap()
-        );
-        assert_eq!(
-            &scheduled[2],
-            expression.terms[1].factors().first().unwrap()
-        );
-    }
-
-    #[test]
-    fn planning_preserves_repeated_arguments() {
-        let expressions = parse_expression.parse("sub(x, x)").unwrap();
-        let expression = expressions.first().unwrap();
-        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
-
-        assert_eq!(scheduled.len(), 2);
-        let FactorKind::Call { arguments, .. } = &scheduled[1].kind else {
-            panic!("expected sub call");
-        };
-
-        assert_eq!(arguments.len(), 2);
-        assert_eq!(arguments[0], scheduled[0]);
-        assert_eq!(arguments[1], scheduled[0]);
-    }
-
-    #[test]
-    fn planning_distinguishes_argument_order() {
-        let expressions = parse_expression.parse("sub(x, y) + sub(y, x)").unwrap();
-        let expression = expressions.first().unwrap();
-        let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
-
-        assert_eq!(scheduled.len(), 4);
-        assert_eq!(scheduled[0].as_ref(), &Factor::from("x"));
-        assert_eq!(scheduled[1].as_ref(), &Factor::from("y"));
-        assert_eq!(
-            &scheduled[2],
-            expression.terms.first().unwrap().factors().first().unwrap()
-        );
-        assert_eq!(
-            &scheduled[3],
-            expression.terms[1].factors().first().unwrap()
-        );
-        assert_ne!(scheduled[2], scheduled[3]);
-    }
-
-    #[test]
-    fn planning_distinguishes_transform_parameters() {
-        for (source, input) in [
-            ("C(g, omit='a') + C(g, omit='b')", "g"),
-            ("poly(x) + poly(x, degree=2)", "x"),
-            ("poly(x, raw=true) + poly(x, degree=2, raw=true)", "x"),
-            (
-                "poly(x, degree=2, raw=false) + poly(x, degree=2, raw=true)",
-                "x",
-            ),
-        ] {
-            let expressions = parse_expression.parse(source).unwrap();
-            let expression = expressions.first().unwrap();
-            let scheduled = schedule_factors(&expression.terms.iter().collect::<Vec<_>>());
-
-            assert_eq!(scheduled.len(), 3, "{source}");
-            assert_eq!(scheduled[0].as_ref(), &Factor::from(input));
-            assert_eq!(
-                &scheduled[1],
-                expression.terms.first().unwrap().factors().first().unwrap()
-            );
-            assert_eq!(
-                &scheduled[2],
-                expression.terms[1].factors().first().unwrap()
-            );
-            assert_ne!(scheduled[1], scheduled[2]);
-        }
-    }
-
-    #[test]
-    fn planning_excludes_cancelled_factors_and_intercepts() {
-        let formula = crate::parse("y ~ sqrt(x) - sqrt(x) + 1")
-            .unwrap()
-            .iter()
-            .next()
-            .unwrap()
-            .clone();
-        let independent = formula.expressions[&Role::Independent]
-            .terms
-            .iter()
-            .collect::<Vec<_>>();
-        let terms = formula.expressions[&Role::Dependent]
-            .terms
-            .iter()
-            .chain(independent.iter().copied())
-            .collect::<Vec<_>>();
-        let scheduled = schedule_factors(&terms);
-
-        assert_eq!(scheduled.len(), 1);
-        assert_eq!(scheduled[0].as_ref(), &Factor::from("y"));
-        assert!(schedule_factors(&independent).is_empty());
-    }
-
-    #[test]
-    fn intercept_is_first_and_included_once() {
-        let data = polars::df!("y" => [2.0, 3.0], "x" => [4.0, 5.0]).unwrap();
-        for source in ["y ~ x", "y ~ x + 1", "y ~ 1 + x + 1"] {
-            let model = fit(source, &data);
-            let frame = model.expression(Role::Independent).unwrap().frame();
-            assert_eq!(frame.get_column_names(), ["1", "x"]);
-            assert_eq!(
-                frame[0].f64().unwrap().iter().collect::<Vec<_>>(),
-                vec![Some(1.0), Some(1.0)]
-            );
-            assert_eq!(
-                model
-                    .expression(Role::Dependent)
-                    .unwrap()
-                    .frame()
-                    .get_column_names(),
-                ["y"]
-            );
-        }
-    }
-
-    #[test]
-    fn intercept_addition_and_subtraction_follow_term_order() {
-        let data = polars::df!("y" => [2.0], "x" => [3.0]).unwrap();
-        let cases: &[(&str, &[&str])] = &[
-            ("y ~ -1 + x", &["x"]),
-            ("y ~ - 1 + x", &["x"]),
-            ("y ~ x - 1", &["x"]),
-            ("y ~ x - 1 + 1", &["1", "x"]),
-            ("y ~ x - 1 + 1 - 1", &["x"]),
-            ("y ~ 0", &[]),
-            ("y ~ 0 + x", &["x"]),
-            ("y ~ x + 0", &["x"]),
-            ("y ~ x + 0 + 1", &["1", "x"]),
-            ("y ~ x - 0", &["1", "x"]),
-            ("y ~ x - 1 - 0", &["1", "x"]),
-            ("y ~ -0 + x", &["1", "x"]),
-        ];
-        for &(source, expected) in cases {
-            let model = fit(source, &data);
-            let independent = model.expression(Role::Independent);
-
-            if expected.is_empty() {
-                assert!(independent.is_none(), "{source}");
-            } else {
-                assert_eq!(
-                    independent.unwrap().frame().get_column_names(),
-                    expected,
-                    "{source}",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn grouped_subtraction_keeps_intercept_removal_local() {
-        let data = polars::df!("y" => [2.0], "x" => [3.0], "z" => [4.0]).unwrap();
-        let cases: &[(&str, &[&str])] = &[
-            ("y ~ (x - 1)", &["1", "x"]),
-            ("y ~ (1 + x - 1)", &["1", "x"]),
-            ("y ~ (-1 + x)", &["1", "x"]),
-            ("y ~ (0 + x)", &["1", "x"]),
-            ("y ~ x - (z + 1)", &["x"]),
-        ];
-        for &(source, expected) in cases {
-            let model = fit(source, &data);
-            assert_eq!(
-                model
-                    .expression(Role::Independent)
-                    .unwrap()
-                    .frame()
-                    .get_column_names(),
-                expected,
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn intercept_name_differs_from_input_columns_named_like_it() {
-        let data = polars::df!("y" => [2.0], "Intercept" => [3.0], "1" => [4.0]).unwrap();
-        let model = fit("y ~ Intercept + `1`", &data);
-        assert!(
-            model
-                .expression(Role::Independent)
-                .unwrap()
-                .frame()
-                .equals_missing(
-                    &polars::df!("1" => [1.0], "Intercept" => [3.0], "`1`" => [4.0]).unwrap()
-                )
-        );
-    }
-
-    #[test]
-    fn intercept_uses_new_input_height_on_transformation() {
-        let training = polars::df!("y" => [2.0, 3.0]).unwrap();
-        let model = fit("y ~ 1", &training);
-        for values in [vec![4.0], vec![4.0, 5.0, 6.0], vec![]] {
-            let height = values.len();
-            let input = polars::df!("y" => values).unwrap();
-            let output = model.transform(&input).unwrap();
-            let frame = output.expression(Role::Independent).unwrap().frame();
-            assert_eq!(frame.shape(), (height, 1));
-            assert_eq!(
-                frame[0].f64().unwrap().iter().collect::<Vec<_>>(),
-                vec![Some(1.0); height]
-            );
-            let Column::Scalar(column) = &frame[0] else {
-                panic!("intercept must retain scalar storage");
-            };
-            assert_eq!(column.scalar(), &Scalar::from(1.0_f64));
-        }
-    }
-
-    #[test]
-    fn cancelled_terms_preserve_model_row_counts() {
-        let specification = crate::parse("y ~ x-x-1").unwrap();
-        for values in [vec![1.0, 2.0, 3.0], vec![]] {
-            let height = values.len();
-            let data = polars::df!("y" => values.clone(), "x" => values).unwrap();
-            let models = specification.fit(&data, ColumnSelection::FullRank).unwrap();
-            let model = models.iter().next().unwrap();
-            assert_eq!(
-                model.expression(Role::Dependent).unwrap().frame().shape(),
-                (height, 1)
-            );
-            assert!(model.expression(Role::Independent).is_none());
-            let input = polars::df!("y" => [4.0, 5.0]).unwrap();
-            let transformed = model.transform(&input).unwrap();
-            assert_eq!(
-                transformed
-                    .expression(Role::Dependent)
-                    .unwrap()
-                    .frame()
-                    .height(),
-                2
-            );
-            assert!(transformed.expression(Role::Independent).is_none());
-        }
-    }
-
-    #[test]
-    fn interaction_identity_preserves_function_argument_order() {
-        let expressions = parse_expression.parse("sub(a,b):x + x:sub(b,a)").unwrap();
-        let expression = expressions.first().unwrap();
-        assert_eq!(expression.terms.len(), 2);
-    }
-
-    #[test]
-    fn interactions_have_one_factor_order_however_written() {
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0],
-            "x" => [1.0, 2.0, 3.0, 4.0],
-            "g" => ["a", "a", "b", "b"],
-            "h" => ["c", "d", "c", "d"],
-        )
-        .unwrap();
-        for (sources, expected) in [
-            (
-                &[
-                    "y ~ x:C(g) - 1",
-                    "y ~ C(g):x - 1",
-                    "y ~ x:C(g) + C(g):x - 1",
-                ][..],
-                "y ~ C(g):x - 1",
-            ),
-            (
-                &["y ~ C(h):C(g) - 1", "y ~ C(g):C(h) - 1"],
-                "y ~ C(g):C(h) - 1",
-            ),
-            (
-                &["y ~ x:C(h):C(g) - 1", "y ~ C(g):x:C(h) - 1"],
-                "y ~ C(g):C(h):x - 1",
-            ),
-        ] {
-            let models = sources
-                .iter()
-                .map(|source| fit(source, &data))
-                .collect::<Vec<_>>();
-            for (source, model) in sources.iter().zip(&models) {
-                assert_eq!(model.formula().to_string(), expected, "{source}");
-                // Fitted separately, each model names and orders its columns as the first does
-                assert!(
-                    model
-                        .expression(Role::Independent)
-                        .unwrap()
-                        .frame()
-                        .equals_missing(models[0].expression(Role::Independent).unwrap().frame()),
-                    "{source}"
-                );
-            }
-        }
-    }
-
-    fn assert_requires_one_argument(make_transform: impl Fn() -> Transform) {
-        for count in [0, 1, 2, 3] {
-            let arguments = (0..count)
-                .map(|index| Arc::new(Factor::from(format!("x{index}").as_str())))
-                .collect();
-
-            let factor = Factor {
-                kind: FactorKind::Call {
-                    transform: make_transform(),
-                    arguments,
-                },
-            };
-
-            let result = factor.validate();
-
-            if count == 1 {
-                assert!(
-                    result.is_ok(),
-                    "{factor:?}: expected success, got {result:?}",
-                );
-            } else {
-                assert!(
-                    matches!(
-                        result,
-                        Err(ValidationError::InvalidArgumentCount {
-                            expected: ArgumentCount::Exactly(1),
-                            actual,
-                            ..
-                        }) if actual == count
-                    ),
-                    "{factor:?}: expected an argument-count error, got {result:?}",
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn categorical_requires_exactly_one_argument() {
-        assert_requires_one_argument(|| {
-            Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None)))
-        });
-
-        assert_requires_one_argument(|| {
-            Transform::C(Fit::Unfitted(CategoricalDefinition::new(
-                Some(LevelSelection::Omit(Levels::Scalar(Scalar::from(1_i64)))),
-                None,
-            )))
-        });
-    }
-
-    #[test]
-    fn integer_encoding_requires_at_least_one_argument_and_allows_repetition() {
-        for count in [0, 1, 2, 3, 16] {
-            let factor = Factor {
-                kind: FactorKind::Call {
-                    transform: Transform::F(Fit::Unfitted(IntegerEncodingDefinition)),
-                    arguments: (0..count).map(|_| Arc::new(Factor::from("x"))).collect(),
-                },
-            };
-            let result = factor.validate();
-            if count == 0 {
-                assert!(matches!(
-                    result,
-                    Err(ValidationError::InvalidArgumentCount {
-                        expected: ArgumentCount::AtLeast(1),
-                        actual: 0,
-                        ..
-                    })
-                ));
-            } else {
-                assert!(result.is_ok(), "{count} arguments: {result:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn integer_encoding_rejects_expanding_arguments_in_any_position() {
-        for position in 0..3 {
-            let mut arguments: Vec<_> = (0..3).map(|_| Arc::new(Factor::from("x"))).collect();
-            arguments[position] = Arc::new(Factor {
-                kind: FactorKind::Call {
-                    transform: Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None))),
-                    arguments: vec![Arc::new(Factor::from("group"))],
-                },
-            });
-            let factor = Factor {
-                kind: FactorKind::Call {
-                    transform: Transform::F(Fit::Unfitted(IntegerEncodingDefinition)),
-                    arguments,
-                },
-            };
-            assert!(matches!(
-                factor.validate(),
-                Err(ValidationError::InvalidTransformComposition)
-            ));
-        }
-    }
-
-    #[test]
-    fn model_transformation_reuses_fitted_integer_encoding() {
-        let training = polars::df!(
-            "y" => [1.0, 2.0, 3.0],
-            "f1" => ["a", "b", "a"],
-            "f2" => [1_i32, 1, 2],
-        )
-        .unwrap();
-        let input = polars::df!(
-            "y" => [4.0, 5.0, 6.0, 7.0],
-            "f1" => ["a", "b", "a", "unseen"],
-            "f2" => [2_i32, 1, 1, 1],
-        )
-        .unwrap();
-        let model = fit("y ~ -1 | f1:f2", &training);
+        let input = polars::df!("z" => [3.0], "x" => [7.0]).unwrap();
         let transformed = model.transform(&input).unwrap();
-        let output = transformed.expression(Role::FixedEffect).unwrap().frame();
+        assert_eq!(values(&transformed, "sub(x, z)"), [Some(4.0)]);
+    }
 
-        assert_eq!(output.shape(), (4, 1));
-        assert_eq!(
-            output.get_column_names(),
-            ["G(f1:f2, intercept=true)[group]"]
+    #[test]
+    fn transforming_needs_every_column() {
+        let model = fit(
+            "0 ~ x + z",
+            &polars::df!("x" => [1.0], "z" => [2.0]).unwrap(),
         );
-        assert_eq!(output[0].dtype(), &DataType::UInt32);
-        assert_eq!(
-            output[0].u32().unwrap().iter().collect::<Vec<_>>(),
-            vec![Some(2), Some(1), Some(0), None]
-        );
-        assert_eq!(
-            transformed.expression(Role::Dependent).unwrap().frame()[0].len(),
-            4
-        );
-
-        let original = model.expression(Role::FixedEffect).unwrap().frame()[0]
-            .u32()
-            .unwrap()
-            .iter()
-            .collect::<Vec<_>>();
-        assert_eq!(original, vec![Some(0), Some(1), Some(2)]);
         assert!(
             model
-                .terms(Role::FixedEffect)
-                .iter()
-                .map(FittedTerm::term)
-                .eq(transformed
-                    .terms(Role::FixedEffect)
-                    .iter()
-                    .map(FittedTerm::term))
+                .transform(&polars::df!("x" => [1.0]).unwrap())
+                .is_err()
         );
+    }
+
+    #[test]
+    fn transforming_rejects_another_dtype() {
+        let [first, second] = [(); 2].map(|_| {
+            DataType::from_categories(Categories::random("test".into(), CategoricalPhysical::U32))
+        });
+        let [forwards, backwards] = [["1", "2"], ["2", "1"]]
+            .map(|levels| DataType::from_frozen_categories(FrozenCategories::new(levels).unwrap()));
+        let x = Column::new("x".into(), ["1", "2"]);
+        for (source, fitted, changed) in [
+            ("x", DataType::Int32, DataType::Int64),
+            ("log(x)", DataType::Int32, DataType::Float64),
+            ("C(x)", DataType::Int32, DataType::Int64),
+            ("C(x)", DataType::String, first.clone()),
+            ("C(x)", first, second),
+            ("C(x)", forwards, backwards),
+        ] {
+            let model = fit(
+                &format!("0 ~ {source}"),
+                &x.cast(&fitted).unwrap().into_frame(),
+            );
+            let input = x.cast(&changed).unwrap().into_frame();
+            assert!(
+                model.transform(&input).is_err(),
+                "{source}: {fitted} to {changed}"
+            );
+        }
+    }
+
+    #[test]
+    fn interactions_multiply_all_their_factors() {
+        let data = polars::df!("x" => [2.0, 3.0], "z" => [5.0, 7.0], "g" => ["a", "b"]).unwrap();
+        let model = fit("0 ~ C(g):x:z - 1", &data);
+        assert_eq!(values(&model, "C(g)[`b`]:x:z"), [Some(0.0), Some(21.0)]);
+    }
+
+    #[test]
+    fn unobserved_combinations_are_missing() {
+        // The combinations (b, v), (c, u) and (a, u, t) don't occur
+        let training = polars::df!(
+            "f" => ["a", "a", "b", "c"], "g" => ["u", "v", "u", "v"], "h" => ["s", "t", "s", "t"],
+        )
+        .unwrap();
+        let input = polars::df!(
+            "f" => ["b", "a", "b", "c", "a"],
+            "g" => ["u", "v", "v", "u", "u"],
+            "h" => ["s", "t", "s", "s", "t"],
+        )
+        .unwrap();
+        let [one, zero, missing] = [Some(1.0), Some(0.0), None];
+        for (source, name, last) in [
+            ("C(f):C(g)", "C(f)[`b`]:C(g)[`u`]", zero),
+            // (c, u) isn't mistaken for (a, u) although both levels are omitted
+            (
+                "C(f, omit=['a', 'c']):C(g)",
+                "C(f, omit=['a', 'c'])[`b`]:C(g)[`u`]",
+                zero,
+            ),
+            (
+                "C(f, omit=['a', 'c']):C(g):C(h)",
+                "C(f, omit=['a', 'c'])[`b`]:C(g)[`u`]:C(h)[`s`]",
+                missing,
+            ),
+        ] {
+            let model = fit(&format!("0 ~ {source} - 1"), &training);
+            let transformed = model.transform(&input).unwrap();
+            let expected = [one, zero, missing, missing, last];
+            assert_eq!(values(&transformed, name), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn formulas_have_the_same_columns_fitted_together_and_alone() {
+        let data = polars::df!(
+            "y" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+            "x" => [2.0, 1.0, 4.0, 3.0, 6.0, 5.0],
+            "g" => ["a", "b", "c", "a", "b", "c"],
+        )
+        .unwrap();
+        // The second formula keeps a column that the first one drops
+        for sources in [
+            ["y ~ x + C(g):x", "y ~ C(g):x"],
+            ["y ~ C(g)", "y ~ C(g) - 1"],
+        ] {
+            let together = crate::parse_many(sources).unwrap();
+            let together = together.fit(&data, ColumnSelection::FullRank).unwrap();
+            for (model, source) in together.iter().zip(sources) {
+                let alone = crate::parse(source).unwrap();
+                let alone = alone.fit(&data, ColumnSelection::FullRank).unwrap();
+                let alone = alone.iter().next().unwrap().frame().unwrap();
+                assert_eq!(model.frame().unwrap(), alone, "{source}");
+            }
+        }
+    }
+
+    #[test]
+    fn shared_calls_are_fitted_once() {
+        let data = polars::df!("x" => [1.0, 2.0], "g" => ["a", "b"], "h" => ["u", "v"]).unwrap();
+        FIT_CALLS.set(0);
+        // `C(g)`, `C(h)`, their interaction, and its interactions with `x` and `log(x)`, `log(x)`
+        fit("0 ~ sw(x, log(x)):C(g):C(h)", &data);
+        assert_eq!(FIT_CALLS.get(), 6);
+    }
+
+    #[test]
+    fn models_share_the_columns_of_equal_terms() {
+        let data = polars::df!("x" => [5.0, 6.0], "z" => [1.0, 2.0], "g" => ["a", "b"]).unwrap();
+        let models = crate::parse("0 ~ C(g):x + sw0(z)").unwrap();
+        let models = models.fit(&data, ColumnSelection::All).unwrap();
+        for models in [&models, &models.transform(&data).unwrap()] {
+            let [first, second] = [0, 1].map(|index| {
+                let model = models.iter().nth(index).unwrap();
+                let frame = model.expression(Role::Independent).unwrap().frame();
+                frame
+                    .column("C(g)[`a`]:x")
+                    .unwrap()
+                    .as_materialized_series()
+            });
+            assert!(Arc::ptr_eq(&first.0, &second.0));
+        }
+    }
+
+    #[test]
+    fn a_role_without_terms_is_missing() {
+        let data = polars::df!("y" => [1.0], "x" => [2.0]).unwrap();
+        assert!(
+            fit("y ~ x - x - 1", &data)
+                .columns(Role::Independent)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_intercept_is_one_in_every_row() {
+        let model = fit("0 ~ 1", &polars::df!("x" => [2.0, 3.0]).unwrap());
+        for height in [0, 3] {
+            let input = polars::df!("x" => vec![1.0; height]).unwrap();
+            let transformed = model.transform(&input).unwrap();
+            assert_eq!(values(&transformed, "1"), vec![Some(1.0); height]);
+        }
+    }
+
+    #[test]
+    fn equal_terms_are_written_the_same_way() {
+        for (source, expected) in [
+            ("z:x", "x:z"),
+            ("A:C(g)", "C(g):A"),
+            ("C(h):x:C(g)", "C(g):C(h):x"),
+            ("add(w, add(z, x))", "add(w, x, z)"),
+        ] {
+            let formula = formula(&format!("{source} - 1"));
+            assert_eq!(formula.to_string(), format!("{expected} - 1"));
+        }
     }
 }

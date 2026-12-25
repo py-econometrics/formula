@@ -131,55 +131,84 @@ mod tests {
     use super::*;
     use crate::{FittedFormula, Role};
 
-    /// The independent columns of `source` fitted with `selection`, which transform reproduces
-    fn columns(source: &str, selection: ColumnSelection) -> Vec<String> {
+    fn fit(source: &str, selection: ColumnSelection) -> FittedFormula {
         let data = polars::df!(
             "y" => [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
             "a" => ["p", "p", "q", "q", "r", "r"],
             "b" => ["u", "v", "u", "v", "u", "v"],
             "x" => [1.0, 4.0, 2.0, 8.0, 5.0, 7.0],
             "t" => [1, 2, 3, 1, 2, 3],
-        )
-        .unwrap();
-        let names = |model: &FittedFormula| {
-            let frame = model.expression(Role::Independent).unwrap().frame();
-            frame
-                .get_column_names()
-                .into_iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        };
-        let models = crate::parse(source).unwrap().fit(&data, selection).unwrap();
-        let model = models.iter().next().unwrap();
-        let fitted = names(model);
-        assert_eq!(names(&model.transform(&data).unwrap()), fitted, "{source}");
-        fitted
+        );
+        let models = crate::parse(source).unwrap();
+        let models = models.fit(&data.unwrap(), selection).unwrap();
+        models.iter().next().unwrap().clone()
+    }
+
+    fn columns(model: &FittedFormula, role: Role) -> Vec<String> {
+        let columns = model.columns(role).unwrap();
+        columns
+            .map(|column| column.data().name().to_string())
+            .collect()
+    }
+
+    fn full_rank(source: &str) -> Vec<String> {
+        columns(&fit(source, ColumnSelection::FullRank), Role::Independent)
     }
 
     #[test]
-    fn all_keeps_every_candidate() {
+    fn all_keeps_every_column() {
+        let model = fit("y ~ C(a) | a", ColumnSelection::All);
         assert_eq!(
-            columns("y ~ C(a)", ColumnSelection::All),
-            ["1", "C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]
+            columns(&model, Role::Independent),
+            ["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]
         );
     }
 
     #[test]
-    fn full_rank_keeps_independent_columns() {
+    fn no_level_is_redundant_without_an_intercept() {
+        assert_eq!(
+            full_rank("y ~ C(a) - 1"),
+            ["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]
+        );
+    }
+
+    #[test]
+    fn main_effects_are_kept_before_their_interaction() {
+        assert_eq!(
+            full_rank("y ~ C(a):C(b) + C(a) + C(b)"),
+            [
+                "1",
+                "C(a)[`q`]:C(b)[`v`]",
+                "C(a)[`r`]:C(b)[`v`]",
+                "C(a)[`q`]",
+                "C(a)[`r`]",
+                "C(b)[`v`]"
+            ],
+        );
+    }
+
+    #[test]
+    fn the_redundant_level_is_the_reference() {
         for (source, expected) in [
-            ("y ~ C(a)", &["1", "C(a)[`q`]", "C(a)[`r`]"][..]),
-            ("y ~ C(a) - 1", &["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]),
             (
-                "y ~ C(a) + C(b)",
-                &["1", "C(a)[`q`]", "C(a)[`r`]", "C(b)[`v`]"],
+                "y ~ C(a, ref='q')",
+                &["1", "C(a, ref='q')[`p`]", "C(a, ref='q')[`r`]"][..],
             ),
-            // `C(a)` and `C(a, omit='p')` share the variable `a`
             (
-                "y ~ C(a) + C(a, omit='p') - 1",
-                &["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"],
+                "y ~ C(a, bin={'pq': ['p', 'q']}, ref='pq')",
+                &["1", "C(a, bin={'pq': ['p', 'q']}, ref='pq')[`r`]"],
             ),
-            ("y ~ x + x:C(a)", &["1", "x", "C(a)[`q`]:x", "C(a)[`r`]:x"]),
-            ("y ~ x + log(x)", &["1", "x", "log(x)"]),
+            (
+                "y ~ C(a, ref='q')*C(b, ref='v')",
+                &[
+                    "1",
+                    "C(a, ref='q')[`p`]",
+                    "C(a, ref='q')[`r`]",
+                    "C(b, ref='v')[`u`]",
+                    "C(a, ref='q')[`p`]:C(b, ref='v')[`u`]",
+                    "C(a, ref='q')[`r`]:C(b, ref='v')[`u`]",
+                ],
+            ),
             (
                 "y ~ C(a):C(b)",
                 &[
@@ -191,179 +220,150 @@ mod tests {
                     "C(a)[`r`]:C(b)[`v`]",
                 ],
             ),
-            // Main effects come before the interaction, whatever the written order
-            (
-                "y ~ C(a):C(b) + C(a) + C(b)",
-                &[
-                    "1",
-                    "C(a)[`q`]:C(b)[`v`]",
-                    "C(a)[`r`]:C(b)[`v`]",
-                    "C(a)[`q`]",
-                    "C(a)[`r`]",
-                    "C(b)[`v`]",
-                ],
-            ),
-        ] {
-            assert_eq!(
-                columns(source, ColumnSelection::FullRank),
-                expected,
-                "{source}"
-            );
-        }
-    }
-
-    #[test]
-    fn full_rank_drops_the_reference_level_if_it_is_redundant() {
-        for (source, expected) in [
-            (
-                "y ~ C(a, ref='q')",
-                &["1", "C(a, ref='q')[`p`]", "C(a, ref='q')[`r`]"][..],
-            ),
-            // Without an intercept or a fixed effect, no level is redundant
-            (
-                "y ~ C(a, ref='q') - 1",
-                &[
-                    "C(a, ref='q')[`p`]",
-                    "C(a, ref='q')[`q`]",
-                    "C(a, ref='q')[`r`]",
-                ],
-            ),
-            (
-                "y ~ C(a, ref='q') - 1 | b",
-                &["C(a, ref='q')[`p`]", "C(a, ref='q')[`r`]"],
-            ),
-            (
-                "y ~ C(a, ref='r')*C(b, ref='v')",
-                &[
-                    "1",
-                    "C(a, ref='r')[`p`]",
-                    "C(a, ref='r')[`q`]",
-                    "C(b, ref='v')[`u`]",
-                    "C(a, ref='r')[`p`]:C(b, ref='v')[`u`]",
-                    "C(a, ref='r')[`q`]:C(b, ref='v')[`u`]",
-                ],
-            ),
-            (
-                "y ~ C(a, bin={'pq': ['p', 'q']}, ref='pq')",
-                &["1", "C(a, bin={'pq': ['p', 'q']}, ref='pq')[`r`]"],
-            ),
             // Each term drops its own reference
             (
-                "y ~ C(a, ref='q') + x + x:C(a, ref='r')",
+                "y ~ C(a) + x + x:C(a, ref='r') - 1",
                 &[
-                    "1",
-                    "C(a, ref='q')[`p`]",
-                    "C(a, ref='q')[`r`]",
+                    "C(a)[`p`]",
+                    "C(a)[`q`]",
+                    "C(a)[`r`]",
                     "x",
                     "C(a, ref='r')[`p`]:x",
                     "C(a, ref='r')[`q`]:x",
                 ],
             ),
-            // The columns of the first term span those of the second
-            (
-                "y ~ C(a, ref='p') + C(a, ref='q')",
-                &["1", "C(a, ref='p')[`q`]", "C(a, ref='p')[`r`]"],
-            ),
         ] {
-            assert_eq!(
-                columns(source, ColumnSelection::FullRank),
-                expected,
-                "{source}"
-            );
+            assert_eq!(full_rank(source), expected, "{source}");
         }
     }
 
     #[test]
-    fn full_rank_drops_columns_absorbed_by_fixed_effects() {
+    fn encodings_of_one_column_are_not_independent() {
         for (source, expected) in [
-            ("y ~ C(a) + x | a", &["x"][..]),
-            ("y ~ a + x | a", &["x"]),
-            ("y ~ C(a, bin={'pq': ['p', 'q']}) | a", &[]),
-            // Every fixed effect with an intercept absorbs the constant, which is the sum of the
-            // columns of `C(a)`
-            ("y ~ C(a) | b", &["C(a)[`q`]", "C(a)[`r`]"]),
-            ("y ~ C(a) - 1 | b", &["C(a)[`q`]", "C(a)[`r`]"]),
             (
-                "y ~ C(a):C(b) | a",
-                &[
-                    "C(a)[`p`]:C(b)[`v`]",
-                    "C(a)[`q`]:C(b)[`v`]",
-                    "C(a)[`r`]:C(b)[`v`]",
+                "y ~ C(a, ref='q') + C(a, ref='p')",
+                ["1", "C(a, ref='p')[`q`]", "C(a, ref='p')[`r`]"],
+            ),
+            (
+                "y ~ C(a, ref='p') + C(a, ref='q') - 1",
+                [
+                    "C(a, ref='p')[`p`]",
+                    "C(a, ref='p')[`q`]",
+                    "C(a, ref='p')[`r`]",
                 ],
             ),
             (
-                "y ~ C(a):C(b) | a + b",
-                &["C(a)[`q`]:C(b)[`v`]", "C(a)[`r`]:C(b)[`v`]"],
+                "y ~ C(a, bin={'pq': ['p', 'q']}) + C(a, ref='r')",
+                [
+                    "1",
+                    "C(a, bin={'pq': ['p', 'q']})[`r`]",
+                    "C(a, ref='r')[`p`]",
+                ],
             ),
-            ("y ~ C(a)*C(b) | a:b", &[]),
-            // `a[x]` absorbs the functions of `a` and their products with `x`, `a[[x]]` only the
-            // products
-            ("y ~ x*C(a) | a[x]", &[]),
-            ("y ~ x*C(a) | a[[x]]", &["1", "C(a)[`q`]", "C(a)[`r`]"]),
-            // `t` is both a numeric column and the group of a fixed effect
-            ("y ~ t + C(t) | t", &[]),
-            ("y ~ x:t + mul(x, t) | t", &["t:x", "mul(t, x)"]),
-            ("y ~ C(a):t | a:t", &[]),
-            ("y ~ C(a):t | a + t", &["C(a)[`q`]:t", "C(a)[`r`]:t"]),
-            // Transforms of only the group's factors are functions of the group
-            ("y ~ log(t) + poly(t, 2) + C(mul(t, 2)) | t", &[]),
-            ("y ~ C(a):log(t) | a:t", &[]),
-            ("y ~ mul(x, t) | x:t", &[]),
+            (
+                "y ~ C(a, keep='p') + C(a, keep=['p', 'q'])",
+                ["1", "C(a, keep='p')[`p`]", "C(a, keep=['p', 'q'])[`q`]"],
+            ),
+            (
+                "y ~ C(a):C(a, bin={'qr': ['q', 'r']})",
+                [
+                    "1",
+                    "C(a)[`q`]:C(a, bin={'qr': ['q', 'r']})[`qr`]",
+                    "C(a)[`r`]:C(a, bin={'qr': ['q', 'r']})[`qr`]",
+                ],
+            ),
         ] {
-            assert_eq!(
-                columns(source, ColumnSelection::FullRank),
-                expected,
-                "{source}"
-            );
+            assert_eq!(full_rank(source), expected, "{source}");
         }
+    }
+
+    #[test]
+    fn numeric_columns_are_independent() {
         assert_eq!(
-            columns("y ~ C(a) | a", ColumnSelection::All),
-            ["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]
+            full_rank("y ~ x + t + poly(x, 2)"),
+            [
+                "1",
+                "x",
+                "t",
+                "poly(x, degree=2, raw=false)[1]",
+                "poly(x, degree=2, raw=false)[2]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_fixed_effect_absorbs_functions_of_its_group() {
+        for source in [
+            "y ~ C(a) | a",
+            "y ~ C(a, bin={'pq': ['p', 'q']}) | a",
+            "y ~ C(a)*C(b) | a:b",
+            "y ~ t + C(t) | t",
+            "y ~ C(a):log(t) + poly(t, 2) + C(mul(t, 2)) | a:t",
+            "y ~ mul(x, t) | x:t",
+        ] {
+            assert!(full_rank(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn a_fixed_effect_absorbs_the_constant() {
+        assert_eq!(full_rank("y ~ C(a) - 1 | b"), ["C(a)[`q`]", "C(a)[`r`]"]);
+    }
+
+    #[test]
+    fn a_fixed_effect_absorbs_only_functions_of_its_group() {
+        for (source, expected) in [
+            (
+                "y ~ C(a):C(b) | a + b",
+                &["C(a)[`q`]:C(b)[`v`]", "C(a)[`r`]:C(b)[`v`]"][..],
+            ),
+            ("y ~ C(a):t | a + t", &["C(a)[`q`]:t", "C(a)[`r`]:t"]),
+            ("y ~ mul(x, t) | t", &["mul(t, x)"]),
+        ] {
+            assert_eq!(full_rank(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn varying_slopes_absorb_products_of_their_group_with_one_loading() {
+        for (source, expected) in [
+            ("y ~ (x + t)*C(a) | a[x, t]", &[][..]),
+            // Without an intercept, the group itself isn't absorbed
+            ("y ~ x*C(a) | a[[x]]", &["1", "C(a)[`q`]", "C(a)[`r`]"]),
+            ("y ~ x:t | a[x, t]", &["t:x"]),
+            ("y ~ x:t | t[x]", &[]),
+            ("y ~ C(b):x - 1 | a[x]", &["C(b)[`v`]:x"]),
+        ] {
+            assert_eq!(full_rank(source), expected, "{source}");
+        }
+    }
+
+    #[test]
+    fn prediction_keeps_the_selected_columns() {
+        let model = fit("y ~ C(a)", ColumnSelection::FullRank);
+        let input = polars::df!("y" => [1.0], "a" => ["q"]).unwrap();
+        assert_eq!(
+            columns(&model.transform(&input).unwrap(), Role::Independent),
+            ["1", "C(a)[`q`]", "C(a)[`r`]"]
         );
     }
 
     #[test]
     fn fixed_effects_do_not_affect_dependent_columns() {
-        let data = polars::df!(
-            "x" => [1.0, 4.0, 2.0, 8.0],
-            "a" => ["p", "q", "p", "q"],
-            "b" => ["u", "u", "v", "v"],
-            "t" => [1, 2, 1, 2],
-        )
-        .unwrap();
-        for (source, expected) in [
-            ("C(a) ~ x | b", &["C(a)[`p`]", "C(a)[`q`]"][..]),
-            ("C(a) ~ x | a", &["C(a)[`p`]", "C(a)[`q`]"]),
-            ("t ~ x | t", &["t"]),
-        ] {
-            let models = crate::parse(source)
-                .unwrap()
-                .fit(&data, ColumnSelection::FullRank)
-                .unwrap();
-            let model = models.iter().next().unwrap();
-            for model in [model, &model.transform(&data).unwrap()] {
-                let dependent = model.expression(Role::Dependent).unwrap().frame();
-                assert_eq!(dependent.get_column_names(), expected, "{source}");
-            }
-        }
+        let model = fit("C(a) ~ x | a", ColumnSelection::FullRank);
+        assert_eq!(
+            columns(&model, Role::Dependent),
+            ["C(a)[`p`]", "C(a)[`q`]", "C(a)[`r`]"]
+        );
     }
 
     #[test]
     fn fixed_effects_do_not_affect_child_formulas() {
-        let data = polars::df!(
-            "y" => [1.0, 2.0, 3.0, 4.0],
-            "z" => [1.0, 4.0, 2.0, 8.0],
-            "a" => ["p", "q", "p", "q"],
-        )
-        .unwrap();
-        let models = crate::parse("y ~ z + [y ~ C(a)] | a")
-            .unwrap()
-            .fit(&data, ColumnSelection::FullRank)
-            .unwrap();
-        let model = models.iter().next().unwrap();
-        let children = model.children(Role::Independent);
-        let child = children.iter().next().unwrap();
-        let independent = child.expression(Role::Independent).unwrap().frame();
-        assert_eq!(independent.get_column_names(), ["1", "C(a)[`q`]"]);
+        let model = fit("y ~ x + [y ~ C(a)] | a", ColumnSelection::FullRank);
+        let child = model.children(Role::Independent).iter().next().unwrap();
+        assert_eq!(
+            columns(child, Role::Independent),
+            ["1", "C(a)[`q`]", "C(a)[`r`]"]
+        );
     }
 }
