@@ -278,6 +278,16 @@ impl Factor {
         }
     }
 
+    /// Whether `other` is this factor. Equal factors from separate fits differ in their state, so
+    /// fitted factors are compared by identity.
+    fn is_same(self: &Arc<Self>, other: &Arc<Self>) -> bool {
+        if self.is_fitted() {
+            Arc::ptr_eq(self, other)
+        } else {
+            self == other
+        }
+    }
+
     fn is_fitted(&self) -> bool {
         match &self.kind {
             FactorKind::Literal(_) => false,
@@ -1662,7 +1672,7 @@ fn build_factor(
 ) -> Result<(), ModelError> {
     let position = scheduled
         .iter()
-        .position(|entry| entry.factor == *factor)
+        .position(|entry| factor.is_same(&entry.factor))
         .expect("factor must be transformed before its consumer");
     let (earlier, rest) = scheduled.split_at_mut(position);
     let fitted = &mut rest[0];
@@ -1737,12 +1747,7 @@ fn transform_factors(
 fn schedule_factors(terms: &[&Term]) -> Vec<Arc<Factor>> {
     fn schedule(factor: &Arc<Factor>, scheduled: &mut Vec<Arc<Factor>>) {
         // Skip a factor that is already scheduled.
-        if let Some(entry) = scheduled.iter().find(|entry| *entry == factor) {
-            // Equal factors may differ in their fitted state if they come from separate fits
-            assert!(
-                Arc::ptr_eq(entry, factor) || !(entry.is_fitted() || factor.is_fitted()),
-                "equal factors of fitted formulas share one fitted state",
-            );
+        if scheduled.iter().any(|entry| factor.is_same(entry)) {
             return;
         }
         // Traverse arguments of factor call recursively.
@@ -1957,7 +1962,7 @@ fn fit_term_factors(terms: &[&Term], data: &DataFrame) -> Result<Vec<FittedFacto
 fn lookup_factor<'a>(transformed: &'a [FittedFactor], factor: &Arc<Factor>) -> &'a FittedFactor {
     transformed
         .iter()
-        .find(|entry| entry.factor == *factor)
+        .find(|entry| factor.is_same(&entry.factor))
         .expect("factor must be transformed before its consumer")
 }
 
@@ -4778,32 +4783,6 @@ mod tests {
                 .unwrap()
                 .frame();
             assert!(frame.equals_missing(expected));
-        }
-    }
-
-    #[test]
-    fn combining_separate_fits_never_mixes_their_states() {
-        // The fits share a term, or only an argument of different terms
-        for sources in [
-            ["y ~ center(x)", "y ~ center(x)"],
-            ["y ~ exp(center(x))", "y ~ sqrt(center(x))"],
-        ] {
-            let mut fits = Vec::new();
-            for (source, x) in sources.iter().zip([[1.0, 3.0], [5.0, 9.0]]) {
-                let data = polars::df!("y" => [1.0, 2.0], "x" => x).unwrap();
-                let formulas = crate::parse(source).unwrap();
-                let fitted = formulas.fit(&data, ColumnSelection::All).unwrap();
-                fits.extend(fitted.select(&[Role::Independent]).unwrap().iter().cloned());
-            }
-            let combined = FittedFormulas::new(fits);
-            let data = polars::df!("x" => [1.0]).unwrap();
-            let transform = std::panic::AssertUnwindSafe(|| combined.transform(&data));
-            let error = std::panic::catch_unwind(transform).unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<&str>(),
-                Some(&"equal factors of fitted formulas share one fitted state"),
-                "{sources:?}",
-            );
         }
     }
 
