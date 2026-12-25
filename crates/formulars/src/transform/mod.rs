@@ -681,4 +681,12 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn standardizing_transforms_expose_an_empty_state() {
+        let transform = Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE));
+        let input = FactorData::from(Column::new("x".into(), [1.0, 2.0]));
+        let (fitted, _) = transform.fit_transform(&[&input]).unwrap();
+        assert_eq!(fitted.state().unwrap().iter().count(), 0);
+    }
 }

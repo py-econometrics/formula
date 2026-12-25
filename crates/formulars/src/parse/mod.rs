@@ -2198,7 +2198,9 @@ mod tests {
         for (source, parameter) in [
             ("y ~ poly(x, degree=0)", "degree"),
             ("y ~ poly(x, degree=3.0)", "degree"),
+            ("y ~ poly(x, degree=[1])", "degree"),
             ("y ~ poly(x, raw=1)", "raw"),
+            ("y ~ poly(x, raw=[true])", "raw"),
         ] {
             let error = parse(source).unwrap_err();
             let cause = error
@@ -3512,6 +3514,107 @@ mod tests {
                 assert!(parse_scalar.parse(source).is_err(), "{source}");
             }
         }
+
+        #[test]
+        fn every_transform_rejects_unexpected_keywords() {
+            for name in [
+                "log", "exp", "sqrt", "add", "sub", "mul", "div", "pow", "center", "scale", "C",
+                "poly",
+            ] {
+                let error = parse(&format!("y ~ {name}(x, base=2)"))
+                    .unwrap_err()
+                    .to_string();
+                let expected = format!("unexpected keywords for transform `{name}`: base");
+                assert!(error.ends_with(&expected), "{error}");
+            }
+        }
+
+        #[test]
+        fn call_errors_describe_the_problem() {
+            for (call, expected) in [
+                ("foo(x)", "unknown transform `foo`"),
+                (
+                    "log(base=1, x)",
+                    "positional argument 2 follows a keyword argument",
+                ),
+                (
+                    "C(x, omit=1, keep=2)",
+                    "invalid parameter for transform `C`: `omit`, `keep` and `ref` are mutually exclusive",
+                ),
+                (
+                    "i(x, y, z)",
+                    "invalid parameter for transform `i`: expected one or two arguments",
+                ),
+            ] {
+                let error = parse(&format!("y ~ {call}")).unwrap_err().to_string();
+                assert!(error.ends_with(expected), "{error}");
+            }
+        }
+
+        #[test]
+        fn syntax_errors_name_the_part_and_what_it_expects() {
+            for (source, offset, expected) in [
+                (
+                    "y ~ x | ",
+                    8,
+                    "invalid fixed-effect expression\nexpected an expression",
+                ),
+                (
+                    "y ~ x | f[*]",
+                    10,
+                    "invalid loading\nexpected an arithmetic expression",
+                ),
+                (
+                    "y ~ x^z",
+                    6,
+                    "invalid right-hand expression\nexpected a positive integer exponent",
+                ),
+                ("y ~ [a]", 6, "invalid right-hand expression\nexpected `~`"),
+            ] {
+                let error = parse(source).unwrap_err();
+                assert_eq!(error.offset(), offset, "{source}");
+                assert!(error.to_string().ends_with(expected), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_terms_keep_their_order() {
+        for (source, expected) in [
+            ("y ~ (a + b + c)^2", "y ~ 1 + a + b + c + a:b + a:c + b:c"),
+            ("y ~ (a + b):(c + d)", "y ~ 1 + a:c + a:d + b:c + b:d"),
+            ("y ~ mvsw(a, b)", "y ~ 1 + a + b"),
+        ] {
+            let formulas = parse(source).unwrap();
+            assert_eq!(formulas.iter().last().unwrap().to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn center_and_scale_are_different_transforms() {
+        for source in ["center(x)", "scale(x)"] {
+            assert_eq!(parse_factor.parse(source).unwrap().render(), source);
+        }
+    }
+
+    #[test]
+    fn an_uppercase_exponent_makes_a_float() {
+        assert_eq!(parse_scalar.parse("1E3").unwrap(), Scalar::from(1000.0_f64));
+    }
+
+    #[test]
+    fn numbers_too_large_for_a_float_are_rejected() {
+        assert!(parse_scalar.parse("1e999").is_err());
+    }
+
+    #[test]
+    fn bare_names_may_have_letters_outside_ascii() {
+        assert_eq!(parse("y ~ größe").unwrap(), parse("y ~ `größe`").unwrap());
+    }
+
+    #[test]
+    fn quoted_names_keep_spaces_at_their_ends() {
+        assert_ne!(parse("y ~ ` x `").unwrap(), parse("y ~ x").unwrap());
     }
 }
 

@@ -522,4 +522,28 @@ mod tests {
             ArgumentCount::Exactly(2)
         );
     }
+
+    #[test]
+    fn rows_with_a_null_in_either_argument_are_not_observed() {
+        // The values under the nulls are 0
+        let left = categorical(&[Some(1), None, Some(0)], 2, 2);
+        let right = categorical(&[Some(1), Some(0), None], 2, 2);
+        assert_eq!(pairs(left, right), [(1, 1)]);
+    }
+
+    #[test]
+    fn rows_with_a_null_in_either_argument_have_a_null_code() {
+        let left = categorical(&[Some(0), None, Some(0)], 0, 1);
+        let right = categorical(&[Some(0), Some(0), None], 0, 1);
+        let codes = interact(left, right).1.unwrap();
+        let codes = codes.codes().u32().unwrap().iter().collect::<Vec<_>>();
+        assert_eq!(codes, [Some(0), None, None]);
+    }
+
+    #[test]
+    fn categorical_arguments_without_columns_have_joint_codes() {
+        let without_columns = categorical(&[Some(0)], 0, 1);
+        let (_, codes) = interact(without_columns, categorical(&[Some(0)], 1, 1));
+        assert!(codes.is_some());
+    }
 }

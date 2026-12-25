@@ -913,6 +913,18 @@ mod tests {
                 );
             }
         }
+
+        #[test]
+        fn groups_without_a_finite_loading_are_not_levels() {
+            let data = polars::df!(
+                "y" => [1.0, 2.0], "firm" => ["a", "b"], "time" => [f64::INFINITY, 1.0],
+            )
+            .unwrap();
+            let model = fit("y ~ 1 | firm[[time]]", &data);
+            let effect = model.terms(Role::FixedEffect)[0].as_fixed_effect().unwrap();
+            let expected = polars::df!("firm" => ["b"]).unwrap();
+            assert!(effect.encoding().levels().equals(&expected));
+        }
     }
 
     mod column_provenance {
@@ -1475,6 +1487,7 @@ mod tests {
                 ("sw(x, x)", Role::Independent),
                 ("x + (sw0(x))", Role::Independent),
                 ("g*g", Role::FixedEffect),
+                ("log(g)", Role::FixedEffect),
                 ("sw(g, g)", Role::FixedEffect),
                 ("sw(g)", Role::FixedEffect),
                 ("sw(g)[x]", Role::FixedEffect),
@@ -1488,6 +1501,30 @@ mod tests {
                     "{query}"
                 );
             }
+        }
+
+        fn data() -> DataFrame {
+            polars::df!("y" => [1.0, 2.0], "x" => [3.0, 4.0], "z" => [5.0, 7.0]).unwrap()
+        }
+
+        #[test]
+        fn selecting_a_variable_leaves_out_its_interactions() {
+            let model = fit("y ~ x*z", &data());
+            let selected = model.select_terms("x", Role::Independent).unwrap();
+            assert_eq!(selected.frame().unwrap().get_column_names(), ["x"]);
+        }
+
+        #[test]
+        fn selecting_terms_leaves_out_the_children() {
+            let model = fit("y ~ x + [x ~ z]", &data());
+            let selected = model.select_terms("x", Role::Independent).unwrap();
+            assert!(selected.children(Role::Independent).is_empty());
+        }
+
+        #[test]
+        fn roles_that_were_not_selected_have_no_terms() {
+            let selected = fit("y ~ x", &data()).select(&[Role::Dependent]).unwrap();
+            assert!(selected.terms(Role::Independent).is_empty());
         }
     }
 
@@ -2208,6 +2245,79 @@ mod tests {
                 let expected = [true, false].map(Some);
                 assert_eq!(mask(transformed.is_valid().unwrap()), expected, "{source}");
             }
+        }
+
+        /// The product of `x` and `z` overflows in the first row
+        fn overflowing() -> DataFrame {
+            polars::df!("y" => [1.0, 2.0], "x" => [1e200, 1.0], "z" => [1e200, 1.0]).unwrap()
+        }
+
+        /// The rows of `input` that are valid in every formula of `source`, fitted to `training`
+        fn valid(source: &str, training: &DataFrame, input: &DataFrame) -> Vec<Option<bool>> {
+            let formulas = crate::parse(source).unwrap();
+            let models = formulas.fit(training, ColumnSelection::FullRank).unwrap();
+            mask(models.transform(input).unwrap().is_valid().unwrap())
+        }
+
+        #[test]
+        fn rows_with_an_infinite_product_are_invalid() {
+            let data = overflowing();
+            assert_eq!(valid("y ~ x:z", &data, &data), [Some(false), Some(true)]);
+        }
+
+        #[test]
+        fn rows_that_are_invalid_in_a_child_are_invalid() {
+            let data = overflowing();
+            assert_eq!(
+                valid("y ~ [y ~ x:z]", &data, &data),
+                [Some(false), Some(true)]
+            );
+        }
+
+        #[test]
+        fn rows_that_are_invalid_in_a_later_formula_are_invalid() {
+            let data = overflowing();
+            assert_eq!(
+                valid("y ~ sw(x, x:z)", &data, &data),
+                [Some(false), Some(true)]
+            );
+        }
+
+        #[test]
+        fn every_row_of_a_formula_without_columns_is_valid() {
+            let data = overflowing();
+            assert_eq!(valid("y - y ~ x - x - 1", &data, &data), [Some(true); 2]);
+        }
+
+        #[test]
+        fn infinite_arguments_are_invalid_even_if_the_result_is_finite() {
+            let data = polars::df!("y" => [1.0, 2.0], "x" => [f64::NEG_INFINITY, 1.0]).unwrap();
+            assert_eq!(valid("y ~ exp(x)", &data, &data), [Some(false), Some(true)]);
+        }
+
+        #[test]
+        fn unseen_levels_are_invalid_if_every_level_is_omitted() {
+            let training = polars::df!("y" => [1.0, 2.0], "s" => ["c", "c"]).unwrap();
+            let input = polars::df!("y" => [1.0, 2.0], "s" => ["c", "d"]).unwrap();
+            assert_eq!(
+                valid("y ~ C(s, omit='c')", &training, &input),
+                [Some(true), Some(false)]
+            );
+        }
+
+        #[test]
+        fn unobserved_combinations_are_invalid_in_every_formula() {
+            let training =
+                polars::df!("y" => [1.0, 2.0, 3.0], "g" => ["a", "a", "b"], "h" => ["u", "v", "u"]);
+            let input =
+                polars::df!("y" => [1.0, 2.0], "g" => ["a", "b"], "h" => ["u", "v"]).unwrap();
+            let formulas = crate::parse("y ~ sw(1, C(g):C(h))").unwrap();
+            let models = formulas
+                .fit(&training.unwrap(), ColumnSelection::FullRank)
+                .unwrap();
+            let transformed = models.transform(&input).unwrap();
+            let first = transformed.iter().next().unwrap();
+            assert_eq!(mask(first.is_valid().unwrap()), [Some(true), Some(false)]);
         }
     }
 }

@@ -990,4 +990,12 @@ mod tests {
         }
         Ok(())
     }
+
+    #[test]
+    fn one_distinct_value_beyond_a_constant_prefix_is_enough_for_degree_one() {
+        let values = [0.0; 2_000].into_iter().chain([1.0]).collect::<Vec<_>>();
+        let definition = PolynomialDefinition::from_parameters(None, None).unwrap();
+        let input = prepare(&[Column::new("x".into(), values)]);
+        assert!(Fitted::fit_transform(definition, &input).is_ok());
+    }
 }

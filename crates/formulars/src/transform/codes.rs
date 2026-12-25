@@ -354,4 +354,34 @@ mod tests {
         .unwrap();
         assert!(indicators.equals_missing(&expected));
     }
+
+    #[test]
+    fn map_codes_are_null_where_any_key_is_null() {
+        let levels = [1_i64, 2];
+        let mapping = polars::df!("x" => levels, "z" => levels, CODE_COLUMN => [0_u32, 1]).unwrap();
+        // The values under the nulls are levels
+        let key = |name: &str, valid: [bool; 3]| {
+            let key = Series::new(name.into(), [1_i64, 2, 2]);
+            key.with_validity(Some(Bitmap::from(valid))).into_column()
+        };
+        let keys = vec![key("x", [true, false, true]), key("z", [true, true, false])];
+        let codes = map_codes(&DataFrame::new(3, keys).unwrap(), &mapping).unwrap();
+        let codes = codes.u32().unwrap().iter().collect::<Vec<_>>();
+        assert_eq!(codes, [Some(0), None, None]);
+    }
+
+    #[test]
+    fn indicators_are_null_where_a_later_chunk_is_null() {
+        let mut codes = Series::new("codes".into(), [Some(0_u32)]);
+        codes
+            .append(&Series::new("codes".into(), [None::<u32>]))
+            .unwrap();
+        let codes = Codes {
+            codes: codes.into_column(),
+            kept: 1,
+            count: 1,
+        };
+        let indicators = codes.indicators(&BTreeSet::from([0])).unwrap();
+        assert_eq!(indicators[0].null_count(), 1);
+    }
 }

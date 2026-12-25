@@ -366,4 +366,47 @@ mod tests {
         let independent = child.expression(Role::Independent).unwrap().frame();
         assert_eq!(independent.get_column_names(), ["1", "C(a)[`q`]"]);
     }
+
+    #[test]
+    fn terms_of_equal_size_are_kept_in_the_order_of_their_names() {
+        for (source, expected) in [
+            (
+                "y ~ C(a, ref='q') + C(a, ref='p')",
+                ["1", "C(a, ref='p')[`q`]", "C(a, ref='p')[`r`]"],
+            ),
+            // The reference level of the first term also comes before the second term
+            (
+                "y ~ C(a, ref='p') + C(a, ref='q') - 1",
+                [
+                    "C(a, ref='p')[`p`]",
+                    "C(a, ref='p')[`q`]",
+                    "C(a, ref='p')[`r`]",
+                ],
+            ),
+        ] {
+            assert_eq!(columns(source, ColumnSelection::FullRank), expected);
+        }
+    }
+
+    #[test]
+    fn levels_of_a_term_are_kept_in_order() {
+        // Either level of the second term completes the basis
+        assert_eq!(
+            columns(
+                "y ~ C(a, bin={'pq': ['p', 'q']}) + C(a, ref='r')",
+                ColumnSelection::FullRank
+            ),
+            [
+                "1",
+                "C(a, bin={'pq': ['p', 'q']})[`r`]",
+                "C(a, ref='r')[`p`]"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_slope_absorbs_the_products_with_each_loading() {
+        let kept = columns("y ~ (x + t)*C(a) | a[x, t]", ColumnSelection::FullRank);
+        assert_eq!(kept, [""; 0]);
+    }
 }
