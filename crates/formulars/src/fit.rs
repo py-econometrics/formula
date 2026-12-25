@@ -32,7 +32,6 @@ impl<D: Definition<S>, S> Fitted<D, S> {
     }
 }
 
-/// Whether evaluating fits a definition, or applies the state that it was fitted with
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
     Fit,
@@ -40,7 +39,6 @@ pub(crate) enum Mode {
 }
 
 impl<D: Definition<S> + Clone, S> Fit<D, S> {
-    /// The output for `input`, and the newly fitted definition when fitting
     pub(crate) fn evaluate(
         &self,
         input: &D::Input,

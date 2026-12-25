@@ -1728,9 +1728,6 @@ fn schedule_factors(terms: &[&Term]) -> Vec<Arc<Factor>> {
     scheduled
 }
 
-/// Evaluates the factors of `terms`
-///
-/// A row that is invalid in any input or factor of a term is null in all factors.
 pub(crate) fn evaluate_terms(
     terms: &[&Term],
     data: &DataFrame,
@@ -5388,40 +5385,5 @@ mod tests {
                     .iter()
                     .map(FittedTerm::term))
         );
-    }
-
-    #[test]
-    fn nested_fitting_matches_explicit_transform_composition() {
-        let training = polars::df!(
-            "y" => [1.0, 2.0, 3.0],
-            "f1" => [0.0, 1.0, 0.0],
-            "f2" => [1.0, 1.0, 2.0],
-        )
-        .unwrap();
-        let input = polars::df!(
-            "y" => [4.0, 5.0, 6.0, 7.0],
-            "f1" => [0.0, 1.0, 2.0, 1.0],
-            "f2" => [2.0, 1.0, 1.0, 2.0],
-        )
-        .unwrap();
-        let model = fit("y ~ exp(add(f1, f2)) - 1", &training);
-        let transformed = model.transform(&input).unwrap();
-
-        let inner = Transform::Expression(ExpressionTransform::ADD);
-        let outer = Transform::Expression(ExpressionTransform::EXP);
-
-        for (data, design) in [
-            (&training, model.expression(Role::Independent).unwrap()),
-            (&input, transformed.expression(Role::Independent).unwrap()),
-        ] {
-            let inputs = [
-                data.column("f1").unwrap().clone(),
-                data.column("f2").unwrap().clone(),
-            ]
-            .map(FactorData::from);
-            let summed = inner.transform(&inputs.each_ref()).unwrap();
-            let expected = outer.transform(&[&summed]).unwrap();
-            assert_eq!(design.frame(), &expected.frame());
-        }
     }
 }

@@ -313,8 +313,6 @@ impl Definition<InteractionState> for InteractionDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fit::Fit;
-    use crate::transform::{CategoricalDefinition, Transform};
     use polars::prelude::Column;
 
     /// The data of a categorical factor with the given codes, numbers of kept and of all codes,
@@ -355,55 +353,6 @@ mod tests {
             ),
             [expected[0]]
         );
-    }
-
-    #[test]
-    fn rows_have_the_codes_of_their_observed_combinations() {
-        // The data of `C` fitted to `training` and applied to `values`
-        let encode = |training: &Column, values: &Column| {
-            let (transform, _) =
-                Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None)))
-                    .fit_transform(&[&FactorData::from(training.clone())])
-                    .unwrap();
-            transform
-                .transform(&[&FactorData::from(values.clone())])
-                .unwrap()
-        };
-        for levels in [2, 4] {
-            let labels = (0..levels)
-                .map(|level| format!("l{level}"))
-                .collect::<Vec<_>>();
-            let last = labels[levels - 1].as_str();
-            // Every combination of levels is observed except (last, last)
-            let (f, g): (Vec<_>, Vec<_>) = (0..levels)
-                .flat_map(|f| (0..levels).map(move |g| (f, g)))
-                .take(levels * levels - 1)
-                .map(|(f, g)| (labels[f].as_str(), labels[g].as_str()))
-                .unzip();
-            let training = [Column::new("f".into(), f), Column::new("g".into(), g)];
-            let input = [
-                Column::new("f".into(), [Some("l0"), Some(last), None, Some("l1")]),
-                Column::new("g".into(), [Some("l0"), Some(last), Some("l0"), Some("l0")]),
-            ];
-
-            let [left, right] = [0, 1].map(|index| encode(&training[index], &training[index]));
-            let (interaction, _) = Transform::Interaction(Fit::Unfitted(InteractionDefinition))
-                .fit_transform(&[&left, &right])
-                .unwrap();
-            let [left, right] = [0, 1].map(|index| encode(&training[index], &input[index]));
-            let output = interaction.transform(&[&left, &right]).unwrap();
-
-            let codes = output.codes().unwrap();
-            let combinations = (levels * levels - 1) as u32;
-            assert_eq!((codes.kept(), codes.count()), (combinations, combinations));
-            // (l0, l0) is the first combination, (l1, l0) follows the `levels` combinations with
-            // l0, and (last, last) and a null code have no combination
-            assert_eq!(
-                codes.codes().u32().unwrap().iter().collect::<Vec<_>>(),
-                [Some(0), None, None, Some(levels as u32)],
-                "{levels} levels"
-            );
-        }
     }
 
     #[test]

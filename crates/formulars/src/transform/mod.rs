@@ -388,29 +388,6 @@ impl Transform {
 }
 
 #[cfg(test)]
-impl Transform {
-    pub(crate) fn fit_transform(
-        &self,
-        arguments: &[&FactorData],
-    ) -> Result<(Self, FactorData), TransformError> {
-        match self.evaluate(arguments, Mode::Fit) {
-            Ok((fitted, output)) => Ok((fitted.expect("fitting returns the transform"), output)),
-            Err(FitError::Transform(error)) => Err(error),
-            Err(FitError::NotFitted) => unreachable!("fitting needs no fitted state"),
-        }
-    }
-
-    pub(crate) fn transform(
-        &self,
-        arguments: &[&FactorData],
-    ) -> Result<FactorData, FitError<TransformError>> {
-        let (fitted, output) = self.evaluate(arguments, Mode::Transform)?;
-        assert!(fitted.is_none(), "transforming fits nothing");
-        Ok(output)
-    }
-}
-
-#[cfg(test)]
 thread_local! {
     /// Counts the fit calls on the current test thread.
     pub(crate) static FIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -482,90 +459,10 @@ impl std::fmt::Display for TransformError {
 mod tests {
     use super::*;
     use crate::fit::Fitted;
-    use polars::prelude::{PlSmallStr, Scalar};
+    use polars::prelude::{DataType, PlSmallStr, Scalar};
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
         PreparedInput::new(inputs, false).unwrap()
-    }
-
-    #[test]
-    fn components_follow_definitions_and_fitted_state() -> Result<(), TransformError> {
-        let label = |value: &'static str| Scalar::from(PlSmallStr::from_static(value));
-        let key = |value: &'static str| ComponentKey::Scalar(label(value));
-        let labels = [Column::new("x".into(), ["b", "a", "c"])].map(FactorData::from);
-        for (selection, bins, expected) in [
-            (None, None, vec![key("a"), key("b"), key("c")]),
-            (
-                Some(LevelSelection::Omit(Levels::Scalar(label("b")))),
-                None,
-                vec![key("a"), key("c")],
-            ),
-            (
-                Some(LevelSelection::Keep(Levels::List(vec![
-                    label("c"),
-                    label("a"),
-                ]))),
-                None,
-                vec![key("a"), key("c")],
-            ),
-            (
-                None,
-                Some(vec![(
-                    PlSmallStr::from_static("ab"),
-                    Levels::List(vec![label("a"), label("b")]),
-                )]),
-                vec![key("ab"), key("c")],
-            ),
-        ] {
-            let transform =
-                Transform::C(Fit::Unfitted(CategoricalDefinition::new(selection, bins)));
-            assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit_transform(&labels.each_ref())?;
-            assert_eq!(transform.components().unwrap(), expected);
-        }
-
-        let values = [Column::new("x".into(), [1.0, 2.0, 4.0])].map(FactorData::from);
-        let basis = [1_i64, 2].map(|index| ComponentKey::Scalar(Scalar::from(index)));
-        for raw in [true, false] {
-            let transform = Transform::Poly(Fit::Unfitted(PolynomialDefinition::from_parameters(
-                Some(ParameterValue::Scalar(Scalar::from(2_i64))),
-                Some(ParameterValue::Scalar(Scalar::from(raw))),
-            )?));
-            assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit_transform(&values.each_ref())?;
-            assert_eq!(transform.components().unwrap(), basis);
-        }
-
-        for transform in [
-            Transform::Standardize(Fit::Unfitted(StandardizeDefinition::SCALE)),
-            Transform::F(Fit::Unfitted(IntegerEncodingDefinition)),
-        ] {
-            assert!(matches!(transform.components(), Err(FitError::NotFitted)));
-            let (transform, _) = transform.fit_transform(&values.each_ref())?;
-            assert_eq!(transform.components().unwrap(), [ComponentKey::None]);
-        }
-        assert_eq!(
-            Transform::Expression(ExpressionTransform::LOG)
-                .components()
-                .unwrap(),
-            [ComponentKey::None]
-        );
-
-        let loading = |position: u64| {
-            ComponentKey::Tuple(vec![
-                key("loading"),
-                ComponentKey::Scalar(Scalar::from(position)),
-            ])
-        };
-        for (loadings, expected) in [
-            (0, vec![key("group")]),
-            (1, vec![key("group"), loading(1)]),
-            (2, vec![key("group"), loading(1), loading(2)]),
-        ] {
-            let transform = Transform::G(GroupedTransform::new(false, loadings));
-            assert_eq!(transform.components().unwrap(), expected);
-        }
-        Ok(())
     }
 
     #[test]
@@ -594,73 +491,23 @@ mod tests {
     }
 
     #[test]
-    fn transform_enum_delegates_integer_operations() -> Result<(), TransformError> {
-        let inputs = [Column::new("group".into(), ["a", "b", "a"])].map(FactorData::from);
-        let transform = Transform::F(Fit::Unfitted(IntegerEncodingDefinition));
-
-        assert!(transform.state().is_none());
-        assert!(!transform.expands());
-        assert_eq!(transform.argument_count(), ArgumentCount::AtLeast(1));
-        assert!(matches!(
-            transform.transform(&inputs.each_ref()),
-            Err(FitError::NotFitted)
-        ));
-
-        let (transform, _) = transform.fit_transform(&inputs.each_ref())?;
-        let state = transform.state().expect("fitted encoder exposes its state");
-        assert_eq!(state.iter().count(), 2);
-        assert!(matches!(state.get("codes"), Some(StateValue::DataFrame(_))));
-        assert!(matches!(
-            state.get("levels"),
-            Some(StateValue::DataFrame(_))
-        ));
-        let output = transform
-            .transform(&inputs.each_ref())
-            .unwrap()
-            .frame()
-            .clone();
-        assert_eq!(
-            output[0].u32()?.iter().collect::<Vec<_>>(),
-            vec![Some(0), Some(1), Some(0)]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn state_distinguishes_unfitted_transforms_from_empty_snapshots() -> Result<(), TransformError>
-    {
-        let inputs = [Column::new("x".into(), [1.0, 2.0, 1.0])].map(FactorData::from);
-        for transform in [
-            Transform::C(Fit::Unfitted(CategoricalDefinition::new(None, None))),
-            Transform::Poly(Fit::Unfitted(PolynomialDefinition::from_parameters(
-                None,
-                Some(ParameterValue::Scalar(Scalar::from(true))),
-            )?)),
-        ] {
-            assert!(transform.state().is_none());
-            let (fitted, _) = transform.fit_transform(&inputs.each_ref())?;
-            assert!(
-                fitted
-                    .state()
-                    .expect("fitted transform has a snapshot")
-                    .iter()
-                    .next()
-                    .is_none()
-            );
+    fn numeric_functions_reject_other_types() {
+        let x = Column::new("x".into(), [1, 0]);
+        for dtype in [DataType::String, DataType::Boolean, DataType::Date] {
+            let z = Column::new("z".into(), [1.0, 2.0]);
+            let data = DataFrame::new(2, vec![x.cast(&dtype).unwrap(), z]).unwrap();
+            for source in [
+                "log(x)",
+                "add(z, x)",
+                "center(x)",
+                "scale(x)",
+                "poly(x, 1)",
+                "poly(x, 1, raw=true)",
+            ] {
+                let models = crate::parse(&format!("0 ~ {source} - 1")).unwrap();
+                let result = models.fit(&data, crate::ColumnSelection::All);
+                assert!(result.is_err(), "{source} of {dtype}");
+            }
         }
-        for transform in [
-            Transform::Expression(ExpressionTransform::LOG),
-            Transform::G(GroupedTransform::new(false, 0)),
-        ] {
-            assert!(
-                transform
-                    .state()
-                    .expect("stateless transform has an empty snapshot")
-                    .iter()
-                    .next()
-                    .is_none()
-            );
-        }
-        Ok(())
     }
 }

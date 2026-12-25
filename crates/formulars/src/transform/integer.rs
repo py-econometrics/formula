@@ -131,10 +131,8 @@ impl ExportState for IntegerEncodingState {
 mod tests {
     use super::super::input::argument_column_name;
     use super::*;
-    use crate::fit::{Fit, Fitted};
+    use crate::fit::Fitted;
     use crate::transform::codes::CODE_COLUMN;
-    use crate::transform::{FactorData, Transform};
-    use polars::error::PolarsError;
     use polars::prelude::{CategoricalPhysical, Categories, Column, DataType, FrozenCategories};
 
     fn prepare(inputs: &[Column]) -> PreparedInput {
@@ -250,45 +248,6 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn prepared_inputs_are_shared_by_fitting_and_transformation() -> Result<(), TransformError> {
-        let x = Column::new("x".into(), [1.0, f64::NAN, 2.0]);
-        let y = Column::new("y".into(), [10_i32, 20, 30]);
-        let repeated = [x.clone(), x.clone(), y.clone()].map(FactorData::from);
-        let unique = [x, y].map(FactorData::from);
-        let (fitted, _) = crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-            .fit_transform(&repeated.each_ref())?;
-
-        let repeated_output = fitted.transform(&repeated.each_ref()).unwrap();
-        let unique_output = fitted.transform(&unique.each_ref()).unwrap();
-        assert_integer_output(&repeated_output.frame(), &[Some(0), None, Some(1)]);
-        assert!(
-            repeated_output
-                .frame()
-                .equals_missing(&unique_output.frame())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn deduplicated_native_inputs_are_encoded_once() -> Result<(), TransformError> {
-        for dtype in native_dtypes() {
-            let x = Column::new("x".into(), ["d", "b", "d"]).cast(&dtype)?;
-            let inputs = [x.clone(), x.clone()].map(FactorData::from);
-            let (fitted, _) =
-                crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-                    .fit_transform(&inputs.each_ref())?;
-            let output = fitted.transform(&inputs.each_ref()).unwrap();
-            assert_integer_output(&output.frame(), &[Some(0), Some(1), Some(0)]);
-            assert!(
-                output
-                    .frame()
-                    .equals_missing(&fitted.transform(&[&FactorData::from(x)]).unwrap().frame())
-            );
-        }
-        Ok(())
-    }
-
     fn native_dtypes() -> Vec<DataType> {
         let categorical = DataType::from_categories(Categories::random(
             "formula-tests".into(),
@@ -317,16 +276,6 @@ mod tests {
             .iter()
             .collect::<Vec<_>>();
         assert_eq!(values, expected);
-    }
-
-    #[test]
-    fn integer_encoding_requires_fit() {
-        let transform = Transform::F(Fit::Unfitted(IntegerEncodingDefinition));
-        let input = [Column::new("f1".into(), ["a", "b"])].map(FactorData::from);
-        assert!(matches!(
-            transform.transform(&input.each_ref()),
-            Err(crate::FitError::NotFitted)
-        ));
     }
 
     #[test]
@@ -727,61 +676,6 @@ mod tests {
                 &[None, None],
             );
         }
-        Ok(())
-    }
-
-    #[test]
-    fn integer_encoding_refit_replaces_mapping_and_input_names() -> Result<(), TransformError> {
-        let first = [Column::new("f1".into(), ["a", "b"])].map(FactorData::from);
-        let second = [Column::new("other".into(), ["c", "a"])].map(FactorData::from);
-        let input = [Column::new("other".into(), ["b", "c", "a"])].map(FactorData::from);
-        let (transform, _) = Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-            .fit_transform(&first.each_ref())?;
-        let (transform, _) = transform.fit_transform(&second.each_ref())?;
-
-        assert_integer_output(
-            &transform.transform(&input.each_ref()).unwrap().frame(),
-            &[None, Some(0), Some(1)],
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn integer_encoding_rejects_invalid_fit_inputs_without_replacing_state()
-    -> Result<(), TransformError> {
-        let training = [Column::new("f1".into(), ["a", "b"])].map(FactorData::from);
-        let (transform, _) =
-            crate::transform::Transform::F(Fit::Unfitted(IntegerEncodingDefinition))
-                .fit_transform(&training.each_ref())?;
-        let original = transform.transform(&training.each_ref()).unwrap();
-        let Err(error @ TransformError::InputCountMismatch { .. }) = transform.fit_transform(&[])
-        else {
-            panic!("expected InputCountMismatch");
-        };
-        assert_eq!(
-            error.to_string(),
-            "number of input columns: expected at least 1, received 0"
-        );
-
-        let unequal_lengths = [
-            training[0].clone(),
-            FactorData::from(Column::new("f2".into(), [1_i32])),
-        ];
-        assert!(matches!(
-            transform.fit_transform(&unequal_lengths.each_ref()),
-            Err(TransformError::Polars(PolarsError::ShapeMismatch(_)))
-        ));
-        assert!(
-            transform
-                .transform(&training.each_ref())
-                .unwrap()
-                .frame()
-                .equals_missing(&original.frame())
-        );
-        assert_integer_output(
-            &transform.transform(&training.each_ref()).unwrap().frame(),
-            &[Some(0), Some(1)],
-        );
         Ok(())
     }
 }

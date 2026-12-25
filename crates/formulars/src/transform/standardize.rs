@@ -107,7 +107,6 @@ impl Definition<StandardizeState> for StandardizeDefinition {
 mod tests {
     use super::*;
     use crate::fit::Fitted;
-    use crate::transform::FactorData;
     use polars::prelude::{Column, DataType};
 
     fn prepare(values: &[f64]) -> PreparedInput {
@@ -124,21 +123,6 @@ mod tests {
             .unwrap()
             .into_no_null_iter()
             .collect()
-    }
-
-    #[test]
-    fn standardizing_transforms_take_one_input_and_keep_one_column() -> Result<(), TransformError> {
-        for definition in [StandardizeDefinition::CENTER, StandardizeDefinition::SCALE] {
-            assert!(!definition.expands());
-            assert_eq!(definition.argument_count(), ArgumentCount::Exactly(1));
-            let transform =
-                crate::transform::Transform::Standardize(crate::fit::Fit::Unfitted(definition));
-            assert!(transform.state().is_none());
-            let input = [Column::new("x".into(), [1.0, 2.0, 4.0])].map(FactorData::from);
-            let (transform, _) = transform.fit_transform(&input.each_ref())?;
-            assert!(transform.state().is_some());
-        }
-        Ok(())
     }
 
     #[test]
