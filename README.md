@@ -4,6 +4,12 @@ This library is an implementation of Wilkinson formulas in Rust with a Python AP
 It transforms input data according to formula strings representing regression models.
 It is designed as the formula-backend for [`PyFixest`](https://github.com/py-econometrics/pyfixest) but intended to be generic.
 
+## Installation
+
+```bash
+pip install formulars
+```
+
 ## Quickstart
 
 ```python

@@ -14,6 +14,7 @@ testing = []
 
 [dependencies]
 formulars = { path = "../formulars" }
-pyo3 = "0.29"
+# `abi3-py311` builds one wheel for every Python version from 3.11.
+pyo3 = { version = "0.29", features = ["abi3-py311"] }
 pyo3-polars = { version = "0.28", default-features = false, features = ["dtype-categorical"] }
 polars = { version = "0.55.2", default-features = false }

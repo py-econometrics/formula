@@ -1,0 +1,144 @@
+# To release, set `version` in Cargo.toml, run `cargo update --workspace`, merge, and push
+# the tag `v<version>`. For a release candidate, use a version such as `0.1.0-rc.1`.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # Pull requests and manual runs build and test the distributions but do not publish them.
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - "**/Cargo.toml"
+      - Cargo.lock
+      - pyproject.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # The oldest version that `pyproject.toml` allows, and the newest version.
+  PYTHON_VERSIONS: 3.11 3.15
+
+jobs:
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check that the tag matches the version in Cargo.toml
+        if: github.event_name == 'push'
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 |
+            jq -r '.packages[] | select(.name == "formulars-py").version')
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version"
+            exit 1
+          fi
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-sdist
+          path: dist
+          if-no-files-found: error
+
+  wheels:
+    name: Wheel (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The platforms that Polars has wheels for, each on a native runner to test the wheel.
+        include:
+          - { name: manylinux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: auto }
+          - { name: manylinux-aarch64, runner: ubuntu-24.04-arm, target: aarch64, manylinux: auto }
+          - { name: musllinux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: musllinux_1_2 }
+          - { name: musllinux-aarch64, runner: ubuntu-24.04-arm, target: aarch64, manylinux: musllinux_1_2 }
+          - { name: macos-x86_64, runner: macos-15-intel, target: x86_64 }
+          - { name: macos-aarch64, runner: macos-latest, target: aarch64 }
+          - { name: windows-x86_64, runner: windows-latest, target: x64 }
+          - { name: windows-aarch64, runner: windows-11-arm, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --out dist
+      # Both test steps skip test_boundary.py, which needs the `testing` feature.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        if: ${{ !startsWith(matrix.name, 'musllinux') }}
+      - name: Test the wheel
+        if: ${{ !startsWith(matrix.name, 'musllinux') }}
+        shell: bash
+        run: |
+          for version in $PYTHON_VERSIONS; do
+            uv run --no-project --isolated --python "$version" --with dist/*.whl --with pytest \
+              python -m pytest python/tests --ignore python/tests/test_boundary.py
+          done
+      - name: Test the wheel on Alpine Linux
+        if: startsWith(matrix.name, 'musllinux')
+        run: |
+          for version in $PYTHON_VERSIONS; do
+            docker run --rm --volume "$PWD:/io" --workdir /io "python:$version-alpine" sh -c '
+              pip install --quiet --root-user-action ignore dist/*.whl pytest &&
+              python -m pytest python/tests --ignore python/tests/test_boundary.py'
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    if: github.event_name == 'push'
+    needs: [sdist, wheels]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: pypi
+      url: https://pypi.org/project/formulars/
+    permissions:
+      # PyPI trusted publishing uses this token instead of a stored API token.
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  github-release:
+    name: Create the GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          options=(--verify-tag --generate-notes)
+          # Semantic versions have a hyphen only in pre-releases.
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${options[@]}"
