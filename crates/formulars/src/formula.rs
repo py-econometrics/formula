@@ -811,23 +811,27 @@ impl From<Term> for Expression {
 
 impl Expression {
     pub(crate) fn new(terms: impl IntoIterator<Item = Term>, children: Vec<Formula>) -> Self {
-        let mut merged = Vec::<Term>::new();
+        let empty = Self {
+            terms: Vec::new(),
+            children,
+        };
+        empty.merge(terms)
+    }
+
+    fn merge(mut self, terms: impl IntoIterator<Item = Term>) -> Self {
         for term in terms {
-            let found = merged.iter_mut().find_map(|existing| {
+            let found = self.terms.iter_mut().find_map(|existing| {
                 let combined = existing.absorb(&term)?;
                 Some((existing, combined))
             });
             match found {
                 Some((existing, combined)) => *existing = combined,
-                None => merged.push(term),
+                None => self.terms.push(term),
             }
         }
         // Sort the intercept first
-        merged.sort_by_key(|term| !term.is_intercept());
-        Self {
-            terms: merged,
-            children,
-        }
+        self.terms.sort_by_key(|term| !term.is_intercept());
+        self
     }
 
     fn render(&self) -> String {
@@ -894,12 +898,10 @@ impl Expression {
         Ok(Self::new(terms, children))
     }
 
-    pub(crate) fn add(self, other: impl Into<Self>) -> Self {
+    pub(crate) fn add(mut self, other: impl Into<Self>) -> Self {
         let other = other.into();
-        Self::new(
-            self.terms.into_iter().chain(other.terms),
-            self.children.into_iter().chain(other.children).collect(),
-        )
+        self.children.extend(other.children);
+        self.merge(other.terms)
     }
     pub(crate) fn subtract(mut self, other: impl Into<Self>) -> Self {
         let other = other.into();
