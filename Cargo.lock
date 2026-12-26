@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "formulars"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "polars",
  "polars-arrow",
@@ -664,7 +664,7 @@ dependencies = [
 
 [[package]]
 name = "formulars-py"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 dependencies = [
  "formulars",
  "polars",
