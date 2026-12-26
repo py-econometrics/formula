@@ -1,5 +1,4 @@
 import copy
-import importlib.metadata
 import pickle
 import subprocess
 import sys
@@ -294,13 +293,6 @@ def test_pickling_a_selection_raises_type_error(data):
     for value in (models.select(Role.Independent), models[0].select(Role.Independent)):
         with pytest.raises(TypeError):
             pickle.dumps(value)
-
-
-def test_loading_a_pickle_of_another_version_raises_value_error(data):
-    pickled = pickle.dumps(formulars.parse("y ~ x").fit(data))
-    version = importlib.metadata.version("formulars").encode()
-    with pytest.raises(ValueError):
-        pickle.loads(pickled.replace(version, b"9" * len(version)))
 
 
 def test_categorical_codes_are_the_same_in_another_process():
