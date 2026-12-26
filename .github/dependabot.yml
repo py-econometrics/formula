@@ -15,9 +15,11 @@ updates:
     directory: "/"
     schedule:
       interval: monthly
-    versioning-strategy: lockfile-only
     allow:
       - dependency-type: all
     groups:
+      # `pyo3-polars` requires matching versions of the others
+      polars:
+        patterns: ["polars*", "pyo3*"]
       cargo:
         patterns: ["*"]
