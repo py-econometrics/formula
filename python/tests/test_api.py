@@ -145,6 +145,12 @@ def test_fixed_effects_keep_their_order(data):
     assert [names(effect.effect.group) for effect in effects] == groups
 
 
+def test_formula_that_reads_no_column_keeps_the_number_of_rows(data):
+    (model,) = formulars.parse("0 ~ 1").fit(data)
+
+    assert model.frame().height == 3
+
+
 def test_frame_of_a_transformed_collection_has_the_new_rows(data):
     models = formulars.parse("y ~ x - 1").fit(data)
     transformed = models.transform(data.tail(1))

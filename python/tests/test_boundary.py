@@ -16,6 +16,7 @@ import polars.datatypes
 import pytest
 from polars.testing import assert_frame_equal
 
+import formulars
 from formulars import _formulars
 
 _roundtrip: Callable[[polars.DataFrame], polars.DataFrame] = _formulars._roundtrip  # ty: ignore[unresolved-attribute]
@@ -229,3 +230,12 @@ def test_roundtrip_preserves_height_without_columns():
     frame = polars.DataFrame({"x": [1, 2, 3]}).drop("x")
 
     assert _roundtrip(frame).shape == (3, 0)
+
+
+def test_columns_that_no_formula_reads_are_not_converted():
+    point, _ = UNSUPPORTED[polars.Extension]
+    data = polars.DataFrame({"x": [1.0, 2.0], "point": point})
+
+    models = formulars.parse("x ~ 1").fit(data)
+    models.transform(data)
+    models[0].transform(data)

@@ -1124,6 +1124,11 @@ impl Formulas {
         self.formulas.is_empty()
     }
 
+    pub fn input_names(&self) -> BTreeSet<PlSmallStr> {
+        let terms: Vec<&Term> = self.iter().flat_map(Formula::all_terms).collect();
+        input_names(&terms)
+    }
+
     pub fn get_by_str<'a>(&self, source: &'a str) -> ParseResult<'a, Option<&Formula>> {
         let query = parse_one(source)?;
         Ok(self.iter().find(|formula| **formula == query))
@@ -1655,6 +1660,13 @@ fn schedule_factors(terms: &[&Term]) -> Vec<Arc<Factor>> {
     }
 
     scheduled
+}
+
+pub(crate) fn input_names(terms: &[&Term]) -> BTreeSet<PlSmallStr> {
+    schedule_factors(terms)
+        .iter()
+        .filter_map(|factor| factor.column().map(PlSmallStr::from))
+        .collect()
 }
 
 pub(crate) fn evaluate_terms(

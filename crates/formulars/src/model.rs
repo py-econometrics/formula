@@ -1,16 +1,18 @@
 use crate::fit::Mode;
 use crate::formula::{
     FittedExpression, FittedFactor, FittedTerm, Role, Term, ValidationError, column_validity,
-    evaluate_terms, parse_one, restore_factors, save_factors,
+    evaluate_terms, input_names, parse_one, restore_factors, save_factors,
 };
 use crate::parse::{ParseResult, parse_term};
 use crate::selection::ColumnSelection;
 use crate::transform::TransformError;
 use crate::{Formula, FormulaColumn};
 use polars::error::{PolarsError, PolarsResult};
-use polars::prelude::{BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, all_horizontal};
+use polars::prelude::{
+    BooleanChunked, ChunkFull, DataFrame, Expr, IntoLazy, PlSmallStr, all_horizontal,
+};
 use rmp_serde::{decode, encode};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -92,6 +94,10 @@ impl FittedFormula {
             .collect::<Result<BTreeMap<_, _>, ModelError>>()?;
 
         Ok(Self::new(self.formula.clone(), expressions, self.selection))
+    }
+
+    pub fn input_names(&self) -> BTreeSet<PlSmallStr> {
+        input_names(&self.all_terms())
     }
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {
@@ -205,6 +211,10 @@ impl FittedFormulas {
     pub fn get_by_str<'a>(&self, source: &'a str) -> ParseResult<'a, Option<&FittedFormula>> {
         let formula = parse_one(source)?;
         Ok(self.get(&formula))
+    }
+
+    pub fn input_names(&self) -> BTreeSet<PlSmallStr> {
+        self.iter().flat_map(FittedFormula::input_names).collect()
     }
 
     pub fn transform(&self, data: &DataFrame) -> Result<Self, ModelError> {

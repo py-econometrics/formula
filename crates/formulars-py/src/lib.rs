@@ -1,9 +1,10 @@
 use formulars::{ColumnSelection, SelectionError};
-use polars::prelude::{Column, IntoSeries, Scalar};
+use polars::prelude::{Column, DataFrame, IntoSeries, PlSmallStr, Scalar};
 use pyo3::exceptions::{PyIndexError, PyKeyError, PySyntaxError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyIterator, PyList, PyString, PyTuple, PyType};
 use pyo3_polars::{PyDataFrame, PySeries};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 #[pymodule]
@@ -23,6 +24,17 @@ mod _formulars {
     fn roundtrip(data: pyo3_polars::PyDataFrame) -> pyo3_polars::PyDataFrame {
         data
     }
+}
+
+/// Skip columns of a Python `DataFrame` that are not needed
+fn read_columns(data: &Bound<'_, PyAny>, names: &BTreeSet<PlSmallStr>) -> PyResult<DataFrame> {
+    // `data[[]]` would return every column without its rows
+    if names.is_empty() {
+        return Ok(DataFrame::empty_with_height(data.len()?));
+    }
+    let names = names.iter().map(PlSmallStr::as_str).collect::<Vec<_>>();
+    let PyDataFrame(selected) = data.get_item(names).map_err(value_error)?.extract()?;
+    Ok(selected)
 }
 
 #[pyfunction]
@@ -132,13 +144,19 @@ impl Formulas {
     }
 
     #[pyo3(signature = (data, full_rank = true))]
-    fn fit(&self, py: Python<'_>, data: PyDataFrame, full_rank: bool) -> PyResult<FittedFormulas> {
+    fn fit(
+        &self,
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        full_rank: bool,
+    ) -> PyResult<FittedFormulas> {
+        let data = read_columns(data, &self.inner.input_names())?;
         let selection = if full_rank {
             ColumnSelection::FullRank
         } else {
             ColumnSelection::All
         };
-        py.detach(|| self.inner.fit(&data.0, selection))
+        py.detach(|| self.inner.fit(&data, selection))
             .map(|inner| FittedFormulas { inner })
             .map_err(value_error)
     }
@@ -205,8 +223,9 @@ impl FittedFormulas {
         Ok(FittedFormula { inner })
     }
 
-    fn transform(&self, py: Python<'_>, data: PyDataFrame) -> PyResult<Self> {
-        py.detach(|| self.inner.transform(&data.0))
+    fn transform(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let data = read_columns(data, &self.inner.input_names())?;
+        py.detach(|| self.inner.transform(&data))
             .map(|inner| Self { inner })
             .map_err(value_error)
     }
@@ -277,8 +296,9 @@ impl FittedFormula {
             .map_err(value_error)
     }
 
-    fn transform(&self, py: Python<'_>, data: PyDataFrame) -> PyResult<Self> {
-        py.detach(|| self.inner.transform(&data.0))
+    fn transform(&self, py: Python<'_>, data: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let data = read_columns(data, &self.inner.input_names())?;
+        py.detach(|| self.inner.transform(&data))
             .map(|inner| Self { inner })
             .map_err(value_error)
     }
