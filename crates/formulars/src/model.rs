@@ -1016,6 +1016,27 @@ mod tests {
         }
 
         #[test]
+        fn rows_with_an_invalid_stateless_transform_are_left_out_of_fitting() {
+            let data = df!(
+                "y" => [1.0, 2.0, 3.0, 4.0, 5.0],
+                "g" => ["a", "a", "b", "b", "c"],
+                "x" => [1.0, 2.0, 3.0, 4.0, 0.0],
+            )
+            .unwrap();
+            // `c` occurs only in the row with `log(0)`
+            for source in ["y ~ C(g) + log(x)", "y ~ C(g) + scale(log(x))"] {
+                let model = fit(source, &data);
+                assert_eq!(names(&model)[..3], ["y", "1", "C(g)[`b`]"], "{source}");
+                assert_eq!(names(&model).len(), 4, "{source}");
+            }
+            let model = fit("y ~ center(x) + log(x)", &data);
+            let frame = model.frame().unwrap();
+            let centered = frame.column("center(x)").unwrap().f64().unwrap();
+            let expected = [Some(-1.5), Some(-0.5), Some(0.5), Some(1.5), None];
+            assert_eq!(centered.iter().collect::<Vec<_>>(), expected);
+        }
+
+        #[test]
         fn infinite_values_are_valid_as_levels_but_not_as_numbers() {
             let data = df!(
                 "y" => [1.0, 2.0, 3.0, 4.0],

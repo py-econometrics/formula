@@ -17,8 +17,7 @@ use polars::prelude::{
 use polars_arrow::bitmap::Bitmap;
 use polars_arrow::compute::utils::combine_validities_and;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
 use std::sync::Arc;
 use winnow::Parser;
@@ -324,6 +323,19 @@ impl Factor {
             return None;
         };
         Some((arguments.first()?, categorical.state()?))
+    }
+
+    fn is_stateless(&self) -> bool {
+        match &self.kind {
+            FactorKind::Literal(_) | FactorKind::Variable(_) => true,
+            FactorKind::Call {
+                transform,
+                arguments,
+            } => {
+                matches!(transform, Transform::Expression(_))
+                    && arguments.iter().all(|argument| argument.is_stateless())
+            }
+        }
     }
 
     fn is_constant(&self) -> bool {
@@ -1484,11 +1496,10 @@ impl<'a> FormulaColumn<'a> {
 
 fn evaluate_factors(
     scheduled: &[Arc<Factor>],
+    mut evaluated: Vec<FittedFactor>,
     data: &DataFrame,
     mode: Mode,
 ) -> Result<Vec<FittedFactor>, ModelError> {
-    let mut evaluated = Vec::with_capacity(scheduled.len());
-
     for factor in scheduled {
         let (fitted, arguments, output) = match &factor.kind {
             FactorKind::Literal(value) => {
@@ -1585,7 +1596,7 @@ pub(crate) fn restore_factors(
         factors.push(Arc::new(Factor { kind }));
     }
     let data = DataFrame::new(0, columns).map_err(TransformError::from)?;
-    let factors = evaluate_factors(&factors, &data, Mode::Transform)?;
+    let factors = evaluate_factors(&factors, Vec::new(), &data, Mode::Transform)?;
     Ok((factors, data))
 }
 
@@ -1661,7 +1672,6 @@ pub(crate) fn evaluate_terms(
     mode: Mode,
 ) -> Result<Vec<FittedFactor>, ModelError> {
     let scheduled = schedule_factors(terms);
-    let data = nullify_invalid_inputs(terms, &scheduled, data)?;
     if mode == Mode::Fit {
         // Lowering encodes each bare variable of a term whose column is a string, categorical, enum
         // or Boolean as `C`, so the remaining ones must be numeric. Transforming needs no check,
@@ -1677,8 +1687,28 @@ pub(crate) fn evaluate_terms(
             }
         }
     }
-    let mut factors = evaluate_factors(&scheduled, &data, mode)?;
-    if let Some(valid) = factor_validity(terms, &factors)? {
+    let must_be_finite = scheduled
+        .iter()
+        .filter_map(|factor| factor.call())
+        .filter(|call| !call.transform.reads_arguments_as_labels())
+        .flat_map(|call| call.inputs)
+        .chain(terms.iter().filter_map(|term| term.source()))
+        .collect::<Vec<_>>();
+    let (stateless, stateful): (Vec<_>, Vec<_>) = scheduled
+        .iter()
+        .cloned()
+        .partition(|factor| factor.is_stateless());
+
+    // Validity of variables and stateless transforms
+    let mut factors = evaluate_factors(&stateless, Vec::new(), data, mode)?;
+    if let Some(valid) = valid_rows(&factors, &must_be_finite)? {
+        for factor in &mut factors {
+            factor.output.nullify_rows(&valid);
+        }
+    }
+    // Validity of stateful transforms that depend on a fit
+    let mut factors = evaluate_factors(&stateful, factors, data, mode)?;
+    if let Some(valid) = valid_rows(&factors[stateless.len()..], &must_be_finite)? {
         for factor in &mut factors {
             factor.output.nullify_rows(&valid);
         }
@@ -1686,96 +1716,26 @@ pub(crate) fn evaluate_terms(
     Ok(factors)
 }
 
-fn factor_validity(
-    terms: &[&Term],
+fn valid_rows(
     factors: &[FittedFactor],
+    must_be_finite: &[&Arc<Factor>],
 ) -> Result<Option<Bitmap>, TransformError> {
-    let mut seen = HashSet::new();
-    let columns = terms
-        .iter()
-        .flat_map(|term| term.factors())
-        // `input_validity` checks the variables
-        .filter(|factor| !matches!(factor.kind, FactorKind::Variable(_)))
-        .map(|factor| &lookup_factor(factors, factor).output)
-        .filter(|output| output.codes().is_none())
-        .flat_map(|output| output.frame().into_columns())
-        .filter(|column| seen.insert(column.name().clone()))
-        .collect();
-    let valid_columns = frame_validity(&DataFrame::new_infer_height(columns)?, |_| false)?;
-    let valid_codes = factors
-        .iter()
-        .filter_map(|factor| factor.output.codes())
-        .filter_map(|codes| codes.codes().rechunk_validity());
-
-    Ok(valid_columns
-        .into_iter()
-        .chain(valid_codes)
-        .reduce(|left, right| &left & &right)
-        .filter(|valid| valid.unset_bits() > 0))
-}
-
-fn nullify_invalid_inputs<'a>(
-    terms: &[&Term],
-    scheduled: &[Arc<Factor>],
-    data: &'a DataFrame,
-) -> Result<Cow<'a, DataFrame>, TransformError> {
-    let inputs = scheduled
-        .iter()
-        .filter_map(|factor| factor.column())
-        .map(|name| data.column(name).cloned())
-        .collect::<PolarsResult<_>>()?;
-    let inputs = DataFrame::new(data.height(), inputs)?;
-    let Some(valid) = input_validity(terms, scheduled, &inputs)? else {
-        return Ok(Cow::Borrowed(data));
-    };
-    let columns = inputs
-        .columns()
-        .iter()
-        .map(|column| {
-            let series = column.as_materialized_series();
-            series.with_validity(Some(valid.clone())).into_column()
-        })
-        .collect();
-
-    Ok(Cow::Owned(DataFrame::new(data.height(), columns)?))
-}
-
-fn input_validity(
-    terms: &[&Term],
-    scheduled: &[Arc<Factor>],
-    inputs: &DataFrame,
-) -> PolarsResult<Option<Bitmap>> {
-    let arguments = scheduled
-        .iter()
-        .filter_map(|factor| factor.call())
-        .filter(|call| !call.transform.reads_arguments_as_labels())
-        .flat_map(|call| call.inputs);
-    // Inputs whose values are numeric
-    let numeric = terms
-        .iter()
-        .filter_map(|term| term.source())
-        .chain(arguments)
-        .filter_map(|factor| factor.column())
-        .collect::<BTreeSet<_>>();
-    frame_validity(inputs, |name| !numeric.contains(name))
-}
-
-fn frame_validity(
-    frame: &DataFrame,
-    allows_infinite: impl Fn(&str) -> bool,
-) -> PolarsResult<Option<Bitmap>> {
-    // Parallelize validity checks across columns using Polars
-    let checks = frame
-        .columns()
-        .iter()
-        .map(|column| {
-            let name = column.name().clone();
-            let infinite = allows_infinite(&name);
-            column_validity(name, infinite)
-        })
-        .collect::<Vec<_>>();
-    let validity = frame
-        .clone()
+    let mut columns = Vec::new();
+    let mut checks = Vec::new();
+    for FittedFactor { factor, output, .. } in factors {
+        let values = match output.codes() {
+            Some(codes) => vec![codes.codes()],
+            None => output.columns().iter().flatten().collect(),
+        };
+        for column in values {
+            // Two factors can have columns of the same name
+            let name = PlSmallStr::from(columns.len().to_string());
+            columns.push(column.clone().with_name(name.clone()));
+            checks.push(column_validity(name, !must_be_finite.contains(&factor)));
+        }
+    }
+    // Polars evaluates the expressions of one selection in parallel
+    let validity = DataFrame::new_infer_height(columns)?
         .lazy()
         .select(checks)
         .collect()?
@@ -1789,12 +1749,11 @@ fn frame_validity(
                 .values()
                 .clone())
         })
-        .collect::<PolarsResult<Vec<_>>>()?
+        .collect::<PolarsResult<Vec<_>>>()?;
+    Ok(validity
         .into_iter()
         .reduce(|left, right| &left & &right)
-        .filter(|valid| valid.unset_bits() > 0);
-
-    Ok(validity)
+        .filter(|valid| valid.unset_bits() > 0))
 }
 
 pub(crate) fn column_validity(name: PlSmallStr, infinite: bool) -> Expr {
